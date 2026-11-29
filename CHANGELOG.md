@@ -274,6 +274,12 @@ v0.1.x are the upstream payload releases by cobanov.
   build against one CPU RPC worker, with and without flash attention.
 
 ### Fixed
+- **A model loads again with File tools on** (#122). Since llama.cpp d2bceda3d, llama-server
+  refuses to start server tools on a non-loopback address without an API key, and the app
+  serves on the LAN with File tools on by default, so every model load failed. The app now
+  passes `--allow-unauthenticated-tools` with `--tools`, which is what 0.11.0 did: the tools
+  were reachable from the LAN without a key, inside the scratch folder (patches/0003). An API
+  key in Settings is #78.
 - **Suggested downloads no longer fail their checksum when a repository re-uploads a file**
   (#105). The entries pin each file's size and sha256 but were fetched from `resolve/main/`, so
   once a repository replaced a file, the download got the new one, failed "the checksum does not

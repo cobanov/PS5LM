@@ -780,13 +780,15 @@ struct Models {
             args.push_back("--metrics");
         }
         // The browser chat's file tools, confined to the scratch folder by
-        // patches/0003 (LLAMA_TOOLS_ROOT) and working there by default.
+        // patches/0003 (LLAMA_TOOLS_ROOT) and working there by default. The
+        // server listens on the LAN without a key, and since d2bceda3d
+        // llama-server will not start tools there unless told it may (#122).
         if (settings.tools && std::find(args.begin(), args.end(), "--tools") == args.end()) {
             std::error_code ec;
             std::filesystem::create_directories(g_files.scratch, ec);
             setenv("LLAMA_TOOLS_ROOT", g_files.scratch.c_str(), 1);
             chdir(g_files.scratch.c_str());
-            args.insert(args.end(), { "--tools", kTools });
+            args.insert(args.end(), { "--tools", kTools, "--allow-unauthenticated-tools" });
         }
         for (const auto & a : args) {
             ps5lm::log_line("arg %s\n", a.c_str());
