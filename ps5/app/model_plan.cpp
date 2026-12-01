@@ -177,8 +177,9 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
     r.get<uint64_t>();  // tensor count
     const uint64_t n_kv = r.get<uint64_t>();
 
-    std::map<std::string, uint64_t> ints;  // every scalar, and the largest element of numeric arrays
-    std::map<std::string, uint64_t> sums;  // numeric arrays: the sum of their elements
+    std::map<std::string, uint64_t> ints;     // every scalar, and the largest element of numeric arrays
+    std::map<std::string, uint64_t> sums;     // numeric arrays: the sum of their elements
+    std::map<std::string, uint64_t> nonzero;  // numeric arrays: count of non-zero elements
     std::map<std::string, std::string> strs;
     for (uint64_t i = 0; i < n_kv && !r.bad; i++) {
         const std::string key = r.str();
@@ -193,14 +194,16 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
                     r.skip(r.get<uint64_t>());
                 }
             } else if (n <= 4096) {  // per-layer values, such as head_count_kv
-                uint64_t mx = 0, sum = 0;
+                uint64_t mx = 0, sum = 0, nz = 0;
                 for (uint64_t j = 0; j < n; j++) {
                     const uint64_t v = read_int(r, et);
                     mx = std::max(mx, v);
                     sum += v;
+                    nz += v != 0;
                 }
                 ints[key] = mx;
                 sums[key] = sum;
+                nonzero[key] = nz;
             } else {
                 r.skip(n * scalar_size(et));  // vocabularies and the like
             }
@@ -252,6 +255,10 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
     m.key_length      = (uint32_t) num("attention.key_length", head_dim);
     m.value_length    = (uint32_t) num("attention.value_length", head_dim);
     m.full_attn_every = (uint32_t) std::max<uint64_t>(1, num("full_attention_interval", 1));
+    const auto kv_nz = nonzero.find(a + "attention.head_count_kv");
+    if (kv_nz != nonzero.end()) {
+        m.n_attn_layers = (uint32_t) std::min<uint64_t>(kv_nz->second, m.n_layer);
+    }
     m.n_ctx_train     = (uint32_t) num("context_length");
     // Sliding-window attention with its layers listed (true: a window layer),
     // as llama.cpp reads it. A pattern only in llama.cpp's code (Gemma) or a
