@@ -34,6 +34,7 @@ struct ModelInfo {
     uint32_t    swa_window      = 0;   // that window, in tokens
     uint32_t    n_ctx_train     = 0;
     uint32_t    n_expert        = 0;   // 0: dense
+    uint64_t    resident_bytes  = 0;   // non-routed-expert tensor bytes for MoE streaming (0 if unknown)
     uint64_t    state_bytes     = 0;   // recurrent state, all layers (f32)
     std::string mmproj;                // a vision projector beside the model, or empty
     uint64_t    mmproj_bytes    = 0;
@@ -76,7 +77,8 @@ const Preset * find_preset(const ModelInfo & m);
 // the GPU at once. 64 is what the console has run since the first release;
 // scripts/bench-ubatch.py measures the others there. Decision models and
 // image encoders take 2048 whatever this says (a whole prompt or image in one).
-constexpr uint32_t kPromptUbatch = 64;
+constexpr uint32_t kPromptUbatch    = 64;
+constexpr uint32_t kMoeStreamUbatch = 128;
 
 // Vision models whose image tokens go through the model causally (Qwen's
 // projectors) take an image in n_batch pieces, so they need no wide ubatch.
@@ -93,9 +95,11 @@ constexpr uint32_t kVisionImageCap = 1280;
 bool causal_projector(const std::string & projector_type);
 
 struct Plan {
-    bool        fits = false;
-    uint32_t    ctx  = 0;
-    uint32_t    ubatch = 0;
+    bool        fits          = false;
+    bool        moe_stream    = false;
+    uint32_t    moe_cache_mib = 0;
+    uint32_t    ctx           = 0;
+    uint32_t    ubatch        = 0;
     std::string kv_type;      // cache type for K and V
     double      weights_gib  = 0;
     double      kv_gib       = 0;

@@ -36,8 +36,15 @@ struct Gguf {
         n++;
         return *this;
     }
-    // magic, version 3, tensor count, metadata count, metadata
-    std::string bytes() const { return "GGUF" + raw<uint32_t>(3) + raw<uint64_t>(0) + raw(n) + kvs; }
+    std::string tensors;
+    uint64_t    nt = 0;
+    Gguf & tensor(const std::string & name, uint64_t offset) {
+        tensors += str(name) + raw<uint32_t>(1) + raw<uint64_t>(1) + raw<uint32_t>(0) + raw<uint64_t>(offset);
+        nt++;
+        return *this;
+    }
+    // magic, version 3, tensor count, metadata count, metadata, tensor info table
+    std::string bytes() const { return "GGUF" + raw<uint32_t>(3) + raw(nt) + raw(n) + kvs + tensors; }
 };
 
 bool has_args(const ps5lm::Plan & p, const char * flag, const char * value) {
@@ -272,6 +279,50 @@ int main(int argc, char ** argv) {
         assert(big_disk.fits && big_disk.ctx == 65536 && has_args(big_disk, "--cache-disk-mib", "32768"));
         const ps5lm::Plan cap_128k = ps5lm::plan_model(c, budget, 131072, "auto", ps5lm::kPromptUbatch, "auto", 4096);
         assert(cap_128k.fits && cap_128k.ctx == 131072 && has_args(cap_128k, "-ctxcp", "1"));
+    }
+
+    // Oversized MoE streaming turbo planner (e.g. Qwen3.8-Flash-Next 176B Q2_0, 62 GiB):
+    // parses exact resident (non-_exps.) bytes from the GGUF tensor table, enables --moe-stream
+    // with auto-sized --moe-cache-mib and -ub 128 (never compacted to 32), prefers q4_0 at >= 16k,
+    // and drops the 225 MiB duplicate checkpoint (-ctxcp 0) when --cache-disk is active.
+    {
+        const uint64_t res_size = 2641403904ull;    // ~2.46 GiB resident
+        const uint64_t exp_size = 63900000000ull;   // ~59.5 GiB routed experts
+        const uint64_t total_sz = 66560000000ull;   // ~62.0 GiB total GGUF
+        Gguf big_moe;
+        big_moe.kv("general.architecture", "qwen35moe").kv("general.name", "Qwen3.8-Flash-Next-176B")
+            .kv("qwen35moe.block_count", 60u).kv("qwen35moe.attention.head_count", 16u)
+            .kv("qwen35moe.attention.head_count_kv", 2u).kv("qwen35moe.embedding_length", 4096u)
+            .kv("qwen35moe.attention.key_length", 256u).kv("qwen35moe.attention.value_length", 256u)
+            .kv("qwen35moe.full_attention_interval", 4u).kv("qwen35moe.context_length", 262144u)
+            .kv("qwen35moe.expert_count", 512u)
+            .tensor("token_embd.weight", 0)
+            .tensor("blk.0.ffn_gate_exps.weight", res_size)
+            .tensor("output.weight", res_size + exp_size);
+        ps5lm::ModelInfo fm = ps5lm::read_model_header("Qwen3.8-Flash-Next-Q2_0.gguf", big_moe.bytes(), total_sz);
+        fm.state_bytes = 158ull << 20;
+        assert(fm.ok && fm.n_expert == 512 && fm.n_kv_layers() == 15);
+        assert(fm.resident_bytes > res_size && fm.resident_bytes < res_size + (64ull << 20));
+
+        // 64k cap, disk off -> q4_0, -ub 128, -ctxcp 1, ~6.8-7.1 GiB MoE cache
+        const ps5lm::Plan m64 = ps5lm::plan_model(fm, 11.65, 65536, "auto", ps5lm::kPromptUbatch, "off");
+        assert(m64.fits && m64.moe_stream && m64.ctx == 65536 && m64.kv_type == "q4_0");
+        assert(m64.ubatch == ps5lm::kMoeStreamUbatch && has_args(m64, "-ub", "128") && has_args(m64, "-b", "256"));
+        assert(has_args(m64, "--moe-stream", "--moe-cache-mib") && has_args(m64, "-ctxcp", "1"));
+        assert(m64.moe_cache_mib >= 6912 && m64.moe_cache_mib <= 7424);
+
+        // 131k cap, disk auto -> q4_0, -ub 128, -ctxcp 0 + --cache-disk, >= 6144 MiB MoE cache
+        const ps5lm::Plan m131 = ps5lm::plan_model(fm, 11.65, 131072, "auto", ps5lm::kPromptUbatch, "auto", 4096);
+        assert(m131.fits && m131.moe_stream && m131.ctx == 131072 && m131.kv_type == "q4_0");
+        assert(has_args(m131, "-ub", "128") && has_args(m131, "-ctxcp", "1") &&
+               has_args(m131, "--cache-disk", "/data/PS5LM/cache/prompts"));
+        assert(m131.moe_cache_mib >= 6400 && m131.moe_cache_mib <= 7040);
+
+        // Oversized dense model (n_expert == 0) still refuses to fit.
+        ps5lm::ModelInfo big_dense;
+        big_dense.ok = true; big_dense.file_bytes = 20ull << 30; big_dense.n_layer = 32;
+        big_dense.n_head_kv = 8; big_dense.key_length = big_dense.value_length = 128;
+        assert(!ps5lm::plan_model(big_dense, budget).fits);
     }
 
     if (argc < 2) {

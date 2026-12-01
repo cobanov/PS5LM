@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -174,8 +175,8 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
         return m;
     }
     r.get<uint32_t>();  // version
-    r.get<uint64_t>();  // tensor count
-    const uint64_t n_kv = r.get<uint64_t>();
+    const uint64_t n_tensors = r.get<uint64_t>();
+    const uint64_t n_kv      = r.get<uint64_t>();
 
     std::map<std::string, uint64_t> ints;     // every scalar, and the largest element of numeric arrays
     std::map<std::string, uint64_t> sums;     // numeric arrays: the sum of their elements
@@ -211,12 +212,62 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
             ints[key] = read_int(r, t);
         }
     }
+    // For single-file MoE models, walk the tensor info table (a few KiB right after
+    // metadata) to compute exact non-routed-expert (resident) weight bytes for --moe-stream.
+    const std::string arch_pre = strs["general.architecture"] + ".";
+    const bool want_moe_res = !r.bad && n_tensors > 0 && n_tensors <= 65536 &&
+                              ints.count(arch_pre + "expert_count") && ints[arch_pre + "expert_count"] > 0 &&
+                              (!ints.count("split.count") || ints["split.count"] <= 1);
+    struct TensorSpan { uint64_t off; bool routed_exp; };
+    std::vector<TensorSpan> t_spans;
+    uint64_t tensor_table_end = 0;
+    if (want_moe_res) {
+        t_spans.reserve((size_t) n_tensors);
+        for (uint64_t ti = 0; ti < n_tensors && !r.bad; ++ti) {
+            const std::string tname = r.str();
+            const uint32_t    nd    = r.get<uint32_t>();
+            if (r.bad || nd > 8) {
+                r.bad = true;
+                break;
+            }
+            r.skip((uint64_t) nd * 8u + 4u);  // dims + ggml_type
+            const uint64_t toff = r.get<uint64_t>();
+            const bool is_exp = tname.find("_exps.") != std::string::npos;
+            t_spans.push_back({ toff, is_exp });
+        }
+        if (!r.bad) {
+            tensor_table_end = f ? (uint64_t) std::ftell(f) : (uint64_t) r.pos;
+        } else if (r.mem) {
+            // Remote header buffer may be truncated before the tensor table ends; keep metadata valid.
+            r.bad = false;
+            t_spans.clear();
+        }
+    }
+
     if (f) {
         std::fseek(f, 0, SEEK_END);
     }
     m.file_bytes = file_bytes ? file_bytes : f ? (uint64_t) std::ftell(f) : r.size;
     if (f) {
         std::fclose(f);
+    }
+    if (!t_spans.empty() && tensor_table_end > 0) {
+        const uint64_t align = std::max<uint64_t>(1, ints.count("general.alignment") ? ints["general.alignment"] : 32);
+        const uint64_t data_start = (tensor_table_end + align - 1) & ~(align - 1);
+        if (m.file_bytes > data_start) {
+            const uint64_t data_bytes = m.file_bytes - data_start;
+            std::sort(t_spans.begin(), t_spans.end(), [](const TensorSpan & a, const TensorSpan & b) {
+                return a.off < b.off;
+            });
+            uint64_t res = 0;
+            for (size_t i = 0; i < t_spans.size(); ++i) {
+                const uint64_t next_off = (i + 1 < t_spans.size()) ? t_spans[i + 1].off : data_bytes;
+                if (!t_spans[i].routed_exp && next_off > t_spans[i].off) {
+                    res += next_off - t_spans[i].off;
+                }
+            }
+            m.resident_bytes = res;
+        }
     }
     if (r.bad) {
         m.error = "metadata could not be read";
@@ -521,6 +572,101 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     }
 
     char why[192];
+    // Oversized MoE streaming fallback (--moe-stream + auto --moe-cache-mib + -ub 128).
+    // Only triggers when the model does not fit wholly in VRAM, keeping all resident plans identical.
+    if (!p.fits && m.n_expert > 0 && m.decision.empty()) {
+        const double resident_gib = m.resident_bytes > 0
+            ? (m.resident_bytes + m.mmproj_bytes) / kGiB
+            : std::max(1.0, p.weights_gib * 0.06);
+        const uint32_t stream_ubatch = wide ? 2048
+                                     : causal_vision ? kVisionUbatch
+                                     : std::max<uint32_t>(ubatch == kPromptUbatch ? kMoeStreamUbatch : ubatch, kMoeStreamUbatch);
+        const bool stream_disk_supported = disk_cache_dir && *disk_cache_dir && disk_cache_mib > 0;
+        const bool stream_disk_enabled   = stream_disk_supported && (dmode == "on" || dmode == "auto");
+        // Keep -ctxcp 1 even with --cache-disk on recurrent hybrids: llama-server needs the
+        // checkpoint saved alongside the disk entry to roll back past generated tokens on prefix reuse.
+        const bool stream_ctxcp = true;
+        const double stream_reserve = 1.25 + (stream_ctxcp ? p.state_gib : 0.0)
+                                    + (m.mmproj.empty() ? 0.0 : 0.25)
+                                    + (wide || causal_vision ? 0.5 : 0.0);
+
+        auto try_stream_fit = [&](double min_cache_gib) -> bool {
+            for (uint32_t ctx : ctxs) {
+                if (ctx > ctx_cap) {
+                    continue;
+                }
+                // For streamed MoEs, prefer q4_0 at >= 16k (more GiB left for hot experts) and q8_0 at <= 8k.
+                const char * pref_types[2] = { nullptr, nullptr };
+                int n_types = 0;
+                if (kv_force) {
+                    pref_types[n_types++] = kv_force;
+                } else if (ctx >= 16384) {
+                    pref_types[n_types++] = "q4_0";
+                    pref_types[n_types++] = "q8_0";
+                } else {
+                    pref_types[n_types++] = "q8_0";
+                    pref_types[n_types++] = "q4_0";
+                }
+                for (int ti = 0; ti < n_types; ++ti) {
+                    const char * t = pref_types[ti];
+                    const uint32_t swa_tokens = std::min(ctx, (m.swa_window + stream_ubatch + 255) / 256 * 256);
+                    const double kv = (kv_bytes_per_token(m, t) * ctx +
+                                       m.n_swa_layers * kv_bytes_per_layer_token(m, t) * swa_tokens) / kGiB;
+                    const double fixed = resident_gib + kv + p.state_gib + stream_reserve;
+                    const double avail = budget_gib - fixed;
+                    if (avail < min_cache_gib) {
+                        continue;
+                    }
+                    const uint32_t cache_mib = (uint32_t) (std::floor(avail * 1024.0 / 64.0) * 64.0);
+                    if (cache_mib < 2048) {
+                        continue;
+                    }
+                    p.fits          = true;
+                    p.moe_stream    = true;
+                    p.moe_cache_mib = cache_mib;
+                    p.ctx           = ctx;
+                    p.ubatch        = stream_ubatch;
+                    p.kv_type       = t;
+                    p.kv_gib        = kv;
+                    p.reserve_gib   = stream_reserve;
+                    p.total_gib     = fixed + cache_mib / 1024.0;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // Prefer keeping >= 4.0 GiB of expert cache; fall back to >= 2.0 GiB on tighter budgets.
+        if (try_stream_fit(4.0) || try_stream_fit(2.0)) {
+            std::snprintf(why, sizeof(why), "%uk context, %s cache, MoE stream (%.1f GiB cache)%s%s: %.1f of %.1f GiB",
+                          p.ctx / 1024, p.kv_type.c_str(), p.moe_cache_mib / 1024.0,
+                          m.mmproj.empty() ? "" : ", images", stream_disk_enabled ? " + disk" : "",
+                          p.total_gib, budget_gib);
+            p.why = why;
+            const uint32_t batch_arg = causal_vision ? kVisionImageCap : std::max<uint32_t>(256, p.ubatch);
+            p.args = { "-m", m.path, "-ngl", "999", "-fit", "off", "-lm", "none",
+                       "--moe-stream", "--moe-cache-mib", std::to_string(p.moe_cache_mib),
+                       "-c", std::to_string(p.ctx), "-fa", "on", "-ctk", p.kv_type, "-ctv", p.kv_type,
+                       "-b", std::to_string(batch_arg),
+                       "-ub", std::to_string(p.ubatch), "-np", "1",
+                       "-ctxcp", stream_ctxcp ? "1" : "0", "-cram", "0",
+                       "--host", "0.0.0.0", "--port", "8081" };
+            if (stream_disk_enabled) {
+                p.args.insert(p.args.end(), { "--cache-disk", disk_cache_dir, "--cache-disk-mib", std::to_string(disk_cache_mib) });
+            }
+            if (!m.mmproj.empty()) {
+                p.args.insert(p.args.end(), { "--mmproj", m.mmproj });
+            }
+            if (causal_vision) {
+                p.args.insert(p.args.end(), { "--image-max-tokens", std::to_string(kVisionImageCap) });
+            }
+            if (preset) {
+                p.args.insert(p.args.end(), preset->args.begin(), preset->args.end());
+            }
+            return p;
+        }
+    }
+
     if (!p.fits) {
         p.total_gib = p.weights_gib + p.state_gib + p.reserve_gib;
         std::snprintf(why, sizeof(why), "needs %.1f GiB with a 4k context; %.1f GiB is free", p.total_gib, budget_gib);
