@@ -923,14 +923,15 @@ def pack_package(
         h_log = afid_data_end + h_i * NAPS_BLOCK
         h_ps = min(NAPS_BLOCK, meta_base_logical - h_log)
         h_disk = hole_disk_base + h_i * 16
+        h_odd = 1 if h_ps > 0x20000 else 0
         plan_blocks.append({
             "start_run": (h_i == 0),
             "on_disk_off": h_disk,
             "logical_off": h_log,
             "even_len": 8,
-            "stream_len": 16,
+            "stream_len": 16 if h_odd else 8,
             "even": 1,
-            "odd": 1,
+            "odd": h_odd,
             "terminator": False,
         })
         # In meta18 i2ob, all full 256KiB hole rows use co=hole_disk_base, and the partial last row uses hole_disk_base+16!

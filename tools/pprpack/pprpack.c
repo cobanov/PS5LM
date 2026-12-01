@@ -1534,7 +1534,8 @@ static int build_ppr_pkg(
         uint64_t h_log = afid_data_end + (uint64_t)h_i * NAPS_BLOCK_SZ;
         uint32_t h_ps  = (uint32_t)((meta_base_logical - h_log < NAPS_BLOCK_SZ) ? (meta_base_logical - h_log) : NAPS_BLOCK_SZ);
         uint64_t h_disk = hole_disk_base + (uint64_t)h_i * 16ULL;
-        plan_blks[n_plan++] = (plan_block_t){ h_i == 0, 0, h_disk, h_log, 8u, 16u, 1, 1 };
+        uint8_t  h_odd  = (h_ps > 0x20000u) ? 1u : 0u;
+        plan_blks[n_plan++] = (plan_block_t){ h_i == 0, 0, h_disk, h_log, 8u, h_odd ? 16u : 8u, 1, h_odd };
         uint64_t m18_co = (h_ps == NAPS_BLOCK_SZ) ? hole_disk_base : (hole_disk_base + 16ULL);
         m18_rows[n_m18++] = (meta18_row_t){ m18_co, 16u, h_ps, 8u, 8u, hole_blk, 0x40110000u, 15u };
     }
