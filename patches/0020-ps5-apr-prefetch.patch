@@ -1,0 +1,845 @@
+diff -ruN a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+--- a/src/llama-mmap.cpp	2026-11-30 06:06:59.795271456 -0600
++++ b/src/llama-mmap.cpp	2026-12-01 07:34:10.932511027 -0600
+@@ -729,6 +729,7 @@
+ 
+ size_t llama_file::tell() const { return pimpl->tell(); }
+ size_t llama_file::size() const { return pimpl->size; }
++const char * llama_file::path() const { return pimpl->fname.c_str(); }
+ 
+ size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
+ bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
+diff -ruN a/src/llama-mmap.h b/src/llama-mmap.h
+--- a/src/llama-mmap.h	2026-11-30 06:06:59.795342680 -0600
++++ b/src/llama-mmap.h	2026-12-01 07:34:10.932218648 -0600
+@@ -24,6 +24,7 @@
+ 
+     size_t tell() const;
+     size_t size() const;
++    const char * path() const;
+ 
+     int file_id() const; // fileno overload
+ 
+diff -ruN a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp	2026-11-30 06:06:59.795405334 -0600
++++ b/src/llama-model.cpp	2026-12-01 07:34:10.933340245 -0600
+@@ -1366,9 +1366,488 @@
+     return buft_list;
+ }
+ 
++
++#if defined(__PROSPERO__)
++#include <mutex>
++#include <sys/mman.h>
++
++extern "C" {
++struct ps5_ampr_cb {
++    uint16_t type;
++    uint16_t flags;
++    uint32_t offset;
++    uint32_t num;
++    uint32_t size;
++    void *   buffer;
++    uint64_t map_state;
++    uint64_t sg_state;
++};
++
++int      sceKernelAprResolveFilepathsToIds(const char ** paths, uint32_t count, uint32_t * ids, uint32_t * error_index);
++int      sceKernelAprGetFileSize(uint32_t id, uint64_t * size);
++int      sceKernelAprSubmitCommandBufferAndGetId(ps5_ampr_cb * cb, uint32_t prio, uint32_t * id);
++int      sceKernelAprWaitCommandBuffer(uint32_t id);
++size_t   sceKernelGetDirectMemorySize(void);
++int      sceKernelAllocateDirectMemory(int64_t start, int64_t end, size_t len, size_t align, int type, int64_t * phys);
++int      sceKernelMapDirectMemory(void ** addr, size_t len, int prot, int flags, int64_t phys, size_t align);
++int      sceKernelReleaseDirectMemory(int64_t start, size_t len);
++
++int      sceAmprCommandBufferConstructor(ps5_ampr_cb * cb);
++int      sceAmprCommandBufferReset(ps5_ampr_cb * cb);
++int      sceAmprCommandBufferSetBuffer(ps5_ampr_cb * cb, void * mem, uint32_t size);
++uint32_t sceAmprCommandBufferGetCurrentOffset(ps5_ampr_cb * cb);
++int      sceAmprAprCommandBufferConstructor(ps5_ampr_cb * cb, uint64_t * map, uint64_t * sg);
++int      sceAmprAprCommandBufferReadFile(ps5_ampr_cb * cb, uint64_t * map, uint64_t * sg,
++                                         uint32_t id, void * dst, uint64_t size, uint64_t off);
++}
++
++struct ps5_apr_engine {
++    static constexpr size_t   PAGE_ALIGN      = 4096;
++    static constexpr size_t   DMEM_ALIGN      = 2 * 1024 * 1024;
++    static constexpr size_t   CMD_POOL_BYTES  = 2 * 1024 * 1024;
++    static constexpr size_t   CMD_SLOT_BYTES  = 512 * 1024;
++    static constexpr uint64_t MAX_SINGLE_READ = 4 * 1024 * 1024;
++    static constexpr uint32_t INVALID_ID      = 0xffffffffu;
++
++    struct dmem_block {
++        uint8_t * va   = nullptr;
++        int64_t   phys = -1;
++        size_t    size = 0;
++
++        bool alloc(size_t bytes, int type, int prot) {
++            bytes = (bytes + DMEM_ALIGN - 1) & ~(DMEM_ALIGN - 1);
++            int64_t p = -1;
++            const int rc = sceKernelAllocateDirectMemory(0, (int64_t) sceKernelGetDirectMemorySize(), bytes, DMEM_ALIGN, type, &p);
++            if (rc != 0) {
++                return false;
++            }
++            void * addr = nullptr;
++            const int mrc = sceKernelMapDirectMemory(&addr, bytes, prot, 0, p, DMEM_ALIGN);
++            if (mrc != 0 || addr == nullptr) {
++                sceKernelReleaseDirectMemory(p, bytes);
++                return false;
++            }
++            std::memset(addr, 0, bytes);
++            va   = (uint8_t *) addr;
++            phys = p;
++            size = bytes;
++            return true;
++        }
++
++        void release() {
++            if (va != nullptr) {
++                munmap(va, size);
++                va = nullptr;
++            }
++            if (phys >= 0) {
++                sceKernelReleaseDirectMemory(phys, size);
++                phys = -1;
++            }
++            size = 0;
++        }
++    };
++
++    struct pf_slot {
++        uint16_t file;
++        uint64_t a_off;
++        uint64_t a_len;
++        size_t   buf_off;
++    };
++
++    std::mutex            mtx;
++    bool                  active = false;
++    uint32_t              prio   = 1;
++    std::vector<uint32_t> file_ids;
++    std::vector<uint64_t> file_sizes;
++
++    dmem_block  cmd_mem;
++    dmem_block  sync_mem;
++    dmem_block  pf_mem;
++    ps5_ampr_cb cb_sync = {};
++    ps5_ampr_cb cb_pf   = {};
++
++    bool                 pf_pending = false;
++    bool                 pf_valid   = false;
++    uint32_t             pf_cmd_id  = INVALID_ID;
++    std::vector<pf_slot> pf_slots;
++
++    bool     warned_err     = false;
++    uint64_t pf_hit_ranges  = 0;
++    uint64_t pf_miss_ranges = 0;
++    uint64_t pf_hit_bytes   = 0;
++    uint64_t pf_miss_bytes  = 0;
++    uint64_t pf_wait_us     = 0;
++    uint64_t apr_sync_us    = 0;
++
++    static std::string normalize_path(const char * raw) {
++        std::string out;
++        if (raw == nullptr) {
++            return out;
++        }
++        out.reserve(std::strlen(raw));
++        bool prev_slash = false;
++        for (const char * p = raw; *p != '\0'; ++p) {
++            if (*p == '/') {
++                if (!prev_slash) {
++                    out.push_back('/');
++                }
++                prev_slash = true;
++            } else {
++                out.push_back(*p);
++                prev_slash = false;
++            }
++        }
++        return out;
++    }
++
++    static void init_cb(ps5_ampr_cb & cb, uint8_t * buf, uint32_t bytes) {
++        std::memset(&cb, 0, sizeof(cb));
++        sceAmprCommandBufferConstructor(&cb);
++        sceAmprAprCommandBufferConstructor(&cb, &cb.map_state, &cb.sg_state);
++        sceAmprCommandBufferSetBuffer(&cb, buf, bytes);
++    }
++
++    static bool add_read_cmds(ps5_ampr_cb & cb, uint32_t apr_id, uint8_t * dst, uint64_t len, uint64_t off) {
++        uint64_t done = 0;
++        while (done < len) {
++            const uint64_t chunk = std::min<uint64_t>(len - done, MAX_SINGLE_READ);
++            if (sceAmprAprCommandBufferReadFile(&cb, &cb.map_state, &cb.sg_state, apr_id, dst + done, chunk, off + done) != 0) {
++                return false;
++            }
++            done += chunk;
++        }
++        return true;
++    }
++
++    void init(const llama_files & files) {
++        if (const char * dis = std::getenv("LLAMA_APR_DISABLE"); dis != nullptr && std::atoi(dis) != 0) {
++            LLAMA_LOG_INFO("llama_model: PS5 APR disabled via LLAMA_APR_DISABLE\n");
++            return;
++        }
++        if (const char * ep = std::getenv("LLAMA_APR_PRIO"); ep != nullptr && *ep != '\0') {
++            prio = (uint32_t) std::max(0, std::min(7, std::atoi(ep)));
++        }
++
++        size_t sync_mib = 32;
++        if (const char * es = std::getenv("LLAMA_APR_SYNC_MIB"); es != nullptr && *es != '\0') {
++            sync_mib = (size_t) std::max(4, std::min(128, std::atoi(es)));
++        }
++        size_t pf_mib = 16;
++        if (const char * ef = std::getenv("LLAMA_APR_PF_MIB"); ef != nullptr && *ef != '\0') {
++            pf_mib = (size_t) std::max(4, std::min(64, std::atoi(ef)));
++        }
++
++        file_ids.assign(files.size(), INVALID_ID);
++        file_sizes.assign(files.size(), 0);
++        size_t n_resolved = 0;
++
++        for (size_t i = 0; i < files.size(); ++i) {
++            const std::string norm = normalize_path(files[i]->path());
++            const char * p = norm.c_str();
++            uint32_t id = INVALID_ID;
++            uint32_t bad = 0;
++            const int rc = sceKernelAprResolveFilepathsToIds(&p, 1, &id, &bad);
++            uint64_t apr_sz = 0;
++            if (rc == 0 && id != INVALID_ID && sceKernelAprGetFileSize(id, &apr_sz) == 0 && apr_sz == files[i]->size()) {
++                file_ids[i]   = id;
++                file_sizes[i] = apr_sz;
++                n_resolved++;
++                LLAMA_LOG_INFO("llama_model: PS5 APR resolved file %zu '%s' -> id=%#x (%llu bytes)\n",
++                    i, p, (unsigned) id, (unsigned long long) apr_sz);
++            } else {
++                LLAMA_LOG_INFO("llama_model: PS5 APR unavailable for file %zu '%s' (rc=%#x id=%#x apr_sz=%llu file_sz=%zu), falling back to pread\n",
++                    i, p, (unsigned) rc, (unsigned) id, (unsigned long long) apr_sz, files[i]->size());
++            }
++        }
++
++        if (n_resolved == 0) {
++            return;
++        }
++
++        // Command buffer in AMM (type=3), data bounce pools in WB cached (type=0), all prot=0xf3 (CPU|GPU|AMPR RW).
++        if (!cmd_mem.alloc(CMD_POOL_BYTES, 3, 0xf3) ||
++            !sync_mem.alloc(sync_mib * 1024 * 1024, 0, 0xf3) ||
++            !pf_mem.alloc(pf_mib * 1024 * 1024, 0, 0xf3)) {
++            LLAMA_LOG_WARN("llama_model: PS5 APR DirectMemory allocation failed, falling back to pread\n");
++            cmd_mem.release();
++            sync_mem.release();
++            pf_mem.release();
++            return;
++        }
++
++        init_cb(cb_sync, cmd_mem.va, (uint32_t) CMD_SLOT_BYTES);
++        init_cb(cb_pf,   cmd_mem.va + CMD_SLOT_BYTES, (uint32_t) CMD_SLOT_BYTES);
++        active = true;
++        LLAMA_LOG_INFO("llama_model: PS5 APR active (%zu/%zu files, prio=%u, sync=%zu MiB wb, prefetch=%zu MiB wb)\n",
++            n_resolved, files.size(), (unsigned) prio, sync_mem.size >> 20, pf_mem.size >> 20);
++    }
++
++    void shutdown() {
++        std::lock_guard<std::mutex> lock(mtx);
++        if (pf_pending) {
++            sceKernelAprWaitCommandBuffer(pf_cmd_id);
++            pf_pending = false;
++        }
++        pf_valid = false;
++        pf_slots.clear();
++        active = false;
++        cmd_mem.release();
++        sync_mem.release();
++        pf_mem.release();
++    }
++
++    ~ps5_apr_engine() {
++        shutdown();
++    }
++
++    void prefetch_ranges(const llama_read_req * reqs, size_t n) {
++        std::lock_guard<std::mutex> lock(mtx);
++        if (!active || n == 0) {
++            return;
++        }
++        if (pf_pending) {
++            sceKernelAprWaitCommandBuffer(pf_cmd_id);
++            pf_pending = false;
++        }
++        pf_valid = false;
++        pf_slots.clear();
++
++        struct arange {
++            uint16_t file;
++            uint64_t a_off;
++            uint64_t a_end;
++        };
++        std::vector<arange> ranges;
++        ranges.reserve(n);
++        for (size_t i = 0; i < n; ++i) {
++            const llama_read_req & r = reqs[i];
++            if (r.size == 0 || r.file >= file_ids.size() || file_ids[r.file] == INVALID_ID) {
++                continue;
++            }
++            const uint64_t a_off = r.offs & ~(uint64_t) (PAGE_ALIGN - 1);
++            const uint64_t a_end = (r.offs + r.size + PAGE_ALIGN - 1) & ~(uint64_t) (PAGE_ALIGN - 1);
++            if (a_end > file_sizes[r.file]) {
++                continue;
++            }
++            ranges.push_back({ r.file, a_off, a_end });
++        }
++        if (ranges.empty()) {
++            return;
++        }
++        std::sort(ranges.begin(), ranges.end(), [](const arange & a, const arange & b) {
++            return a.file != b.file ? a.file < b.file : a.a_off < b.a_off;
++        });
++
++        size_t used = 0;
++        for (size_t i = 0; i < ranges.size();) {
++            const uint16_t f = ranges[i].file;
++            const uint64_t a_off = ranges[i].a_off;
++            uint64_t a_end = ranges[i].a_end;
++            size_t j = i + 1;
++            while (j < ranges.size() && ranges[j].file == f && ranges[j].a_off <= a_end) {
++                a_end = std::max(a_end, ranges[j].a_end);
++                j++;
++            }
++            const uint64_t a_len = a_end - a_off;
++            if (used + a_len <= pf_mem.size) {
++                pf_slots.push_back({ f, a_off, a_len, used });
++                used += (size_t) a_len;
++            }
++            i = j;
++        }
++        if (pf_slots.empty()) {
++            return;
++        }
++
++        sceAmprCommandBufferReset(&cb_pf);
++        for (const pf_slot & s : pf_slots) {
++            if (!add_read_cmds(cb_pf, file_ids[s.file], pf_mem.va + s.buf_off, s.a_len, s.a_off)) {
++                pf_slots.clear();
++                return;
++            }
++        }
++        uint32_t id = INVALID_ID;
++        if (sceKernelAprSubmitCommandBufferAndGetId(&cb_pf, prio, &id) == 0) {
++            pf_cmd_id  = id;
++            pf_pending = true;
++            pf_valid   = true;
++        } else {
++            pf_slots.clear();
++        }
++    }
++
++    void read_ranges(const llama_read_req * reqs, size_t n, const llama_files & files) {
++        std::lock_guard<std::mutex> lock(mtx);
++        if (n == 0) {
++            return;
++        }
++
++        // Wait for any in-flight async prefetch before checking hits.
++        if (pf_pending) {
++            const int64_t t0 = ggml_time_us();
++            const int wrc = sceKernelAprWaitCommandBuffer(pf_cmd_id);
++            pf_wait_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t0);
++            pf_pending = false;
++            if (wrc != 0) {
++                pf_valid = false;
++                pf_slots.clear();
++            }
++        }
++
++        struct apr_item {
++            size_t   req_idx;
++            uint16_t file;
++            uint64_t offs;
++            size_t   size;
++            uint64_t a_off;
++            uint64_t a_end;
++            void *   dst;
++        };
++
++        std::vector<apr_item> apr_items;
++        apr_items.reserve(n);
++
++        for (size_t i = 0; i < n; ++i) {
++            const llama_read_req & r = reqs[i];
++            if (r.file >= files.size()) {
++                throw std::runtime_error(format("llama_model::read_ranges: no open model file %u", (unsigned) r.file));
++            }
++            if (r.size == 0) {
++                continue;
++            }
++
++            // Check prefetch hit first.
++            if (pf_valid) {
++                bool hit = false;
++                for (const pf_slot & s : pf_slots) {
++                    if (s.file == r.file && r.offs >= s.a_off && r.offs + r.size <= s.a_off + s.a_len) {
++                        std::memcpy(r.dst, pf_mem.va + s.buf_off + (r.offs - s.a_off), r.size);
++                        pf_hit_ranges++;
++                        pf_hit_bytes += r.size;
++                        hit = true;
++                        break;
++                    }
++                }
++                if (hit) {
++                    continue;
++                }
++            }
++
++            pf_miss_ranges++;
++            pf_miss_bytes += r.size;
++
++            const uint64_t a_off = r.offs & ~(uint64_t) (PAGE_ALIGN - 1);
++            const uint64_t a_end = (r.offs + r.size + PAGE_ALIGN - 1) & ~(uint64_t) (PAGE_ALIGN - 1);
++            if (!active || r.file >= file_ids.size() || file_ids[r.file] == INVALID_ID ||
++                a_end > file_sizes[r.file] || (a_end - a_off) > sync_mem.size) {
++                files[r.file]->read_at(r.offs, r.dst, r.size);
++                continue;
++            }
++            apr_items.push_back({ i, r.file, r.offs, r.size, a_off, a_end, r.dst });
++        }
++
++        if (apr_items.empty()) {
++            return;
++        }
++
++        std::sort(apr_items.begin(), apr_items.end(), [](const apr_item & a, const apr_item & b) {
++            return a.file != b.file ? a.file < b.file : a.a_off < b.a_off;
++        });
++
++        struct chunk {
++            uint16_t file;
++            uint64_t a_off;
++            uint64_t a_len;
++            size_t   buf_off;
++            size_t   item_beg;
++            size_t   item_end;
++        };
++        std::vector<chunk> chunks;
++        chunks.reserve(apr_items.size());
++
++        for (size_t i = 0; i < apr_items.size();) {
++            const uint16_t f = apr_items[i].file;
++            const uint64_t a_off = apr_items[i].a_off;
++            uint64_t a_end = apr_items[i].a_end;
++            size_t j = i + 1;
++            while (j < apr_items.size() && apr_items[j].file == f && apr_items[j].a_off <= a_end) {
++                const uint64_t cand_end = std::max(a_end, apr_items[j].a_end);
++                if (cand_end - a_off > sync_mem.size) {
++                    break;
++                }
++                a_end = cand_end;
++                j++;
++            }
++            chunks.push_back({ f, a_off, a_end - a_off, 0, i, j });
++            i = j;
++        }
++
++        // Submit waves that fit in sync_mem.
++        for (size_t w_beg = 0; w_beg < chunks.size();) {
++            size_t used = 0;
++            size_t w_end = w_beg;
++            while (w_end < chunks.size() && used + chunks[w_end].a_len <= sync_mem.size) {
++                chunks[w_end].buf_off = used;
++                used += (size_t) chunks[w_end].a_len;
++                w_end++;
++            }
++
++            sceAmprCommandBufferReset(&cb_sync);
++            bool ok = true;
++            for (size_t ci = w_beg; ci < w_end; ++ci) {
++                const chunk & c = chunks[ci];
++                if (!add_read_cmds(cb_sync, file_ids[c.file], sync_mem.va + c.buf_off, c.a_len, c.a_off)) {
++                    ok = false;
++                    break;
++                }
++            }
++
++            int rc = -1;
++            if (ok) {
++                uint32_t id = INVALID_ID;
++                const int64_t t0 = ggml_time_us();
++                rc = sceKernelAprSubmitCommandBufferAndGetId(&cb_sync, prio, &id);
++                if (rc == 0) {
++                    rc = sceKernelAprWaitCommandBuffer(id);
++                }
++                apr_sync_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - t0);
++            }
++
++            if (rc == 0) {
++                for (size_t ci = w_beg; ci < w_end; ++ci) {
++                    const chunk & c = chunks[ci];
++                    for (size_t k = c.item_beg; k < c.item_end; ++k) {
++                        const apr_item & it = apr_items[k];
++                        std::memcpy(it.dst, sync_mem.va + c.buf_off + (it.offs - c.a_off), it.size);
++                    }
++                }
++            } else {
++                if (!warned_err) {
++                    LLAMA_LOG_WARN("llama_model: PS5 APR wave read failed (ok=%d rc=%#x), falling back to pread for wave\n",
++                        (int) ok, (unsigned) rc);
++                    warned_err = true;
++                }
++                for (size_t ci = w_beg; ci < w_end; ++ci) {
++                    const chunk & c = chunks[ci];
++                    for (size_t k = c.item_beg; k < c.item_end; ++k) {
++                        const apr_item & it = apr_items[k];
++                        files[it.file]->read_at(it.offs, it.dst, it.size);
++                    }
++                }
++            }
++
++            w_beg = w_end;
++        }
++    }
++};
++#endif
++
+ struct llama_model::impl {
+     impl() = default;
+     ~impl() = default;
++#if defined(__PROSPERO__)
++    std::unique_ptr<ps5_apr_engine> apr;
++#endif
+ 
+     uint64_t n_elements = 0;
+ 
+@@ -2291,6 +2770,10 @@
+     // the loader is done with the files: keep them open for read_ranges
+     if (!pimpl->stream_srcs.empty()) {
+         pimpl->files = std::move(ml.files);
++#if defined(__PROSPERO__)
++        pimpl->apr = std::make_unique<ps5_apr_engine>();
++        pimpl->apr->init(pimpl->files);
++#endif
+     }
+ 
+     return true;
+@@ -2724,9 +3207,13 @@
+     return true;
+ }
+ 
+-// version 1: one synchronous read per range, in order
+-// a batched or asynchronous read replaces only this body
+ void llama_model::read_ranges(const llama_read_req * reqs, size_t n) const {
++#if defined(__PROSPERO__)
++    if (pimpl->apr && pimpl->apr->active) {
++        pimpl->apr->read_ranges(reqs, n, pimpl->files);
++        return;
++    }
++#endif
+     for (size_t i = 0; i < n; ++i) {
+         const llama_read_req & req = reqs[i];
+         if (req.file >= pimpl->files.size()) {
+@@ -2736,6 +3223,42 @@
+     }
+ }
+ 
++void llama_model::prefetch_ranges(const llama_read_req * reqs, size_t n) const {
++#if defined(__PROSPERO__)
++    if (pimpl->apr && pimpl->apr->active) {
++        pimpl->apr->prefetch_ranges(reqs, n);
++    }
++#else
++    (void) reqs; (void) n;
++#endif
++}
++
++bool llama_model::has_apr() const {
++#if defined(__PROSPERO__)
++    return pimpl->apr && pimpl->apr->active;
++#else
++    return false;
++#endif
++}
++
++void llama_model::apr_stats(uint64_t & pf_hit_ranges, uint64_t & pf_miss_ranges,
++                            uint64_t & pf_hit_bytes,  uint64_t & pf_miss_bytes,
++                            uint64_t & pf_wait_us,    uint64_t & apr_sync_us) const {
++#if defined(__PROSPERO__)
++    if (pimpl->apr) {
++        std::lock_guard<std::mutex> lock(pimpl->apr->mtx);
++        pf_hit_ranges  = pimpl->apr->pf_hit_ranges;
++        pf_miss_ranges = pimpl->apr->pf_miss_ranges;
++        pf_hit_bytes   = pimpl->apr->pf_hit_bytes;
++        pf_miss_bytes  = pimpl->apr->pf_miss_bytes;
++        pf_wait_us     = pimpl->apr->pf_wait_us;
++        apr_sync_us    = pimpl->apr->apr_sync_us;
++        return;
++    }
++#endif
++    pf_hit_ranges = pf_miss_ranges = pf_hit_bytes = pf_miss_bytes = pf_wait_us = apr_sync_us = 0;
++}
++
+ uint64_t llama_model::n_elements() const {
+     return pimpl->n_elements;
+ }
+diff -ruN a/src/llama-model.h b/src/llama-model.h
+--- a/src/llama-model.h	2026-11-30 06:06:59.795448070 -0600
++++ b/src/llama-model.h	2026-12-01 07:34:10.932650967 -0600
+@@ -1053,6 +1053,17 @@
+     // returns when all ranges are read, throws if one cannot be read in full
+     void read_ranges(const llama_read_req * reqs, size_t n) const;
+ 
++    // asynchronous prefetch hint for upcoming read_ranges() calls (no-op if unsupported)
++    void prefetch_ranges(const llama_read_req * reqs, size_t n) const;
++
++    // true if hardware APR (libSceAmpr) is active for streamed model files
++    bool has_apr() const;
++
++    // APR + prefetch profiling counters
++    void apr_stats(uint64_t & pf_hit_ranges, uint64_t & pf_miss_ranges,
++                   uint64_t & pf_hit_bytes,  uint64_t & pf_miss_bytes,
++                   uint64_t & pf_wait_us,    uint64_t & apr_sync_us) const;
++
+     // total number of parameters in the model
+     uint64_t n_elements() const;
+ 
+diff -ruN a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp	2026-11-30 06:06:59.795471208 -0600
++++ b/src/llama-moe-cache.cpp	2026-12-01 07:34:10.934039953 -0600
+@@ -25,8 +25,8 @@
+ // class = floor(log2(CRF)), at most n_class - 1; each slot is in the LRU list of the class, as of its last use
+ // victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
+ struct moe_cache_lru {
+-    static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
+-    static constexpr float crf_half_life = 128.0f; // tokens
++    static constexpr int   n_class  = 12; // supports crf_half_life up to 2048 tokens
++    float crf_half_life = 128.0f; // tokens (env LLAMA_MOE_CRF_HALF_LIFE)
+ 
+     int32_t n_expert = 0;
+     int32_t n_slots  = 0;
+@@ -56,7 +56,10 @@
+     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
+ 
+     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
+-        GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
++        if (const char * hl = getenv("LLAMA_MOE_CRF_HALF_LIFE"); hl != nullptr && *hl != '\0') {
++            crf_half_life = std::clamp((float) atof(hl), 8.0f, 2048.0f);
++        }
++        GGML_ASSERT(n_class >= (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
+         this->n_expert = n_expert;
+         this->n_slots  = n_slots;
+         this->empty    = n_slots;
+@@ -414,8 +417,19 @@
+     // moe_stream: the model has experts left on disk, the cache reads its misses from the model file
+     bool stream = false;
+     std::vector<llama_read_req> reqs;
++    std::vector<llama_read_req> pf_reqs;
+     std::vector<stream_upload>  uploads;
+ 
++    // online L-1 -> L expert co-occurrence predictor for async APR speculative prefetch
++    int32_t prefetch_k = 0;
++    int32_t pf_n_expert = 0;
++    int32_t pf_prev_il = -1;
++    std::vector<int32_t> pf_prev_ids;
++    std::vector<int32_t> pf_next_layer; // [n_layer] next streamed layer, -1 if none
++    std::vector<int32_t> pf_layer_idx;  // [n_layer] dense index in pf_cooc, -1 if none
++    std::vector<uint8_t> pf_cooc;       // [n_stream_layers * n_expert * n_expert]
++    std::vector<float>   pf_scores;     // [n_expert]
++
+     double split_sum = 0.0; // of the budget shares of the devices
+ 
+     std::vector<device> devices;
+@@ -741,6 +755,39 @@
+                     ggml_backend_buft_name(d.staging_buft), d.staging_size/1024.0/1024.0);
+             }
+         }
++
++        // Initialize online L-1 -> L co-occurrence speculative prefetcher when APR is active
++        if (!no_alloc && stream && model.has_apr()) {
++            prefetch_k = 4;
++            if (const char * pk = getenv("LLAMA_APR_PREFETCH_K"); pk != nullptr && *pk != '\0') {
++                prefetch_k = std::clamp(atoi(pk), 0, 16);
++            }
++            pf_n_expert = (int32_t) model.hparams.n_expert;
++            if (prefetch_k > 0 && pf_n_expert > 0 && pf_n_expert <= 1024) {
++                pf_next_layer.assign(layers.size(), -1);
++                pf_layer_idx.assign(layers.size(), -1);
++                std::vector<int32_t> slayers;
++                for (size_t il = 0; il < layers.size(); ++il) {
++                    if (!layers[il].srcs.empty()) {
++                        pf_layer_idx[il] = (int32_t) slayers.size();
++                        slayers.push_back((int32_t) il);
++                    }
++                }
++                if (slayers.size() >= 2) {
++                    for (size_t i = 0; i < slayers.size(); ++i) {
++                        pf_next_layer[slayers[i]] = slayers[(i + 1) % slayers.size()];
++                    }
++                    pf_cooc.assign((size_t) slayers.size() * pf_n_expert * pf_n_expert, 0);
++                    pf_scores.assign(pf_n_expert, 0.0f);
++                    LLAMA_LOG_INFO("%s: APR speculative prefetch enabled: K=%d, %zu streamed layers, cooc=%.2f MiB\n",
++                        __func__, prefetch_k, slayers.size(), pf_cooc.size() / 1048576.0);
++                } else {
++                    prefetch_k = 0;
++                }
++            } else {
++                prefetch_k = 0;
++            }
++        }
+     }
+ 
+     // device memory of n_slots slots of a group
+@@ -929,8 +976,8 @@
+         int64_t n = 0, t_copy = 0, t_ids = 0, t_gap = 0, t_last_end = 0, t_scan = 0, t_plan = 0, t_map = 0, t_read = 0, t_up = 0, fills = 0;
+     } prof;
+     struct prof_scope {
+-        prof_t & p; int64_t t0;
+-        prof_scope(prof_t & p) : p(p), t0(ggml_time_us()) { if (p.t_last_end) { p.t_gap += t0 - p.t_last_end; } }
++        prof_t & p; const llama_model & m; int64_t t0;
++        prof_scope(prof_t & p, const llama_model & m) : p(p), m(m), t0(ggml_time_us()) { if (p.t_last_end) { p.t_gap += t0 - p.t_last_end; } }
+         ~prof_scope() {
+             const int64_t t1 = ggml_time_us();
+             p.t_copy += t1 - t0; p.t_last_end = t1;
+@@ -938,13 +985,24 @@
+                 LLAMA_LOG_WARN("llama_moe_cache: profile: %lld copies: in copy %.1f ms each (of it waiting for the ids %.1f ms), between copies %.1f ms; scan %.2f, plan %.2f, read %.2f, uploads %.2f, slot map %.2f ms; %.1f fills a copy\n",
+                     (long long) p.n, p.t_copy/2400.0/1000.0, p.t_ids/2400.0/1000.0, p.t_gap/2400.0/1000.0,
+                     p.t_scan/2400.0/1000.0, p.t_plan/2400.0/1000.0, p.t_read/2400.0/1000.0, p.t_up/2400.0/1000.0, p.t_map/2400.0/1000.0, p.fills/2400.0);
++                if (m.has_apr()) {
++                    uint64_t hr = 0, mr = 0, hb = 0, mb = 0, pw = 0, su = 0;
++                    m.apr_stats(hr, mr, hb, mb, pw, su);
++                    const uint64_t tot_r = hr + mr;
++                    LLAMA_LOG_WARN("llama_moe_cache: apr-cumul: pf_hit %llu/%llu (%.1f%%, %.1f/%.1f MiB), pf_wait %.1f ms, apr_sync %.1f ms (%.0f MiB/s)\n",
++                        (unsigned long long) hr, (unsigned long long) tot_r,
++                        tot_r > 0 ? 100.0 * hr / tot_r : 0.0,
++                        hb / 1048576.0, (hb + mb) / 1048576.0,
++                        pw / 1000.0, su / 1000.0,
++                        su > 0 ? (mb / 1048576.0) / (su / 1e6) : 0.0);
++                }
+                 p.t_copy = p.t_ids = p.t_gap = p.t_scan = p.t_plan = p.t_map = p.t_read = p.t_up = p.fills = 0;
+             }
+         }
+     };
+ 
+     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
+-        prof_scope prof_guard(prof);
++        prof_scope prof_guard(prof, model);
+         const auto it = layer_of.find(src);
+         if (it == layer_of.end()) {
+             return false;
+@@ -1051,6 +1109,98 @@
+         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+         prof.t_map += ggml_time_us() - t_map0;
+ 
++        // Async APR speculative prefetch for the next streamed layer during GPU compute
++        if (prefetch_k > 0 && on_disk) {
++            const int64_t n_tok = sel->src[0]->ne[1];
++            if (n_tok == 1 && !ids.empty()) {
++                // 1. Update L-1 -> L co-occurrence counts
++                const int32_t cur_idx = pf_layer_idx[il];
++                if (pf_prev_il >= 0 && pf_next_layer[pf_prev_il] == il && cur_idx >= 0) {
++                    const size_t layer_base = (size_t) cur_idx * pf_n_expert * pf_n_expert;
++                    for (int32_t p : pf_prev_ids) {
++                        if (p < 0 || p >= pf_n_expert) continue;
++                        uint8_t * row = pf_cooc.data() + layer_base + (size_t) p * pf_n_expert;
++                        bool need_decay = false;
++                        for (int32_t e : ids) {
++                            if (e >= 0 && e < pf_n_expert) {
++                                if (row[e] < 255) { row[e]++; }
++                                if (row[e] >= 240) { need_decay = true; }
++                            }
++                        }
++                        if (need_decay) {
++                            for (int32_t j = 0; j < pf_n_expert; ++j) { row[j] >>= 1; }
++                        }
++                    }
++                }
++                pf_prev_il  = il;
++                pf_prev_ids = ids;
++
++                // 2. Predict top-K uncached experts of il_next and submit async APR DMA
++                const int32_t il_next = pf_next_layer[il];
++                const int32_t next_idx = il_next >= 0 ? pf_layer_idx[il_next] : -1;
++                if (next_idx >= 0 && !layers[il_next].srcs.empty()) {
++                    const layer & ln = layers[il_next];
++                    const group & gn = groups[ln.ig];
++                    const int32_t * slots_next = gn.lru.slot_map[il_next];
++                    if (slots_next != nullptr) {
++                        std::fill(pf_scores.begin(), pf_scores.end(), 0.0f);
++                        const size_t next_base = (size_t) next_idx * pf_n_expert * pf_n_expert;
++                        for (int32_t p : ids) {
++                            if (p < 0 || p >= pf_n_expert) continue;
++                            const uint8_t * row = pf_cooc.data() + next_base + (size_t) p * pf_n_expert;
++                            for (int32_t e = 0; e < pf_n_expert; ++e) {
++                                pf_scores[e] += (float) row[e];
++                            }
++                        }
++                        int32_t top_e[16];
++                        float   top_s[16];
++                        int32_t n_top = 0;
++                        for (int32_t e = 0; e < pf_n_expert; ++e) {
++                            if (slots_next[e] < gn.n_slots) {
++                                continue; // already cached in GPU banks
++                            }
++                            const int32_t key = gn.lru.make_key(il_next, e);
++                            const float crf_p = gn.lru.last_use[key] >= 0 ? gn.lru.decayed_crf(il_next, key) : 0.0f;
++                            const float sc = pf_scores[e] * 4.0f + crf_p;
++                            if (sc <= 0.0f) continue;
++                            if (n_top < prefetch_k) {
++                                int32_t pos = n_top++;
++                                while (pos > 0 && top_s[pos - 1] < sc) {
++                                    top_s[pos] = top_s[pos - 1];
++                                    top_e[pos] = top_e[pos - 1];
++                                    pos--;
++                                }
++                                top_s[pos] = sc;
++                                top_e[pos] = e;
++                            } else if (sc > top_s[n_top - 1]) {
++                                int32_t pos = n_top - 1;
++                                while (pos > 0 && top_s[pos - 1] < sc) {
++                                    top_s[pos] = top_s[pos - 1];
++                                    top_e[pos] = top_e[pos - 1];
++                                    pos--;
++                                }
++                                top_s[pos] = sc;
++                                top_e[pos] = e;
++                            }
++                        }
++                        if (n_top > 0) {
++                            pf_reqs.clear();
++                            for (size_t ip = 0; ip < ln.experts.size(); ++ip) {
++                                const stream_src & ssrc = ln.srcs[ip];
++                                const size_t esz = ln.experts[ip]->nb[2];
++                                for (int32_t k = 0; k < n_top; ++k) {
++                                    pf_reqs.push_back({ ssrc.file, ssrc.offs + (uint64_t) top_e[k] * esz, esz, nullptr });
++                                }
++                            }
++                            model.prefetch_ranges(pf_reqs.data(), pf_reqs.size());
++                        }
++                    }
++                }
++            } else {
++                pf_prev_il = -1;
++            }
++        }
++
+         return true;
+     }
+ 
+@@ -1151,6 +1301,17 @@
+             LLAMA_LOG_INFO("llama_moe_cache: read from file: %zu calls, %zu ranges, %.2f MiB in %.2f ms (%.2f MiB/s)\n",
+                 stats_file.calls, stats_file.ranges, stats_file.bytes/1024.0/1024.0, stats_file.t_us/1000.0,
+                 stats_file.t_us > 0 ? stats_file.bytes/1024.0/1024.0/(stats_file.t_us/1e6) : 0.0);
++            if (model.has_apr()) {
++                uint64_t hr = 0, mr = 0, hb = 0, mb = 0, pw = 0, su = 0;
++                model.apr_stats(hr, mr, hb, mb, pw, su);
++                const uint64_t tot_r = hr + mr;
++                LLAMA_LOG_INFO("llama_moe_cache: PS5 APR: prefetch hits = %llu/%llu ranges (%.1f%%, %.2f/%.2f MiB), pf_wait = %.2f ms, sync_apr = %.2f ms (%.2f MiB/s)\n",
++                    (unsigned long long) hr, (unsigned long long) tot_r,
++                    tot_r > 0 ? 100.0 * hr / tot_r : 0.0,
++                    hb / 1048576.0, (hb + mb) / 1048576.0,
++                    pw / 1000.0, su / 1000.0,
++                    su > 0 ? (mb / 1048576.0) / (su / 1e6) : 0.0);
++            }
+         }
+     }
+ 
