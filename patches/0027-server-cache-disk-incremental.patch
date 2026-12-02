@@ -1,0 +1,2482 @@
+diff --git a/include/llama.h b/include/llama.h
+index 02a1ded6f..c4546dffe 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -967,6 +967,13 @@ extern "C" {
+                     llama_seq_id   dest_seq_id,
+            llama_state_seq_flags   flags);
+ 
++    LLAMA_API size_t llama_state_seq_set_data_stream(
++            struct llama_context * ctx,
++                    llama_seq_id   dest_seq_id,
++           llama_state_seq_flags   flags,
++             llama_state_read_cb   read_cb,
++                          void *   user_data);
++
+     // PS5LM device parking. A sequence's state in parts, with the tensor data handed to the caller range by
+     // range instead of copied: the caller leaves it where it is, on the device (ggml_backend_rpc_park), and
+     // keeps only the small part (cell positions, layout) that these write to dst and read from src.
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 0eec84c24..3ac43b807 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4455,6 +4455,26 @@ size_t llama_context::state_seq_save_stream(llama_seq_id seq_id, const llama_tok
+     return res;
+ }
+ 
++size_t llama_context::state_seq_set_data_stream(
++        llama_seq_id seq_id, llama_state_seq_flags flags,
++        llama_state_read_cb read_cb, void * user_data) {
++    if (!read_cb) {
++        return 0;
++    }
++    llama_io_read_stream io(read_cb, user_data);
++
++    uint32_t magic_read = 0;
++    io.read(&magic_read, sizeof(magic_read));
++    if (magic_read != io_magic) {
++        throw std::runtime_error("wrong sequence state magic");
++    }
++
++    llama_seq_id seq_id_read = 0;
++    io.read(&seq_id_read, sizeof(seq_id_read));
++
++    return state_seq_read_data(io, seq_id, flags);
++}
++
+ size_t llama_context::state_write_data(llama_io_write_i & io) {
+     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
+ 
+@@ -5527,6 +5547,17 @@ size_t llama_state_seq_load_stream(llama_context * ctx, llama_seq_id dest_seq_id
+     }
+ }
+ 
++size_t llama_state_seq_set_data_stream(llama_context * ctx, llama_seq_id dest_seq_id, llama_state_seq_flags flags, llama_state_read_cb read_cb, void * user_data) {
++    ctx->synchronize();
++
++    try {
++        return ctx->state_seq_set_data_stream(dest_seq_id, flags, read_cb, user_data);
++    } catch (const std::exception & err) {
++        LLAMA_LOG_ERROR("%s: error loading sequence state data stream: %s\n", __func__, err.what());
++        return 0;
++    }
++}
++
+ // compat: llama_batch -> llama_batch_ext -> encode/decode
+ 
+ int llama_context::encode(const llama_batch & batch_inp) {
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 2a3fb5f12..602e14903 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -227,6 +227,12 @@ struct llama_context {
+     llama_state_write_cb   write_cb,
+                   void *   user_data);
+ 
++    size_t state_seq_set_data_stream(
++            llama_seq_id   seq_id,
++   llama_state_seq_flags   flags,
++     llama_state_read_cb   read_cb,
++                  void *   user_data);
++
+     //
+     // perf
+     //
+diff --git a/tools/server/server-disk-io.h b/tools/server/server-disk-io.h
+index bbb0c53e8..07b86704f 100644
+--- a/tools/server/server-disk-io.h
++++ b/tools/server/server-disk-io.h
+@@ -589,6 +589,312 @@ private:
+     disk_fast_hasher     hash_;
+ };
+ 
++// Compact bounded double-buffered async sequential writer (2 x 1 MiB ring + lazy 4 KiB writer buf,
++// strictly 1 background thread). Lets incremental saves push ATTN delta slabs on channel 0 and
++// immediately stream RECR tail on channel 1 in parallel without holding whole-file buffers in RAM.
++// Falls back cleanly to synchronous disk_stream_writer if ring allocation or thread spawn fails.
++class async_disk_stream_writer {
++public:
++    explicit async_disk_stream_writer(
++            size_t slot_cap = kDiskWriterBufSize, int channel = 0, size_t writer_buf_cap = kDiskWriterBufSize)
++        : slot_cap_(std::max<size_t>(slot_cap, 4096)),
++          writer_(std::max<size_t>(writer_buf_cap, 4096), channel) {}
++
++    ~async_disk_stream_writer() {
++        abort();
++    }
++
++    async_disk_stream_writer(const async_disk_stream_writer &)             = delete;
++    async_disk_stream_writer & operator=(const async_disk_stream_writer &) = delete;
++
++    bool open(const std::string & final_path) {
++        abort();
++        if (!writer_.open(final_path)) {
++            return false;
++        }
++        bytes_       = 0;
++        hash_.reset();
++        open_        = true;
++        finishing_   = false;
++        committed_   = false;
++        failed_      = false;
++        sync_mode_   = false;
++        eof_         = false;
++        abort_req_   = false;
++        prod_idx_    = 0;
++        cons_idx_    = 0;
++        active_slot_ = -1;
++
++        try {
++            for (int i = 0; i < kSlots; ++i) {
++                slots_[i].data.resize(slot_cap_);
++                slots_[i].len   = 0;
++                slots_[i].ready = false;
++            }
++            thread_ = std::thread([this]() { writer_loop(); });
++        } catch (...) {
++            // Fall back cleanly to synchronous disk_stream_writer on OOM or thread failure.
++            for (int i = 0; i < kSlots; ++i) {
++                std::vector<uint8_t>().swap(slots_[i].data);
++                slots_[i].len   = 0;
++                slots_[i].ready = false;
++            }
++            sync_mode_ = true;
++        }
++        return true;
++    }
++
++    bool write(const void * data, size_t size) {
++        if (!open_ || finishing_) {
++            return false;
++        }
++        if (size == 0) {
++            return true;
++        }
++        hash_.update(data, size);
++        bytes_ += size;
++
++        if (sync_mode_) {
++            if (!writer_.write(data, size)) {
++                failed_ = true;
++                return false;
++            }
++            return true;
++        }
++
++        const uint8_t * p = static_cast<const uint8_t *>(data);
++        while (size > 0) {
++            if (active_slot_ < 0) {
++                if (!acquire_free_slot()) {
++                    return false;
++                }
++            }
++            Slot & s = slots_[active_slot_];
++            const size_t avail = slot_cap_ - s.len;
++            const size_t take  = std::min(size, avail);
++            std::memcpy(s.data.data() + s.len, p, take);
++            s.len += take;
++            p     += take;
++            size  -= take;
++            if (s.len == slot_cap_) {
++                submit_active_slot();
++            }
++        }
++        return true;
++    }
++
++    // Signals EOF to the background writer thread without blocking for final SSD flush.
++    bool finish_async() {
++        if (!open_) {
++            return committed_;
++        }
++        if (finishing_) {
++            return !failed_;
++        }
++        finishing_ = true;
++
++        if (sync_mode_) {
++            const bool ok = !failed_ && writer_.finish();
++            if (!ok) {
++                writer_.abort();
++                failed_ = true;
++            } else {
++                committed_ = true;
++            }
++            open_ = false;
++            return ok;
++        }
++
++        if (active_slot_ >= 0) {
++            if (slots_[active_slot_].len > 0) {
++                submit_active_slot();
++            } else {
++                active_slot_ = -1;
++            }
++        }
++        bool ok = false;
++        {
++            std::lock_guard<std::mutex> lock(mu_);
++            eof_ = true;
++            ok   = !failed_;
++        }
++        cv_.notify_all();
++        return ok;
++    }
++
++    bool wait_finish() {
++        if (sync_mode_) {
++            if (open_ && !finishing_) {
++                return finish_async();
++            }
++            return committed_ && !failed_;
++        }
++        if (open_ && !finishing_) {
++            (void) finish_async();
++        }
++        if (thread_.joinable()) {
++            thread_.join();
++        }
++        free_slots();
++        open_ = false;
++        return committed_ && !failed_;
++    }
++
++    void abort() {
++        if (sync_mode_) {
++            if (open_) {
++                writer_.abort();
++                open_ = false;
++            }
++            free_slots();
++            return;
++        }
++        if (thread_.joinable()) {
++            {
++                std::lock_guard<std::mutex> lock(mu_);
++                abort_req_ = true;
++            }
++            cv_.notify_all();
++            thread_.join();
++        } else if (open_) {
++            writer_.abort();
++        }
++        free_slots();
++        open_        = false;
++        finishing_   = false;
++        active_slot_ = -1;
++    }
++
++    size_t bytes_written() const {
++        return bytes_;
++    }
++
++    uint64_t checksum() const {
++        return hash_.checksum();
++    }
++
++private:
++    static constexpr int kSlots = 2;
++
++    struct Slot {
++        std::vector<uint8_t> data;
++        size_t               len   = 0;
++        bool                 ready = false;
++    };
++
++    bool acquire_free_slot() {
++        std::unique_lock<std::mutex> lock(mu_);
++        cv_.wait(lock, [&]() {
++            return !slots_[prod_idx_].ready || failed_ || abort_req_;
++        });
++        if (failed_ || abort_req_) {
++            return false;
++        }
++        active_slot_             = prod_idx_;
++        slots_[active_slot_].len = 0;
++        return true;
++    }
++
++    void submit_active_slot() {
++        const int idx = active_slot_;
++        active_slot_  = -1;
++        {
++            std::lock_guard<std::mutex> lock(mu_);
++            slots_[idx].ready = true;
++            prod_idx_         = (prod_idx_ + 1) % kSlots;
++        }
++        cv_.notify_all();
++    }
++
++    void writer_loop() {
++        bool ok = true;
++        while (true) {
++            int idx = -1;
++            bool do_finish = false;
++            bool do_abort  = false;
++            {
++                std::unique_lock<std::mutex> lock(mu_);
++                cv_.wait(lock, [&]() {
++                    return slots_[cons_idx_].ready || eof_ || abort_req_;
++                });
++                if (abort_req_) {
++                    do_abort = true;
++                } else if (slots_[cons_idx_].ready) {
++                    idx = cons_idx_;
++                } else if (eof_) {
++                    do_finish = true;
++                }
++            }
++            if (do_abort) {
++                writer_.abort();
++                std::lock_guard<std::mutex> lock(mu_);
++                failed_ = true;
++                cv_.notify_all();
++                return;
++            }
++            if (do_finish) {
++                if (ok) {
++                    ok = writer_.finish();
++                }
++                if (!ok) {
++                    writer_.abort();
++                }
++                std::lock_guard<std::mutex> lock(mu_);
++                committed_ = ok;
++                if (!ok) {
++                    failed_ = true;
++                }
++                cv_.notify_all();
++                return;
++            }
++            if (ok && slots_[idx].len > 0) {
++                ok = writer_.write(slots_[idx].data.data(), slots_[idx].len);
++            }
++            {
++                std::lock_guard<std::mutex> lock(mu_);
++                slots_[idx].len   = 0;
++                slots_[idx].ready = false;
++                cons_idx_         = (cons_idx_ + 1) % kSlots;
++                if (!ok) {
++                    failed_ = true;
++                }
++            }
++            cv_.notify_all();
++            if (!ok) {
++                writer_.abort();
++                return;
++            }
++        }
++    }
++
++    void free_slots() {
++        for (int i = 0; i < kSlots; ++i) {
++            std::vector<uint8_t>().swap(slots_[i].data);
++            slots_[i].len   = 0;
++            slots_[i].ready = false;
++        }
++    }
++
++    size_t                  slot_cap_;
++    disk_stream_writer      writer_;
++    Slot                    slots_[kSlots];
++    mutable std::mutex      mu_;
++    std::condition_variable cv_;
++    bool                    open_        = false;
++    bool                    finishing_   = false;
++    bool                    committed_   = false;
++    bool                    failed_      = false;
++    bool                    sync_mode_   = false;
++    bool                    eof_         = false;
++    bool                    abort_req_   = false;
++    int                     prod_idx_    = 0;
++    int                     cons_idx_    = 0;
++    int                     active_slot_ = -1;
++    size_t                  bytes_       = 0;
++    disk_fast_hasher        hash_;
++    std::thread             thread_;
++};
++
+ // WC-safe sequential buffered reader (compact 4 MiB default buffer):
+ //   - Always computes checksum over cached buf_ BEFORE memcpy into dst (never reads from dst).
+ //   - Only takes >= 1 MiB direct ::read(fd, dst, ...) bypass when dst_is_cached == true
+@@ -699,6 +1005,45 @@ public:
+         return true;
+     }
+ 
++    // Streams `size` bytes via callback directly from the cached internal slab (WC-safe: hashes
++    // cached buf_ BEFORE calling fn, so fn may perform write-only memcpy straight into VRAM host_ptr).
++    template <typename Fn>
++    bool read_chunks(size_t size, Fn && fn) {
++        if (fd_ < 0) {
++            return false;
++        }
++        while (size > 0) {
++            if (pos_ < len_) {
++                const size_t avail = len_ - pos_;
++                const size_t take  = std::min(size, avail);
++                const uint8_t * ptr = buf_.data() + pos_;
++                hash_.update(ptr, take);
++                bytes_read_          += take;
++                buffered_read_bytes_ += take;
++                pos_                 += take;
++                size                 -= take;
++                if (!fn(ptr, take)) {
++                    return false;
++                }
++                continue;
++            }
++            if (buf_.empty()) {
++                buf_.resize(buf_cap_);
++            }
++            pos_ = 0;
++            const int64_t got = server_disk_io_detail::posix_read_once(fd_, buf_.data(), buf_cap_);
++            if (got <= 0) {
++                len_ = 0;
++                if (got < 0) {
++                    io_error_ = true;
++                }
++                return false;
++            }
++            len_ = static_cast<size_t>(got);
++        }
++        return true;
++    }
++
+     bool at_eof() {
+         if (io_error_) {
+             return false;
+@@ -780,6 +1125,280 @@ private:
+     disk_fast_hasher     hash_;
+ };
+ 
++// Compact bounded 2-slot prefetch reader (2 x 2 MiB = 4 MiB max per reader, strictly 1 thread).
++// Used by incremental multi-file loads (>= 2 segment files) to overlap SSD reads of file i+1
++// while streaming file i into GPU VRAM within a <= 8 MiB total DirectMemory budget.
++// Strictly WC-safe: ALWAYS reads into CPU-cached ring slots and hashes cached RAM BEFORE
++// memcpy into dst or invoking read_chunks() (never performs CPU reads from WC VRAM dst).
++class prefetch_disk_stream_reader {
++public:
++    static constexpr size_t kDefaultSlotCap = 2u << 20; // 2 MiB x 2 = 4 MiB max per reader
++
++    explicit prefetch_disk_stream_reader(size_t slot_cap = kDefaultSlotCap)
++        : slot_cap_(std::max<size_t>(slot_cap, 4096)) {}
++
++    ~prefetch_disk_stream_reader() {
++        close();
++    }
++
++    prefetch_disk_stream_reader(const prefetch_disk_stream_reader &)             = delete;
++    prefetch_disk_stream_reader & operator=(const prefetch_disk_stream_reader &) = delete;
++
++    bool open(const std::string & path) {
++        close();
++#ifdef _WIN32
++        const int fd = ::_open(path.c_str(), _O_RDONLY | _O_BINARY);
++#else
++        const int fd = ::open(path.c_str(), O_RDONLY);
++#endif
++        if (fd < 0) {
++            return false;
++        }
++        fd_                  = fd;
++        bytes_read_          = 0;
++        buffered_read_bytes_ = 0;
++        io_error_            = false;
++        eof_                 = false;
++        stop_                = false;
++        prod_idx_            = 0;
++        cons_idx_            = 0;
++        active_slot_         = -1;
++        hash_.reset();
++
++        try {
++            for (int i = 0; i < kSlots; ++i) {
++                slots_[i].data.resize(slot_cap_);
++                slots_[i].pos   = 0;
++                slots_[i].len   = 0;
++                slots_[i].ready = false;
++            }
++            thread_ = std::thread([this]() { reader_loop(); });
++        } catch (...) {
++            close();
++            return false;
++        }
++        return true;
++    }
++
++    bool read(void * dst, size_t size) {
++        if (fd_ < 0) {
++            return false;
++        }
++        uint8_t * out = static_cast<uint8_t *>(dst);
++        while (size > 0) {
++            if (active_slot_ < 0) {
++                if (!acquire_slot()) {
++                    return false;
++                }
++            }
++            Slot & s = slots_[active_slot_];
++            const size_t avail  = s.len - s.pos;
++            const size_t take   = std::min(size, avail);
++            const uint8_t * src = s.data.data() + s.pos;
++            // Hash CPU-cached ring slot FIRST, then write-only memcpy to dst (WC VRAM safe).
++            hash_.update(src, take);
++            std::memcpy(out, src, take);
++            bytes_read_          += take;
++            buffered_read_bytes_ += take;
++            s.pos                += take;
++            out                  += take;
++            size                 -= take;
++            if (s.pos == s.len) {
++                release_active_slot();
++            }
++        }
++        return true;
++    }
++
++    // Zero-extra-copy streaming out of CPU-cached ring slots (hashes cached ptr before fn).
++    template <typename Fn>
++    bool read_chunks(size_t size, Fn && fn) {
++        if (fd_ < 0) {
++            return false;
++        }
++        while (size > 0) {
++            if (active_slot_ < 0) {
++                if (!acquire_slot()) {
++                    return false;
++                }
++            }
++            Slot & s = slots_[active_slot_];
++            const size_t avail  = s.len - s.pos;
++            const size_t take   = std::min(size, avail);
++            const uint8_t * ptr = s.data.data() + s.pos;
++            hash_.update(ptr, take);
++            bytes_read_          += take;
++            buffered_read_bytes_ += take;
++            const bool cb_ok = fn(ptr, take);
++            s.pos += take;
++            size  -= take;
++            if (s.pos == s.len) {
++                release_active_slot();
++            }
++            if (!cb_ok) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    bool at_eof() {
++        if (active_slot_ >= 0) {
++            if (slots_[active_slot_].pos < slots_[active_slot_].len) {
++                return false;
++            }
++            release_active_slot();
++        }
++        if (fd_ < 0) {
++            return !io_error_;
++        }
++        std::unique_lock<std::mutex> lock(mu_);
++        cv_.wait(lock, [&]() {
++            return slots_[cons_idx_].ready || eof_ || io_error_;
++        });
++        if (io_error_) {
++            return false;
++        }
++        if (slots_[cons_idx_].ready && slots_[cons_idx_].len > 0) {
++            return false;
++        }
++        return eof_;
++    }
++
++    size_t bytes_read() const {
++        return bytes_read_;
++    }
++
++    size_t direct_read_bytes() const {
++        return 0;
++    }
++
++    size_t buffered_read_bytes() const {
++        return buffered_read_bytes_;
++    }
++
++    uint64_t checksum() const {
++        return hash_.checksum();
++    }
++
++    bool has_error() const {
++        std::lock_guard<std::mutex> lock(mu_);
++        return io_error_;
++    }
++
++    void close() {
++        if (thread_.joinable()) {
++            {
++                std::lock_guard<std::mutex> lock(mu_);
++                stop_ = true;
++            }
++            cv_.notify_all();
++            thread_.join();
++        }
++        for (int i = 0; i < kSlots; ++i) {
++            std::vector<uint8_t>().swap(slots_[i].data);
++            slots_[i].pos   = 0;
++            slots_[i].len   = 0;
++            slots_[i].ready = false;
++        }
++        if (fd_ >= 0) {
++            server_disk_io_detail::close_fd(fd_);
++            fd_ = -1;
++        }
++        active_slot_ = -1;
++        prod_idx_    = 0;
++        cons_idx_    = 0;
++        eof_         = false;
++        stop_        = false;
++    }
++
++private:
++    static constexpr int kSlots = 2;
++
++    struct Slot {
++        std::vector<uint8_t> data;
++        size_t               pos   = 0;
++        size_t               len   = 0;
++        bool                 ready = false;
++    };
++
++    bool acquire_slot() {
++        std::unique_lock<std::mutex> lock(mu_);
++        cv_.wait(lock, [&]() {
++            return slots_[cons_idx_].ready || eof_ || io_error_;
++        });
++        if (!slots_[cons_idx_].ready) {
++            return false;
++        }
++        active_slot_ = cons_idx_;
++        return true;
++    }
++
++    void release_active_slot() {
++        const int idx = active_slot_;
++        active_slot_  = -1;
++        {
++            std::lock_guard<std::mutex> lock(mu_);
++            slots_[idx].pos   = 0;
++            slots_[idx].len   = 0;
++            slots_[idx].ready = false;
++            cons_idx_         = (cons_idx_ + 1) % kSlots;
++        }
++        cv_.notify_all();
++    }
++
++    void reader_loop() {
++        while (true) {
++            int idx = -1;
++            {
++                std::unique_lock<std::mutex> lock(mu_);
++                cv_.wait(lock, [&]() {
++                    return !slots_[prod_idx_].ready || stop_;
++                });
++                if (stop_) {
++                    return;
++                }
++                idx = prod_idx_;
++            }
++            const int64_t got = server_disk_io_detail::posix_read_once(fd_, slots_[idx].data.data(), slot_cap_);
++            {
++                std::lock_guard<std::mutex> lock(mu_);
++                if (got < 0) {
++                    io_error_ = true;
++                    cv_.notify_all();
++                    return;
++                }
++                if (got == 0) {
++                    eof_ = true;
++                    cv_.notify_all();
++                    return;
++                }
++                slots_[idx].pos   = 0;
++                slots_[idx].len   = static_cast<size_t>(got);
++                slots_[idx].ready = true;
++                prod_idx_         = (prod_idx_ + 1) % kSlots;
++            }
++            cv_.notify_all();
++        }
++    }
++
++    size_t                  slot_cap_;
++    int                     fd_                  = -1;
++    Slot                    slots_[kSlots];
++    mutable std::mutex      mu_;
++    std::condition_variable cv_;
++    int                     prod_idx_            = 0;
++    int                     cons_idx_            = 0;
++    int                     active_slot_         = -1;
++    bool                    eof_                 = false;
++    bool                    io_error_            = false;
++    bool                    stop_                = false;
++    size_t                  bytes_read_          = 0;
++    size_t                  buffered_read_bytes_ = 0;
++    disk_fast_hasher        hash_;
++    std::thread             thread_;
++};
++
+ // Lightweight single-thread background unlink queue so deleting restored disk cache
+ // files never adds 66-120 ms of synchronous unlink latency onto the load / TTFT path.
+ class disk_unlink_queue {
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 33c9f227b..439f323e8 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1,6 +1,7 @@
+ #include "server-slot-sched.h"
+ 
+ #include "common.h"
++#include "ggml-backend.h"
+ #include "llama.h"
+ #include "log.h"
+ 
+@@ -10,7 +11,9 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <filesystem>
++#include <memory>
+ #include <thread>
++#include <unordered_set>
+ 
+ #if defined(__GNUC__) || defined(__clang__)
+ extern "C" __attribute__((weak)) void ps5lm_heap_trim(void);
+@@ -84,6 +87,453 @@ namespace {
+ constexpr uint32_t kPchkMagic   = 0x4B484350u; // "PCHK"
+ constexpr uint32_t kPchkVersion = 1;
+ 
++constexpr uint32_t kPartMagic           = 0x31545250u; // "PRT1"
++constexpr uint32_t kPartVersion         = 1;
++constexpr size_t   kIncrMaxAttnSegs     = 32;
++constexpr size_t   kIncrPrefetchSlotCap = prefetch_disk_stream_reader::kDefaultSlotCap; // 2 MiB x 2 = 4 MiB/reader
++constexpr size_t   kIncrWriterSlotCap   = kDiskWriterBufSize;                           // 1 MiB x 2 = 2 MiB async writer ring
++constexpr size_t   kIncrGpuTransferCap  = kDiskWriterBufSize;                           // 1 MiB GPU DMA staging chunk
++
++enum disk_part_kind : uint32_t {
++    DISK_PART_ATTN      = 1,
++    DISK_PART_RECR_TAIL = 2,
++    DISK_PART_RECR_CKPT = 3,
++};
++
++struct disk_part_header {
++    uint32_t  magic        = kPartMagic;
++    uint32_t  version      = kPartVersion;
++    uint32_t  kind         = 0;
++    uint32_t  reserved     = 0;
++    llama_pos pos_min      = 0;
++    llama_pos pos_max      = 0;
++    uint64_t  meta_size    = 0;
++    uint64_t  payload_size = 0;
++};
++static_assert(sizeof(disk_part_header) == 40, "unexpected disk_part_header size");
++
++enum class incr_load_mode {
++    none = 0,
++    attn_only,
++    case1_tail,
++    case2_ckpt,
++};
++
++struct incr_load_plan {
++    incr_load_mode         mode     = incr_load_mode::none;
++    size_t                 n_segs   = 0;
++    const disk_recr_ckpt * ckpt     = nullptr;
++    llama_pos              pos_next = 0;
++};
++
++incr_load_plan plan_incremental_load(
++        const server_prompt_cache_state & state,
++        int lcp_cur,
++        const server_tokens & tokens_new) {
++    incr_load_plan plan;
++    if (!state.disk_is_incremental || lcp_cur <= 0) {
++        return plan;
++    }
++
++    const bool      has_recr       = (state.disk_park_parts & (1u << LLAMA_STATE_PARK_RECR)) != 0;
++    const bool      has_new_tokens = (lcp_cur < (int) tokens_new.size());
++    const llama_pos pos_next_lcp   = state.prompt.tokens.pos_next(lcp_cur);
++    const llama_pos pos_eval       = pos_next_lcp - (has_new_tokens ? 0 : 1);
++    const llama_pos pos_min_thold  = std::max<llama_pos>(0, pos_eval);
++    plan.pos_next = pos_next_lcp;
++
++    if (!has_recr) {
++        size_t n_segs = 0;
++        for (const auto & seg : state.disk_attn_segs) {
++            if (seg.kv_begin < pos_next_lcp || n_segs == 0) {
++                ++n_segs;
++            } else {
++                break;
++            }
++        }
++        if (n_segs == 0 && !state.disk_attn_segs.empty()) {
++            return plan;
++        }
++        plan.mode   = incr_load_mode::attn_only;
++        plan.n_segs = n_segs;
++        return plan;
++    }
++
++    // Case 1: full prefix match with usable recr_tail (tail.pos_min < pos_min_thold leaves >= 1 token to eval)
++    if (lcp_cur == (int) state.prompt.tokens.size() &&
++        state.disk_recr_tail.file != nullptr &&
++        state.disk_recr_tail.pos_min >= 0 &&
++        state.disk_recr_tail.pos_min < pos_min_thold) {
++        plan.mode   = incr_load_mode::case1_tail;
++        plan.n_segs = state.disk_attn_segs.size();
++        return plan;
++    }
++
++    // Case 2: partial match or exact replay -> pick newest matching recr_ckpt (matches server_prompt::get_reuse)
++    for (auto it = state.disk_recr_ckpts.rbegin(); it != state.disk_recr_ckpts.rend(); ++it) {
++        const auto & c = *it;
++        if (c.file == nullptr || c.n_tokens <= 0 || c.n_tokens > (int64_t) lcp_cur) {
++            continue;
++        }
++        if (c.pos_min < 0 || c.pos_max < 0) {
++            continue;
++        }
++        if (c.pos_max < pos_min_thold && c.pos_min < pos_min_thold) {
++            size_t n_segs = 0;
++            for (const auto & seg : state.disk_attn_segs) {
++                if (seg.kv_begin <= c.pos_max) {
++                    ++n_segs;
++                } else {
++                    break;
++                }
++            }
++            if ((state.disk_park_parts & (1u << LLAMA_STATE_PARK_ATTN)) != 0) {
++                if (n_segs == 0 || state.disk_attn_segs[n_segs - 1].kv_end < c.pos_max + 1) {
++                    continue;
++                }
++            }
++            plan.mode   = incr_load_mode::case2_ckpt;
++            plan.n_segs = n_segs;
++            plan.ckpt   = &c;
++            return plan;
++        }
++    }
++
++    return plan;
++}
++
++template <typename WriterT>
++struct park_tensor_write_ctx {
++    WriterT *            writer    = nullptr;
++    std::vector<uint8_t> staging;
++    size_t               bytes_fed = 0;
++    bool                 ok        = true;
++};
++
++template <typename WriterT>
++bool park_tensor_write_cb(void * user_data, struct ggml_tensor * tensor, size_t offset, size_t size, size_t /*meta_pos*/) {
++    auto * ctx = static_cast<park_tensor_write_ctx<WriterT> *>(user_data);
++    if (!ctx->ok || size == 0) {
++        return ctx->ok;
++    }
++    // Only read directly through host_ptr when backing memory is CPU-cached;
++    // uncached write-combined VRAM (e.g. PS5 RADV) crawls on CPU reads (~25 MB/s),
++    // so fall back to transfer_queue DMA via ggml_backend_tensor_get.
++    if (const void * host_ptr = ggml_backend_tensor_host_ptr(tensor)) {
++        if (ggml_backend_tensor_host_ptr_is_cached(tensor)) {
++            if (!ctx->writer->write(static_cast<const uint8_t *>(host_ptr) + offset, size)) {
++                ctx->ok = false;
++                return false;
++            }
++            ctx->bytes_fed += size;
++            return true;
++        }
++    }
++    const size_t need = std::min(size, kIncrGpuTransferCap);
++    if (ctx->staging.size() < need) {
++        try {
++            ctx->staging.resize(need);
++        } catch (...) {
++            ctx->ok = false;
++            return false;
++        }
++    }
++    size_t done = 0;
++    while (done < size) {
++        const size_t n = std::min(kIncrGpuTransferCap, size - done);
++        ggml_backend_tensor_get(tensor, ctx->staging.data(), offset + done, n);
++        if (!ctx->writer->write(ctx->staging.data(), n)) {
++            ctx->ok = false;
++            return false;
++        }
++        done           += n;
++        ctx->bytes_fed += n;
++    }
++    return true;
++}
++
++template <typename ReaderT>
++struct park_tensor_read_ctx {
++    ReaderT * reader    = nullptr;
++    size_t    bytes_fed = 0;
++    bool      ok        = true;
++};
++
++template <typename ReaderT>
++bool park_tensor_read_cb(void * user_data, struct ggml_tensor * tensor, size_t offset, size_t size, size_t /*meta_pos*/) {
++    auto * ctx = static_cast<park_tensor_read_ctx<ReaderT> *>(user_data);
++    if (!ctx->ok || size == 0) {
++        return ctx->ok;
++    }
++    // ctx->synchronize() already ran on entry to llama_state_seq_park_set.
++    // read_chunks() always hashes CPU-cached host slabs FIRST, so write-only memcpy into
++    // coherent VRAM host_ptr is 100% WC-safe and avoids Vulkan staging copies.
++    void * host_ptr = ggml_backend_tensor_host_ptr(tensor);
++    size_t done = 0;
++    const bool r = ctx->reader->read_chunks(size, [&](const uint8_t * ptr, size_t take) -> bool {
++        if (host_ptr != nullptr) {
++            std::memcpy(static_cast<uint8_t *>(host_ptr) + offset + done, ptr, take);
++        } else {
++            ggml_backend_tensor_set(tensor, ptr, offset + done, take);
++        }
++        done           += take;
++        ctx->bytes_fed += take;
++        return true;
++    });
++    if (!r || done != size) {
++        ctx->ok = false;
++        return false;
++    }
++    return true;
++}
++
++template <typename ReaderT>
++struct bounded_stream_read_ctx {
++    ReaderT * reader     = nullptr;
++    size_t    limit      = 0;
++    size_t    bytes_read = 0;
++};
++
++template <typename ReaderT>
++bool bounded_stream_read_cb(void * dst, size_t size, void * user_data) {
++    auto * ctx = static_cast<bounded_stream_read_ctx<ReaderT> *>(user_data);
++    if (size > ctx->limit - ctx->bytes_read) {
++        return false;
++    }
++    if (!ctx->reader->read(dst, size)) {
++        return false;
++    }
++    ctx->bytes_read += size;
++    return true;
++}
++
++template <typename WriterT>
++bool write_park_part_file(
++        WriterT & writer,
++        const std::string & path,
++        llama_context * ctx_tgt,
++        int32_t id_slot,
++        int part,
++        llama_pos base_pos,
++        disk_part_kind kind,
++        llama_pos pos_min,
++        llama_pos pos_max,
++        size_t expected_meta_size,
++        size_t expected_tensor_bytes,
++        std::vector<uint8_t> & meta_out,
++        uint64_t * out_hash,
++        size_t * out_bytes,
++        bool async_finish) {
++    if (!writer.open(path)) {
++        return false;
++    }
++    disk_part_header hdr;
++    hdr.kind         = static_cast<uint32_t>(kind);
++    hdr.pos_min      = pos_min;
++    hdr.pos_max      = pos_max;
++    hdr.meta_size    = expected_meta_size;
++    hdr.payload_size = expected_tensor_bytes;
++
++    bool ok = writer.write(&hdr, sizeof(hdr));
++    if (ok) {
++        try {
++            meta_out.assign(expected_meta_size, 0);
++        } catch (...) {
++            ok = false;
++        }
++    }
++    if (ok) {
++        park_tensor_write_ctx<WriterT> wctx;
++        wctx.writer = &writer;
++        const size_t n_meta = llama_state_seq_park_get(
++                ctx_tgt, id_slot, part, base_pos,
++                meta_out.data(), meta_out.size(),
++                park_tensor_write_cb<WriterT>, &wctx, nullptr);
++        ok = wctx.ok && n_meta == expected_meta_size && wctx.bytes_fed == expected_tensor_bytes;
++    }
++    if (ok && expected_meta_size > 0) {
++        ok = writer.write(meta_out.data(), meta_out.size());
++    }
++    uint64_t payload_hash = 0;
++    if (ok) {
++        payload_hash = writer.checksum();
++        ok = writer.write(&payload_hash, sizeof(payload_hash));
++    }
++    if (ok) {
++        if constexpr (std::is_same_v<WriterT, async_disk_stream_writer>) {
++            ok = async_finish ? writer.finish_async() : writer.wait_finish();
++        } else {
++            (void) async_finish;
++            ok = writer.finish();
++        }
++    }
++    if (!ok) {
++        writer.abort();
++        meta_out.clear();
++        return false;
++    }
++    if (out_hash) {
++        *out_hash = payload_hash;
++    }
++    if (out_bytes) {
++        *out_bytes = writer.bytes_written();
++    }
++    return true;
++}
++
++bool write_recr_ckpt_part_file(
++        const std::string & path,
++        const common_prompt_checkpoint & ckpt,
++        int channel,
++        size_t * out_bytes,
++        uint64_t * out_file_hash,
++        uint64_t * out_raw_hash) {
++    const size_t est = sizeof(disk_part_header) + ckpt.data_tgt.size() + sizeof(uint64_t);
++    disk_stream_writer writer(std::max<size_t>(4096, std::min<size_t>(kDiskWriterBufSize, est)), channel);
++    if (!writer.open(path)) {
++        return false;
++    }
++    disk_part_header hdr;
++    hdr.kind         = static_cast<uint32_t>(DISK_PART_RECR_CKPT);
++    hdr.pos_min      = ckpt.pos_min;
++    hdr.pos_max      = ckpt.pos_max;
++    hdr.meta_size    = 0;
++    hdr.payload_size = ckpt.data_tgt.size();
++
++    bool ok = writer.write(&hdr, sizeof(hdr))
++           && (ckpt.data_tgt.empty() || writer.write(ckpt.data_tgt.data(), ckpt.data_tgt.size()));
++    const uint64_t payload_hash = ok ? writer.checksum() : 0;
++    ok = ok && writer.write(&payload_hash, sizeof(payload_hash)) && writer.finish();
++    if (!ok) {
++        writer.abort();
++        return false;
++    }
++    if (out_bytes) {
++        *out_bytes = writer.bytes_written();
++    }
++    if (out_file_hash) {
++        *out_file_hash = payload_hash;
++    }
++    if (out_raw_hash) {
++        *out_raw_hash = fast_hash64(ckpt.data_tgt.data(), ckpt.data_tgt.size());
++    }
++    return true;
++}
++
++template <typename ReaderT>
++bool read_park_part_file(
++        ReaderT & reader,
++        llama_context * ctx_tgt,
++        int32_t id_slot,
++        int part,
++        bool append,
++        disk_part_kind expected_kind,
++        const std::vector<uint8_t> & expected_meta,
++        size_t expected_tensor_bytes,
++        size_t expected_file_bytes,
++        uint64_t expected_file_hash) {
++    disk_part_header hdr;
++    if (!reader.read(&hdr, sizeof(hdr))) {
++        return false;
++    }
++    if (hdr.magic != kPartMagic || hdr.version != kPartVersion ||
++        hdr.kind != static_cast<uint32_t>(expected_kind) ||
++        hdr.meta_size != expected_meta.size() ||
++        hdr.payload_size != expected_tensor_bytes) {
++        return false;
++    }
++    park_tensor_read_ctx<ReaderT> rctx;
++    rctx.reader = &reader;
++    const size_t n_meta = llama_state_seq_park_set(
++            ctx_tgt, id_slot, part, append,
++            expected_meta.data(), expected_meta.size(),
++            park_tensor_read_cb<ReaderT>, &rctx);
++    if (!rctx.ok || n_meta != expected_meta.size() || rctx.bytes_fed != expected_tensor_bytes) {
++        return false;
++    }
++    if (expected_meta.size() > 0) {
++        std::vector<uint8_t> file_meta;
++        try {
++            file_meta.resize(expected_meta.size());
++        } catch (...) {
++            return false;
++        }
++        if (!reader.read(file_meta.data(), file_meta.size()) ||
++            std::memcmp(file_meta.data(), expected_meta.data(), expected_meta.size()) != 0) {
++            return false;
++        }
++    }
++    const uint64_t computed_hash = reader.checksum();
++    uint64_t footer_hash = 0;
++    return reader.read(&footer_hash, sizeof(footer_hash))
++        && computed_hash == footer_hash
++        && (expected_file_hash == 0 || computed_hash == expected_file_hash)
++        && reader.bytes_read() == expected_file_bytes
++        && reader.at_eof();
++}
++
++template <typename ReaderT>
++bool read_recr_ckpt_part_file(
++        ReaderT & reader,
++        llama_context * ctx_tgt,
++        int32_t id_slot,
++        const disk_recr_ckpt & ckpt) {
++    disk_part_header hdr;
++    if (!reader.read(&hdr, sizeof(hdr))) {
++        return false;
++    }
++    if (hdr.magic != kPartMagic || hdr.version != kPartVersion ||
++        hdr.kind != static_cast<uint32_t>(DISK_PART_RECR_CKPT) ||
++        hdr.meta_size != 0 ||
++        hdr.payload_size != ckpt.raw_size ||
++        hdr.pos_min != ckpt.pos_min ||
++        hdr.pos_max != ckpt.pos_max) {
++        return false;
++    }
++    bounded_stream_read_ctx<ReaderT> bctx;
++    bctx.reader = &reader;
++    bctx.limit  = ckpt.raw_size;
++    const size_t n_set = llama_state_seq_set_data_stream(
++            ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY,
++            bounded_stream_read_cb<ReaderT>, &bctx);
++    if (n_set != ckpt.raw_size || bctx.bytes_read != ckpt.raw_size) {
++        return false;
++    }
++    const uint64_t computed_hash = reader.checksum();
++    uint64_t footer_hash = 0;
++    return reader.read(&footer_hash, sizeof(footer_hash))
++        && computed_hash == footer_hash
++        && (ckpt.file->hash == 0 || computed_hash == ckpt.file->hash)
++        && reader.bytes_read() == ckpt.file->bytes
++        && reader.at_eof();
++}
++
++void set_ref_unlink_mode(std::shared_ptr<disk_file_ref> & ref, disk_unlink_queue * queue) {
++    if (ref && ref.use_count() == 1) {
++        ref->defer_queue = queue;
++    }
++}
++
++bool can_trim_reuse_seg(llama_pos kv_begin, llama_pos file_kv_end, llama_pos trim_end) {
++    if (trim_end <= kv_begin || trim_end >= file_kv_end) {
++        return false;
++    }
++    const llama_pos kept   = trim_end - kv_begin;
++    const llama_pos wasted = file_kv_end - trim_end;
++    // Reuse a partially-rewound segment when the valid prefix dominates the rewound tail
++    // (the exact pattern of Case 2 checkpoint rewinds on hybrid models).
++    return kept >= 64 && wasted <= 512 && (kept >= wasted * 2 || wasted <= 32);
++}
++
++size_t compute_lcp_tokens(const llama_tokens & a, const llama_tokens & b) {
++    const size_t n = std::min(a.size(), b.size());
++    size_t i = 0;
++    while (i < n && a[i] == b[i]) {
++        ++i;
++    }
++    return i;
++}
++
+ struct thread_join_guard {
+     std::thread & t;
+     ~thread_join_guard() {
+@@ -149,6 +599,19 @@ server_prompt_cache::server_prompt_cache(
+ }
+ 
+ server_prompt_cache::~server_prompt_cache() {
++    for (auto & kv : active_slots) {
++        for (auto & seg : kv.second.attn_segs) {
++            if (seg.file) {
++                seg.file->defer_queue = nullptr;
++            }
++        }
++        for (auto & ckpt : kv.second.recr_ckpts) {
++            if (ckpt.file) {
++                ckpt.file->defer_queue = nullptr;
++            }
++        }
++    }
++    active_slots.clear();
+     for (auto & state : states) {
+         remove_disk_file(state);
+     }
+@@ -167,22 +630,42 @@ size_t server_prompt_cache::ram_size() const {
+ 
+ size_t server_prompt_cache::disk_size() const {
+     size_t res = 0;
++    std::unordered_set<const disk_file_ref *> seen;
++
++    const auto add_ref = [&](const std::shared_ptr<disk_file_ref> & ref) {
++        if (ref && seen.insert(ref.get()).second) {
++            res += ref->bytes;
++        }
++    };
+ 
+     for (const auto & state : states) {
+-        res += state.disk_size();
++        if (state.disk_is_incremental) {
++            for (const auto & seg : state.disk_attn_segs) {
++                add_ref(seg.file);
++            }
++            add_ref(state.disk_recr_tail.file);
++            for (const auto & ckpt : state.disk_recr_ckpts) {
++                add_ref(ckpt.file);
++            }
++        } else {
++            res += state.disk_size();
++        }
++    }
++
++    for (const auto & kv : active_slots) {
++        for (const auto & seg : kv.second.attn_segs) {
++            add_ref(seg.file);
++        }
++        for (const auto & ckpt : kv.second.recr_ckpts) {
++            add_ref(ckpt.file);
++        }
+     }
+ 
+     return res;
+ }
+ 
+ size_t server_prompt_cache::size() const {
+-    size_t res = 0;
+-
+-    for (const auto & state : states) {
+-        res += state.size();
+-    }
+-
+-    return res;
++    return ram_size() + disk_size();
+ }
+ 
+ size_t server_prompt_cache::n_tokens() const {
+@@ -208,14 +691,27 @@ void server_prompt_cache::remove_disk_file(server_prompt_cache_state & state) {
+         std::remove(state.disk_ckpt_path.c_str());
+         state.disk_ckpt_path.clear();
+     }
+-    state.disk_size_tgt     = 0;
+-    state.disk_size_dft     = 0;
+-    state.disk_header_bytes = 0;
+-    state.disk_ckpt_size    = 0;
+-    state.disk_hash_tgt     = 0;
+-    state.disk_hash_dft     = 0;
+-    state.disk_hash_ckpt    = 0;
+-    state.disk_is_seq_file  = false;
++    for (auto & seg : state.disk_attn_segs) {
++        set_ref_unlink_mode(seg.file, nullptr);
++    }
++    set_ref_unlink_mode(state.disk_recr_tail.file, nullptr);
++    for (auto & ckpt : state.disk_recr_ckpts) {
++        set_ref_unlink_mode(ckpt.file, nullptr);
++    }
++    state.disk_attn_segs.clear();
++    state.disk_recr_tail      = {};
++    state.disk_recr_ckpts.clear();
++    state.disk_is_incremental = false;
++    state.disk_park_parts     = 0;
++    state.disk_n_kv           = 0;
++    state.disk_size_tgt       = 0;
++    state.disk_size_dft       = 0;
++    state.disk_header_bytes   = 0;
++    state.disk_ckpt_size      = 0;
++    state.disk_hash_tgt       = 0;
++    state.disk_hash_dft       = 0;
++    state.disk_hash_ckpt      = 0;
++    state.disk_is_seq_file    = false;
+ }
+ 
+ void server_prompt_cache::defer_remove_disk_file(server_prompt_cache_state & state) {
+@@ -231,14 +727,42 @@ void server_prompt_cache::defer_remove_disk_file(server_prompt_cache_state & sta
+         unlink_queue.enqueue(std::move(state.disk_ckpt_path));
+         state.disk_ckpt_path.clear();
+     }
+-    state.disk_size_tgt     = 0;
+-    state.disk_size_dft     = 0;
+-    state.disk_header_bytes = 0;
+-    state.disk_ckpt_size    = 0;
+-    state.disk_hash_tgt     = 0;
+-    state.disk_hash_dft     = 0;
+-    state.disk_hash_ckpt    = 0;
+-    state.disk_is_seq_file  = false;
++    for (auto & seg : state.disk_attn_segs) {
++        set_ref_unlink_mode(seg.file, &unlink_queue);
++    }
++    set_ref_unlink_mode(state.disk_recr_tail.file, &unlink_queue);
++    for (auto & ckpt : state.disk_recr_ckpts) {
++        set_ref_unlink_mode(ckpt.file, &unlink_queue);
++    }
++    state.disk_attn_segs.clear();
++    state.disk_recr_tail      = {};
++    state.disk_recr_ckpts.clear();
++    state.disk_is_incremental = false;
++    state.disk_park_parts     = 0;
++    state.disk_n_kv           = 0;
++    state.disk_size_tgt       = 0;
++    state.disk_size_dft       = 0;
++    state.disk_header_bytes   = 0;
++    state.disk_ckpt_size      = 0;
++    state.disk_hash_tgt       = 0;
++    state.disk_hash_dft       = 0;
++    state.disk_hash_ckpt      = 0;
++    state.disk_is_seq_file    = false;
++}
++
++void server_prompt_cache::release_slot_lineage(int32_t id_slot, bool defer) {
++    auto it = active_slots.find(id_slot);
++    if (it == active_slots.end()) {
++        return;
++    }
++    disk_unlink_queue * q = defer ? &unlink_queue : nullptr;
++    for (auto & seg : it->second.attn_segs) {
++        set_ref_unlink_mode(seg.file, q);
++    }
++    for (auto & ckpt : it->second.recr_ckpts) {
++        set_ref_unlink_mode(ckpt.file, q);
++    }
++    active_slots.erase(it);
+ }
+ 
+ void server_prompt_cache::drain_deferred_removals() {
+@@ -465,28 +989,36 @@ bool server_prompt_cache::read_checkpoints_file(
+     return ok;
+ }
+ 
+-void server_prompt_cache::evict_disk_for(size_t incoming_bytes) {
++void server_prompt_cache::evict_disk_for(size_t incoming_bytes, int32_t protected_slot) {
+     if (disk_disabled || limit_disk_size == 0) {
+         return;
+     }
+-    size_t cur_disk = disk_size();
+-    while (cur_disk + incoming_bytes > limit_disk_size) {
++    while (disk_size() + incoming_bytes > limit_disk_size) {
+         auto it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & s) {
+             return s.on_disk();
+         });
+-        if (it == states.end()) {
++        if (it != states.end()) {
++            const size_t evicted = it->disk_size();
++            SRV_WRN(" - disk cache limit reached, removing oldest disk entry (size = %.3f MiB)\n",
++                    evicted / (1024.0 * 1024.0));
++            remove_disk_file(*it);
++            states.erase(it);
++            continue;
++        }
++        // If no queued disk entries remain, reclaim retained segments from other slots.
++        auto lit = std::find_if(active_slots.begin(), active_slots.end(), [&](const auto & kv) {
++            return kv.first != protected_slot;
++        });
++        if (lit == active_slots.end()) {
+             break;
+         }
+-        const size_t evicted = it->disk_size();
+-        SRV_WRN(" - disk cache limit reached, removing oldest disk entry (size = %.3f MiB)\n",
+-                evicted / (1024.0 * 1024.0));
+-        remove_disk_file(*it);
+-        states.erase(it);
+-        cur_disk = cur_disk >= evicted ? cur_disk - evicted : 0;
++        const int32_t drop_slot = lit->first;
++        SRV_WRN(" - disk cache limit reached, releasing retained segments for slot %d\n", drop_slot);
++        release_slot_lineage(drop_slot, /*defer=*/false);
+     }
+ }
+ 
+-bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes) {
++bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes, int32_t protected_slot) {
+     if (disk_disabled) {
+         return false;
+     }
+@@ -503,15 +1035,26 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes) {
+         auto it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & s) {
+             return s.on_disk();
+         });
+-        if (it == states.end()) {
++        if (it != states.end()) {
++            const size_t evicted = it->disk_size();
++            SRV_WRN(" - low free disk space (%.1f MiB available), removing oldest disk entry (size = %.3f MiB)\n",
++                    avail / (1024.0 * 1024.0), evicted / (1024.0 * 1024.0));
++            remove_disk_file(*it);
++            states.erase(it);
++            avail += evicted;
++            continue;
++        }
++        auto lit = std::find_if(active_slots.begin(), active_slots.end(), [&](const auto & kv) {
++            return kv.first != protected_slot;
++        });
++        if (lit == active_slots.end()) {
+             break;
+         }
+-        const size_t evicted = it->disk_size();
+-        SRV_WRN(" - low free disk space (%.1f MiB available), removing oldest disk entry (size = %.3f MiB)\n",
+-                avail / (1024.0 * 1024.0), evicted / (1024.0 * 1024.0));
+-        remove_disk_file(*it);
+-        states.erase(it);
+-        avail += evicted;
++        const int32_t drop_slot = lit->first;
++        const size_t before = disk_size();
++        release_slot_lineage(drop_slot, /*defer=*/false);
++        const size_t after = disk_size();
++        avail += (before > after ? before - after : 0);
+     }
+     const auto sp_after = std::filesystem::space(disk_dir, ec);
+     if (!ec && sp_after.available != static_cast<uintmax_t>(-1) && sp_after.available < need) {
+@@ -684,32 +1227,756 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+         return nullptr;
+     }
+ 
+-    states.push_back({
+-        /*.prompt =*/ {
+-            /*.tokens      =*/ prompt.tokens.clone(),
+-            /*.checkpoints =*/ prompt.checkpoints,
+-            /*.lora        =*/ prompt.lora,
+-        },
+-        /*.data   =*/ {
+-            /*.main =*/ std::move(state_data_tgt),
+-            /*.drft =*/ std::move(state_data_dft),
+-        },
+-        /*.disk_path         =*/ {},
+-        /*.disk_path_dft     =*/ {},
+-        /*.disk_ckpt_path    =*/ {},
+-        /*.disk_size_tgt     =*/ 0,
+-        /*.disk_size_dft     =*/ 0,
+-        /*.disk_header_bytes =*/ 0,
+-        /*.disk_ckpt_size    =*/ 0,
+-        /*.disk_hash_tgt     =*/ 0,
+-        /*.disk_hash_dft     =*/ 0,
+-        /*.disk_hash_ckpt    =*/ 0,
+-        /*.disk_is_seq_file  =*/ false,
+-    });
++    server_prompt_cache_state st;
++    st.prompt = {
++        /*.tokens      =*/ prompt.tokens.clone(),
++        /*.checkpoints =*/ prompt.checkpoints,
++        /*.lora        =*/ prompt.lora,
++    };
++    st.data = {
++        /*.main =*/ std::move(state_data_tgt),
++        /*.drft =*/ std::move(state_data_dft),
++    };
++    states.push_back(std::move(st));
+ 
+     return &states.back();
+ }
+ 
++bool server_prompt_cache::can_use_incremental_disk(
++        const server_prompt & prompt,
++        llama_context * ctx_tgt,
++        llama_context * ctx_dft,
++        int32_t id_slot) const {
++    if (disk_disabled || ctx_tgt == nullptr || ctx_dft != nullptr ||
++        prompt.tokens.has_mtmd || prompt.tokens.empty()) {
++        return false;
++    }
++    const uint32_t parts = llama_state_seq_park_parts(ctx_tgt);
++    if (parts == 0) {
++        return false;
++    }
++    const llama_model * model = llama_get_model(ctx_tgt);
++    if (model == nullptr || llama_model_n_swa(model) > 0) {
++        return false;
++    }
++    const llama_memory_t mem = llama_get_memory(ctx_tgt);
++    if (mem == nullptr) {
++        return false;
++    }
++    const llama_pos pos_max = llama_memory_seq_pos_max(mem, id_slot);
++    if (pos_max < 0 || static_cast<size_t>(pos_max + 1) != prompt.tokens.size()) {
++        return false;
++    }
++    const bool has_recr = (parts & (1u << LLAMA_STATE_PARK_RECR)) != 0;
++    if (!has_recr && llama_memory_seq_pos_min(mem, id_slot) != 0) {
++        return false;
++    }
++    for (const auto & ckpt : prompt.checkpoints) {
++        if (ckpt && (!ckpt->data_dft.empty() || !ckpt->data_spec.empty())) {
++            return false;
++        }
++    }
++    return true;
++}
++
++bool server_prompt_cache::save_incremental(
++        const server_prompt & prompt,
++        llama_context * ctx_tgt,
++        int32_t id_slot) {
++    const auto t_save_start = std::chrono::steady_clock::now();
++
++    for (auto it = states.begin(); it != states.end(); ++it) {
++        const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
++        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
++            return false;
++        }
++    }
++
++    const llama_tokens tokens = prompt.tokens.get_text_tokens();
++    if (tokens.size() != prompt.tokens.size() || tokens.empty()) {
++        return false;
++    }
++    const llama_memory_t mem = llama_get_memory(ctx_tgt);
++    const llama_pos n_kv = llama_memory_seq_pos_max(mem, id_slot) + 1;
++    if (n_kv <= 0 || static_cast<size_t>(n_kv) != tokens.size()) {
++        return false;
++    }
++
++    const uint32_t parts    = llama_state_seq_park_parts(ctx_tgt);
++    const bool     has_attn = (parts & (1u << LLAMA_STATE_PARK_ATTN)) != 0;
++    const bool     has_recr = (parts & (1u << LLAMA_STATE_PARK_RECR)) != 0;
++
++    // Gather best reusable prefix segments & dedup candidate checkpoints from active_slots[id_slot]
++    // AND any superseded prefix entry in states (e.g. non-destructive idle pre-save).
++    std::vector<disk_attn_seg>  kept_segs;
++    std::vector<disk_recr_ckpt> cand_ckpts;
++    size_t best_n_same = 0;
++
++    auto consider_lineage = [&](const llama_tokens & prev_tokens,
++                                const std::vector<common_adapter_lora_info> & prev_lora,
++                                const std::vector<disk_attn_seg> & prev_segs,
++                                const std::vector<disk_recr_ckpt> & prev_ckpts) {
++        if (!are_lora_equal(prev_lora, prompt.lora)) {
++            return;
++        }
++        const size_t n_same = compute_lcp_tokens(prev_tokens, tokens);
++        if (n_same == 0) {
++            return;
++        }
++        if (has_attn) {
++            std::vector<disk_attn_seg> usable;
++            llama_pos expected_begin = 0;
++            const llama_pos max_valid = std::min<llama_pos>(static_cast<llama_pos>(n_same), n_kv);
++            for (const auto & seg : prev_segs) {
++                std::error_code ec;
++                if (seg.kv_begin != expected_begin || !seg.file ||
++                    !std::filesystem::exists(seg.file->path, ec)) {
++                    break;
++                }
++                if (seg.kv_end <= max_valid) {
++                    usable.push_back(seg);
++                    expected_begin = seg.kv_end;
++                    continue;
++                }
++                if (can_trim_reuse_seg(seg.kv_begin, seg.file_kv_end, max_valid)) {
++                    disk_attn_seg trimmed = seg;
++                    trimmed.kv_end   = max_valid;
++                    trimmed.n_tokens = static_cast<int64_t>(max_valid);
++                    usable.push_back(std::move(trimmed));
++                }
++                break;
++            }
++            const llama_pos cur_end  = kept_segs.empty() ? 0 : kept_segs.back().kv_end;
++            const llama_pos cand_end = usable.empty() ? 0 : usable.back().kv_end;
++            if (cand_end > cur_end) {
++                kept_segs = std::move(usable);
++            }
++        }
++        if (has_recr) {
++            for (const auto & ck : prev_ckpts) {
++                std::error_code ec;
++                if (ck.file && ck.n_tokens > 0 && ck.n_tokens <= (int64_t) n_same &&
++                    ck.pos_max < n_kv && std::filesystem::exists(ck.file->path, ec)) {
++                    cand_ckpts.push_back(ck);
++                }
++            }
++        }
++        if (n_same > best_n_same) {
++            best_n_same = n_same;
++        }
++    };
++
++    if (auto lit = active_slots.find(id_slot); lit != active_slots.end()) {
++        consider_lineage(lit->second.tokens, lit->second.lora, lit->second.attn_segs, lit->second.recr_ckpts);
++    }
++    for (const auto & st : states) {
++        if (st.disk_is_incremental &&
++            st.prompt.tokens.get_common_prefix(prompt.tokens) == st.prompt.tokens.size()) {
++            consider_lineage(st.prompt.tokens.get_text_tokens(), st.prompt.lora,
++                             st.disk_attn_segs, st.disk_recr_ckpts);
++        }
++    }
++
++    // Bound segment fan-out on very long multi-hundred-turn sessions while keeping early prefix intact.
++    if (kept_segs.size() >= kIncrMaxAttnSegs) {
++        kept_segs.resize(kIncrMaxAttnSegs / 2);
++    }
++
++    // Release active_slots[id_slot] now (kept_segs / cand_ckpts retain shared_ptrs to reused files;
++    // any diverged suffix segments drop refcount to 0 immediately so disk budget is reclaimed).
++    release_slot_lineage(id_slot, /*defer=*/false);
++
++    const llama_pos base_pos = kept_segs.empty() ? 0 : kept_segs.back().kv_end;
++    const bool need_attn = has_attn && base_pos < n_kv;
++
++    // Measure ATTN delta metadata & tensor byte sizes before writing (< 0.1 ms).
++    size_t kv_tensor_bytes = 0;
++    size_t kv_meta_size    = 0;
++    if (need_attn) {
++        kv_meta_size = llama_state_seq_park_get(
++                ctx_tgt, id_slot, LLAMA_STATE_PARK_ATTN, base_pos,
++                nullptr, 0, nullptr, nullptr, &kv_tensor_bytes);
++        if (kv_meta_size == 0 || kv_tensor_bytes == 0) {
++            return false;
++        }
++    }
++
++    // Plan checkpoints & .chk deduplication.
++    struct ckpt_write_job {
++        std::shared_ptr<const common_prompt_checkpoint> ckpt;
++        std::string                                     path;
++        size_t                                          final_idx = 0;
++    };
++    std::vector<disk_recr_ckpt> final_ckpts;
++    std::vector<ckpt_write_job> ckpt_jobs;
++    bool ckpt_deduped = false;
++
++    const uint64_t fid = next_disk_id++;
++    if (has_recr) {
++        if (!prompt.checkpoints.empty()) {
++            size_t job_idx = 0;
++            for (const auto & c : prompt.checkpoints) {
++                if (!c || c->data_tgt.empty() || c->n_tokens <= 0 || c->pos_max < 0 || c->pos_max >= n_kv) {
++                    continue;
++                }
++                const disk_recr_ckpt * matched = nullptr;
++                uint64_t raw_hash_cached = 0;
++                for (const auto & cand : cand_ckpts) {
++                    if (cand.n_tokens == c->n_tokens &&
++                        cand.pos_min  == c->pos_min  &&
++                        cand.pos_max  == c->pos_max  &&
++                        cand.raw_size == c->data_tgt.size()) {
++                        if (raw_hash_cached == 0) {
++                            raw_hash_cached = fast_hash64(c->data_tgt.data(), c->data_tgt.size());
++                        }
++                        if (raw_hash_cached == cand.raw_hash) {
++                            matched = &cand;
++                            break;
++                        }
++                    }
++                }
++                if (matched != nullptr) {
++                    final_ckpts.push_back(*matched);
++                    ckpt_deduped = true;
++                } else {
++                    disk_recr_ckpt placeholder;
++                    placeholder.n_tokens = c->n_tokens;
++                    placeholder.pos_min  = c->pos_min;
++                    placeholder.pos_max  = c->pos_max;
++                    placeholder.raw_size = c->data_tgt.size();
++                    const std::string ck_path = (std::filesystem::path(disk_dir) /
++                            ("ps5lm_ckpt_" + std::to_string(fid) + "_chk_" + std::to_string(job_idx++) + ".bin")).string();
++                    ckpt_jobs.push_back({ c, ck_path, final_ckpts.size() });
++                    final_ckpts.push_back(std::move(placeholder));
++                }
++            }
++        } else if (!cand_ckpts.empty()) {
++            // Preserve the newest still-valid retained checkpoint when a short turn created no new one.
++            const disk_recr_ckpt * best_ck = nullptr;
++            for (const auto & cand : cand_ckpts) {
++                if (best_ck == nullptr || cand.n_tokens > best_ck->n_tokens) {
++                    best_ck = &cand;
++                }
++            }
++            if (best_ck != nullptr) {
++                final_ckpts.push_back(*best_ck);
++                ckpt_deduped = true;
++            }
++        }
++    }
++    // Drop any candidate checkpoints we are not reusing before checking disk budget.
++    cand_ckpts.clear();
++
++    // Exact-position recr_tail == recr_ckpt dedup: when a checkpoint sits right at
++    // (cur_pos_max, prompt.tokens.size()), skip writing a duplicate ps5lm_ckpt_X_recr.bin
++    // (different binary format from PRT1, so leave disk_recr_tail empty; plan_incremental_load()
++    // resolves follow-up turns via case2_ckpt at 100% prefix match with 0 tokens lost).
++    const llama_pos cur_pos_max = n_kv - 1;
++    const bool has_exact_tail_ckpt = has_recr && std::any_of(
++        final_ckpts.begin(), final_ckpts.end(),
++        [&](const disk_recr_ckpt & ck) {
++            return ck.pos_max == cur_pos_max && ck.n_tokens == (int64_t) prompt.tokens.size();
++        });
++    const bool need_recr = has_recr && !has_exact_tail_ckpt;
++
++    size_t rs_tensor_bytes = 0;
++    size_t rs_meta_size    = 0;
++    if (need_recr) {
++        rs_meta_size = llama_state_seq_park_get(
++                ctx_tgt, id_slot, LLAMA_STATE_PARK_RECR, 0,
++                nullptr, 0, nullptr, nullptr, &rs_tensor_bytes);
++        if (rs_meta_size == 0 || rs_tensor_bytes == 0) {
++            return false;
++        }
++    }
++
++    size_t kept_attn_bytes = 0;
++    for (const auto & seg : kept_segs) {
++        if (seg.file) {
++            kept_attn_bytes += seg.file->bytes;
++        }
++    }
++    size_t kept_ckpt_bytes = 0;
++    for (const auto & ck : final_ckpts) {
++        if (ck.file) {
++            kept_ckpt_bytes += ck.file->bytes;
++        }
++    }
++
++    const size_t new_attn_est = need_attn
++            ? (sizeof(disk_part_header) + kv_tensor_bytes + kv_meta_size + sizeof(uint64_t)) : 0;
++    const size_t new_recr_est = need_recr
++            ? (sizeof(disk_part_header) + rs_tensor_bytes + rs_meta_size + sizeof(uint64_t)) : 0;
++    size_t new_ckpt_est = 0;
++    for (const auto & job : ckpt_jobs) {
++        new_ckpt_est += sizeof(disk_part_header) + job.ckpt->data_tgt.size() + sizeof(uint64_t);
++    }
++
++    const size_t new_total_est   = new_attn_est + new_recr_est + new_ckpt_est;
++    const size_t entry_total_est = kept_attn_bytes + kept_ckpt_bytes + new_total_est;
++    if (limit_disk_size > 0 && entry_total_est > limit_disk_size) {
++        return false;
++    }
++
++    // Remove superseded prefix entries in states (kept_segs / reused ckpts stay alive via shared_ptr).
++    for (auto it = states.begin(); it != states.end();) {
++        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
++        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++            remove_disk_file(*it);
++            it = states.erase(it);
++        } else {
++            ++it;
++        }
++    }
++
++    // Enforce --cache-disk-mib strictly (accounting for kept + newly written bytes).
++    evict_disk_for(entry_total_est, /*protected_slot=*/id_slot);
++    if (limit_disk_size > 0 && disk_size() + entry_total_est > limit_disk_size) {
++        return false;
++    }
++    if (!ensure_disk_free_space(new_total_est, /*protected_slot=*/id_slot)) {
++        return false;
++    }
++
++    const size_t seg_idx = kept_segs.size();
++    const std::string attn_path = need_attn
++            ? (std::filesystem::path(disk_dir) /
++               ("ps5lm_ckpt_" + std::to_string(fid) + "_attn_" + std::to_string(seg_idx) + ".bin")).string()
++            : std::string{};
++    const std::string recr_path = need_recr
++            ? (std::filesystem::path(disk_dir) /
++               ("ps5lm_ckpt_" + std::to_string(fid) + "_recr.bin")).string()
++            : std::string{};
++
++    const llama_pos rs_pos_min = need_recr ? llama_memory_seq_pos_min(mem, id_slot) : -1;
++    const llama_pos rs_pos_max = need_recr ? llama_memory_seq_pos_max(mem, id_slot) : -1;
++
++    // Stream new files using 2-channel parallelism with compact 2 MiB writer buffers:
++    //   Branch A: new recr_ckpt on ch1 concurrently with attn_delta + recr_tail on ch0.
++    //   Branch B: .chk deduped/absent and both attn_delta + recr_tail -> attn_delta on ch0 async
++    //             writer concurrently with recr_tail on ch1.
++    //   Branch C: single file on ch0.
++    std::vector<uint8_t> attn_meta;
++    uint64_t attn_hash  = 0;
++    size_t   attn_bytes = 0;
++
++    std::vector<uint8_t> recr_meta;
++    uint64_t recr_hash  = 0;
++    size_t   recr_bytes = 0;
++
++    struct ckpt_write_res {
++        size_t   bytes     = 0;
++        uint64_t file_hash = 0;
++        uint64_t raw_hash  = 0;
++        bool     ok        = false;
++    };
++    std::vector<ckpt_write_res> ckpt_results(ckpt_jobs.size());
++
++    bool attn_ok = !need_attn;
++    bool recr_ok = !need_recr;
++    bool chk_ok  = true;
++
++    if (!ckpt_jobs.empty()) {
++        // Branch A: ch1 writes new recr_ckpt(s) from RAM while ch0 streams GPU ATTN + RECR.
++        bool chk_sync_fallback = false;
++        std::thread chk_thread;
++        auto run_chk_jobs = [&]() {
++            bool all_ok = true;
++            for (size_t j = 0; j < ckpt_jobs.size(); ++j) {
++                auto & r = ckpt_results[j];
++                r.ok = write_recr_ckpt_part_file(
++                        ckpt_jobs[j].path, *ckpt_jobs[j].ckpt, /*channel=*/1,
++                        &r.bytes, &r.file_hash, &r.raw_hash);
++                if (!r.ok) {
++                    all_ok = false;
++                    break;
++                }
++            }
++            chk_ok = all_ok;
++        };
++        try {
++            chk_thread = std::thread(run_chk_jobs);
++        } catch (...) {
++            chk_sync_fallback = true;
++        }
++        {
++            thread_join_guard guard{ chk_thread };
++            if (need_attn) {
++                disk_stream_writer w(std::max<size_t>(4096, std::min<size_t>(kDiskWriterBufSize, new_attn_est)), /*channel=*/0);
++                attn_ok = write_park_part_file(
++                        w, attn_path, ctx_tgt, id_slot, LLAMA_STATE_PARK_ATTN, base_pos,
++                        DISK_PART_ATTN, base_pos, n_kv - 1,
++                        kv_meta_size, kv_tensor_bytes,
++                        attn_meta, &attn_hash, &attn_bytes, false);
++            }
++            if (attn_ok && need_recr) {
++                disk_stream_writer w(std::max<size_t>(4096, std::min<size_t>(kDiskWriterBufSize, new_recr_est)), /*channel=*/0);
++                recr_ok = write_park_part_file(
++                        w, recr_path, ctx_tgt, id_slot, LLAMA_STATE_PARK_RECR, 0,
++                        DISK_PART_RECR_TAIL, rs_pos_min, rs_pos_max,
++                        rs_meta_size, rs_tensor_bytes,
++                        recr_meta, &recr_hash, &recr_bytes, false);
++            }
++        }
++        if (attn_ok && recr_ok && chk_sync_fallback) {
++            run_chk_jobs();
++        }
++    } else if (need_attn && need_recr) {
++        // Branch B: ch0 async writer flushes attn_delta while ch1 streams recr_tail in parallel.
++        const size_t aw_slot = std::max<size_t>(4096, std::min<size_t>(kIncrWriterSlotCap, new_attn_est));
++        async_disk_stream_writer aw(aw_slot, /*channel=*/0, /*writer_buf_cap=*/4096);
++        attn_ok = write_park_part_file(
++                aw, attn_path, ctx_tgt, id_slot, LLAMA_STATE_PARK_ATTN, base_pos,
++                DISK_PART_ATTN, base_pos, n_kv - 1,
++                kv_meta_size, kv_tensor_bytes,
++                attn_meta, &attn_hash, &attn_bytes, /*async_finish=*/true);
++        if (attn_ok) {
++            disk_stream_writer rw(std::max<size_t>(4096, std::min<size_t>(kDiskWriterBufSize, new_recr_est)), /*channel=*/1);
++            recr_ok = write_park_part_file(
++                    rw, recr_path, ctx_tgt, id_slot, LLAMA_STATE_PARK_RECR, 0,
++                    DISK_PART_RECR_TAIL, rs_pos_min, rs_pos_max,
++                    rs_meta_size, rs_tensor_bytes,
++                    recr_meta, &recr_hash, &recr_bytes, false);
++            if (!aw.wait_finish()) {
++                attn_ok = false;
++            }
++        } else {
++            aw.abort();
++        }
++    } else {
++        // Branch C: single file on ch0.
++        if (need_attn) {
++            disk_stream_writer w(std::max<size_t>(4096, std::min<size_t>(kDiskWriterBufSize, new_attn_est)), /*channel=*/0);
++            attn_ok = write_park_part_file(
++                    w, attn_path, ctx_tgt, id_slot, LLAMA_STATE_PARK_ATTN, base_pos,
++                    DISK_PART_ATTN, base_pos, n_kv - 1,
++                    kv_meta_size, kv_tensor_bytes,
++                    attn_meta, &attn_hash, &attn_bytes, false);
++        }
++        if (need_recr) {
++            disk_stream_writer w(std::max<size_t>(4096, std::min<size_t>(kDiskWriterBufSize, new_recr_est)), /*channel=*/0);
++            recr_ok = write_park_part_file(
++                    w, recr_path, ctx_tgt, id_slot, LLAMA_STATE_PARK_RECR, 0,
++                    DISK_PART_RECR_TAIL, rs_pos_min, rs_pos_max,
++                    rs_meta_size, rs_tensor_bytes,
++                    recr_meta, &recr_hash, &recr_bytes, false);
++        }
++    }
++
++    if (!attn_ok || !recr_ok || !chk_ok) {
++        if (!attn_path.empty()) {
++            std::remove(attn_path.c_str());
++        }
++        if (!recr_path.empty()) {
++            std::remove(recr_path.c_str());
++        }
++        for (const auto & job : ckpt_jobs) {
++            std::remove(job.path.c_str());
++        }
++        SRV_WRN("prompt-cache: incremental disk save failed (attn=%d recr=%d chk=%d)\n",
++                attn_ok ? 1 : 0, recr_ok ? 1 : 0, chk_ok ? 1 : 0);
++        maybe_ps5lm_heap_trim();
++        return false;
++    }
++
++    // Build final state entry.
++    if (need_attn) {
++        disk_attn_seg new_seg;
++        new_seg.kv_begin     = base_pos;
++        new_seg.kv_end       = n_kv;
++        new_seg.file_kv_end  = n_kv;
++        new_seg.n_tokens     = static_cast<int64_t>(n_kv);
++        new_seg.tensor_bytes = kv_tensor_bytes;
++        new_seg.meta         = std::move(attn_meta);
++        new_seg.file         = std::make_shared<disk_file_ref>(attn_path, attn_bytes, attn_hash);
++        kept_segs.push_back(std::move(new_seg));
++    }
++
++    disk_recr_blob recr_tail;
++    if (need_recr) {
++        recr_tail.pos_min      = rs_pos_min;
++        recr_tail.pos_max      = rs_pos_max;
++        recr_tail.tensor_bytes = rs_tensor_bytes;
++        recr_tail.meta         = std::move(recr_meta);
++        recr_tail.file         = std::make_shared<disk_file_ref>(recr_path, recr_bytes, recr_hash);
++    }
++
++    size_t wrote_chk_bytes = 0;
++    for (size_t j = 0; j < ckpt_jobs.size(); ++j) {
++        auto & dst   = final_ckpts[ckpt_jobs[j].final_idx];
++        dst.raw_hash = ckpt_results[j].raw_hash;
++        dst.file     = std::make_shared<disk_file_ref>(ckpt_jobs[j].path, ckpt_results[j].bytes, ckpt_results[j].file_hash);
++        wrote_chk_bytes += ckpt_results[j].bytes;
++    }
++
++    const size_t reused_segs = need_attn ? kept_segs.size() - 1 : kept_segs.size();
++    server_prompt_cache_state st;
++    st.prompt = {
++        /*.tokens      =*/ prompt.tokens.clone(),
++        /*.checkpoints =*/ {},
++        /*.lora        =*/ prompt.lora,
++    };
++    st.disk_is_incremental = true;
++    st.disk_park_parts     = parts;
++    st.disk_n_kv           = n_kv;
++    st.disk_attn_segs      = std::move(kept_segs);
++    st.disk_recr_tail      = std::move(recr_tail);
++    st.disk_recr_ckpts     = std::move(final_ckpts);
++    states.push_back(std::move(st));
++
++    const double save_s      = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_save_start).count();
++    const size_t wrote_total = attn_bytes + recr_bytes + wrote_chk_bytes;
++    const double save_mbps   = save_s > 0.0 ? (wrote_total / 1e6) / save_s : 0.0;
++    SRV_INF("prompt-cache: saved incremental %.1f MiB (attn +%.1f MiB in seg %zu, reused %zu segs / %.1f MiB; recr %.1f MiB; chk %.1f MiB%s) in %.2f s (%.0f MB/s)\n",
++            wrote_total / (1024.0 * 1024.0),
++            attn_bytes / (1024.0 * 1024.0),
++            seg_idx,
++            reused_segs,
++            kept_attn_bytes / (1024.0 * 1024.0),
++            recr_bytes / (1024.0 * 1024.0),
++            wrote_chk_bytes / (1024.0 * 1024.0),
++            (ckpt_deduped && wrote_chk_bytes == 0) ? " dedup" : "",
++            save_s,
++            save_mbps);
++    maybe_ps5lm_heap_trim();
++    return true;
++}
++
++bool server_prompt_cache::load_incremental(
++        server_prompt & prompt,
++        std::list<server_prompt_cache_state>::iterator it_best,
++        int lcp_best,
++        const server_tokens & tokens_new,
++        llama_context * ctx_tgt,
++        int32_t id_slot) {
++    const auto t_load_start = std::chrono::steady_clock::now();
++    const incr_load_plan plan = plan_incremental_load(*it_best, lcp_best, tokens_new);
++    if (plan.mode == incr_load_mode::none) {
++        return false;
++    }
++
++    const bool has_attn = (it_best->disk_park_parts & (1u << LLAMA_STATE_PARK_ATTN)) != 0;
++
++    // Build ordered restore jobs: selected ATTN segments + (recr_tail OR chosen recr_ckpt).
++    struct load_job {
++        disk_part_kind         kind   = DISK_PART_ATTN;
++        const disk_attn_seg *  seg    = nullptr;
++        const disk_recr_blob * recr   = nullptr;
++        const disk_recr_ckpt * ckpt   = nullptr;
++        bool                   append = false;
++        const disk_file_ref *  file   = nullptr;
++    };
++    std::vector<load_job> jobs;
++    jobs.reserve(plan.n_segs + 1);
++    for (size_t i = 0; i < plan.n_segs; ++i) {
++        const auto & seg = it_best->disk_attn_segs[i];
++        if (!seg.file) {
++            return false;
++        }
++        jobs.push_back({ DISK_PART_ATTN, &seg, nullptr, nullptr, i > 0, seg.file.get() });
++    }
++    if (plan.mode == incr_load_mode::case1_tail) {
++        if (!it_best->disk_recr_tail.file) {
++            return false;
++        }
++        jobs.push_back({ DISK_PART_RECR_TAIL, nullptr, &it_best->disk_recr_tail, nullptr, false, it_best->disk_recr_tail.file.get() });
++    } else if (plan.mode == incr_load_mode::case2_ckpt) {
++        if (!plan.ckpt || !plan.ckpt->file) {
++            return false;
++        }
++        jobs.push_back({ DISK_PART_RECR_CKPT, nullptr, nullptr, plan.ckpt, false, plan.ckpt->file.get() });
++    }
++
++    // Clear GPU sequence & outgoing slot checkpoints before streaming to avoid any 2x RAM peak.
++    if (auto * mem = llama_get_memory(ctx_tgt)) {
++        llama_memory_seq_rm(mem, id_slot, -1, -1);
++    }
++    prompt.checkpoints.clear();
++
++    // Single bounded prefetch ring (<= 4 MiB total, 1 background reader thread) for >= 2
++    // segment files: overlaps NVMe read-ahead with GPU copies on the active segment without
++    // allocating a second reader ring. Single-file loads use synchronous 2 MiB WC-safe reader.
++    auto open_prefetch_reader = [](const disk_file_ref * f) -> std::unique_ptr<prefetch_disk_stream_reader> {
++        if (!f || f->path.empty()) {
++            return nullptr;
++        }
++        const size_t slot_cap = std::max<size_t>(4096, std::min<size_t>(kIncrPrefetchSlotCap, f->bytes));
++        auto r = std::make_unique<prefetch_disk_stream_reader>(slot_cap);
++        if (!r->open(f->path)) {
++            return nullptr;
++        }
++        return r;
++    };
++
++    bool   ok         = !jobs.empty();
++    size_t read_bytes = 0;
++
++    auto execute_job = [&](const load_job & job, auto & reader) -> bool {
++        if (job.kind == DISK_PART_ATTN) {
++            if (!read_park_part_file(
++                    reader, ctx_tgt, id_slot, LLAMA_STATE_PARK_ATTN, job.append,
++                    DISK_PART_ATTN, job.seg->meta, job.seg->tensor_bytes,
++                    job.file->bytes, job.file->hash)) {
++                return false;
++            }
++            // If this reused segment had a small rewound tail trimmed logically, drop those stale
++            // cells from mem_attn right now (while mem_recr is still empty) before appending later segs.
++            if (job.seg->kv_end < job.seg->file_kv_end) {
++                if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt), id_slot, job.seg->kv_end, -1)) {
++                    return false;
++                }
++            }
++            return true;
++        }
++        if (job.kind == DISK_PART_RECR_TAIL) {
++            return read_park_part_file(
++                    reader, ctx_tgt, id_slot, LLAMA_STATE_PARK_RECR, false,
++                    DISK_PART_RECR_TAIL, job.recr->meta, job.recr->tensor_bytes,
++                    job.file->bytes, job.file->hash);
++        }
++        return read_recr_ckpt_part_file(reader, ctx_tgt, id_slot, *job.ckpt);
++    };
++
++    const bool use_prefetch = (jobs.size() >= 2);
++    for (size_t i = 0; ok && i < jobs.size(); ++i) {
++        const auto & job = jobs[i];
++        bool job_ok = false;
++        std::unique_ptr<prefetch_disk_stream_reader> cur_prefetch;
++        if (use_prefetch) {
++            cur_prefetch = open_prefetch_reader(job.file);
++        }
++        if (cur_prefetch) {
++            job_ok = execute_job(job, *cur_prefetch);
++            cur_prefetch->close();
++            cur_prefetch.reset();
++        } else {
++            // Single-file fast path or synchronous fallback if prefetch ring/thread could not start.
++            // dst_is_cached=false guarantees WC VRAM host_ptr is NEVER read back for hashing.
++            const size_t sync_cap = std::max<size_t>(4096, std::min<size_t>(kDiskReaderBufSize, job.file->bytes));
++            disk_stream_reader sync_reader(sync_cap, /*dst_is_cached=*/false);
++            if (sync_reader.open(job.file->path)) {
++                job_ok = execute_job(job, sync_reader);
++                sync_reader.close();
++            }
++        }
++        if (!job_ok) {
++            SRV_WRN("prompt-cache: incremental disk integrity check failed for %s, discarding corrupted entry\n",
++                    job.file->path.c_str());
++            ok = false;
++            break;
++        }
++        read_bytes += job.file->bytes;
++    }
++
++    // Post-restore KV trim & position sanity verification.
++    if (ok) {
++        const llama_memory_t mem = llama_get_memory(ctx_tgt);
++        if (plan.mode == incr_load_mode::case2_ckpt) {
++            if (has_attn) {
++                if (!llama_memory_seq_rm(mem, id_slot, plan.ckpt->pos_max + 1, -1)) {
++                    ok = false;
++                }
++            }
++            if (ok && llama_memory_seq_pos_max(mem, id_slot) != plan.ckpt->pos_max) {
++                ok = false;
++            }
++        } else if (plan.mode == incr_load_mode::case1_tail) {
++            if (llama_memory_seq_pos_max(mem, id_slot) + 1 != it_best->disk_n_kv) {
++                ok = false;
++            }
++        } else if (plan.mode == incr_load_mode::attn_only) {
++            if (lcp_best < (int) it_best->prompt.tokens.size()) {
++                if (!llama_memory_seq_rm(mem, id_slot, plan.pos_next, -1)) {
++                    ok = false;
++                }
++            }
++        }
++    }
++
++    if (!ok) {
++        if (auto * mem = llama_get_memory(ctx_tgt)) {
++            llama_memory_seq_rm(mem, id_slot, -1, -1);
++        }
++        release_slot_lineage(id_slot, /*defer=*/false);
++        remove_disk_file(*it_best);
++        states.erase(it_best);
++        maybe_ps5lm_heap_trim();
++        return false;
++    }
++
++    const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load_start).count();
++    const double mbps   = load_s > 0.0 ? (read_bytes / 1e6) / load_s : 0.0;
++    if (plan.mode == incr_load_mode::case1_tail) {
++        SRV_INF("prompt-cache: loaded incremental %.1f MiB (%zu attn segs + recr_tail, skipped chk) from disk in %.2f s (%.0f MB/s)\n",
++                read_bytes / (1024.0 * 1024.0), plan.n_segs, load_s, mbps);
++    } else if (plan.mode == incr_load_mode::case2_ckpt) {
++        SRV_INF("prompt-cache: loaded incremental %.1f MiB (%zu/%zu attn segs + recr_ckpt@%" PRId64 ", skipped recr_tail, 0 MiB chk ram) from disk in %.2f s (%.0f MB/s)\n",
++                read_bytes / (1024.0 * 1024.0), plan.n_segs, it_best->disk_attn_segs.size(),
++                plan.ckpt->n_tokens, load_s, mbps);
++    } else {
++        SRV_INF("prompt-cache: loaded incremental %.1f MiB (%zu/%zu attn segs) from disk in %.2f s (%.0f MB/s)\n",
++                read_bytes / (1024.0 * 1024.0), plan.n_segs, it_best->disk_attn_segs.size(), load_s, mbps);
++    }
++
++    // Retain unchanged prefix attn_segs + valid recr_ckpts in active_slots[id_slot] across load->turn->save.
++    // Defer unlinking of retired recr_tail and any trimmed suffix segments AFTER load_s timing.
++    const llama_pos keep_pos_end =
++            plan.mode == incr_load_mode::case1_tail ? it_best->disk_n_kv :
++            plan.mode == incr_load_mode::case2_ckpt ? (plan.ckpt->pos_max + 1) :
++                                                      plan.pos_next;
++
++    slot_disk_lineage lin;
++    lin.lora = it_best->prompt.lora;
++    for (auto & seg : it_best->disk_attn_segs) {
++        if (!seg.file) {
++            continue;
++        }
++        if (seg.kv_end <= keep_pos_end) {
++            lin.attn_segs.push_back(std::move(seg));
++        } else if (can_trim_reuse_seg(seg.kv_begin, seg.file_kv_end, keep_pos_end)) {
++            seg.kv_end   = keep_pos_end;
++            seg.n_tokens = static_cast<int64_t>(keep_pos_end);
++            lin.attn_segs.push_back(std::move(seg));
++        } else {
++            set_ref_unlink_mode(seg.file, &unlink_queue);
++        }
++    }
++    for (auto & ck : it_best->disk_recr_ckpts) {
++        if (ck.file && ck.pos_max < keep_pos_end) {
++            lin.recr_ckpts.push_back(std::move(ck));
++        } else {
++            set_ref_unlink_mode(ck.file, &unlink_queue);
++        }
++    }
++    set_ref_unlink_mode(it_best->disk_recr_tail.file, &unlink_queue);
++    it_best->disk_attn_segs.clear();
++    it_best->disk_recr_ckpts.clear();
++    it_best->disk_recr_tail = {};
++
++    SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
++    if (lcp_best == (int) it_best->prompt.tokens.size()) {
++        SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
++    }
++
++    prompt = std::move(it_best->prompt);
++    prompt.checkpoints.clear();
++    if (plan.mode == incr_load_mode::case2_ckpt) {
++        const size_t keep_n = std::min<size_t>(prompt.tokens.size(), static_cast<size_t>(plan.ckpt->n_tokens));
++        prompt.tokens.keep_first(keep_n);
++    } else if (plan.mode == incr_load_mode::attn_only && lcp_best < (int) prompt.tokens.size()) {
++        prompt.tokens.keep_first(static_cast<size_t>(lcp_best));
++    }
++
++    lin.tokens = prompt.tokens.get_text_tokens();
++    release_slot_lineage(id_slot, /*defer=*/true);
++    active_slots[id_slot] = std::move(lin);
++
++    states.erase(it_best);
++    maybe_ps5lm_heap_trim();
++    return true;
++}
++
+ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+     const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
+     const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+@@ -731,6 +1998,10 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+         }
+     }
+ 
++    if (can_use_incremental_disk(prompt, ctx_tgt, ctx_dft, id_slot)) {
++        return save_incremental(prompt, ctx_tgt, id_slot);
++    }
++
+     const size_t ckpts_est = estimate_checkpoints_bytes(prompt.checkpoints);
+     const size_t total_est = cur_size + 4096 + ckpts_est;
+     if (disk_disabled || (limit_disk_size > 0 && total_est > limit_disk_size)) {
+@@ -856,25 +2127,24 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+         return false;
+     }
+ 
+-    states.push_back({
+-        /*.prompt =*/ {
+-            /*.tokens      =*/ prompt.tokens.clone(),
+-            /*.checkpoints =*/ {},
+-            /*.lora        =*/ prompt.lora,
+-        },
+-        /*.data              =*/ {},
+-        /*.disk_path         =*/ path_tgt,
+-        /*.disk_path_dft     =*/ path_dft,
+-        /*.disk_ckpt_path    =*/ path_chk,
+-        /*.disk_size_tgt     =*/ wrote_tgt,
+-        /*.disk_size_dft     =*/ wrote_dft,
+-        /*.disk_header_bytes =*/ 0,
+-        /*.disk_ckpt_size    =*/ wrote_chk,
+-        /*.disk_hash_tgt     =*/ hash_tgt,
+-        /*.disk_hash_dft     =*/ hash_dft,
+-        /*.disk_hash_ckpt    =*/ hash_chk,
+-        /*.disk_is_seq_file  =*/ true,
+-    });
++    release_slot_lineage(id_slot, /*defer=*/true);
++    server_prompt_cache_state st;
++    st.prompt = {
++        /*.tokens      =*/ prompt.tokens.clone(),
++        /*.checkpoints =*/ {},
++        /*.lora        =*/ prompt.lora,
++    };
++    st.disk_path        = path_tgt;
++    st.disk_path_dft    = path_dft;
++    st.disk_ckpt_path   = path_chk;
++    st.disk_size_tgt    = wrote_tgt;
++    st.disk_size_dft    = wrote_dft;
++    st.disk_ckpt_size   = wrote_chk;
++    st.disk_hash_tgt    = hash_tgt;
++    st.disk_hash_dft    = hash_dft;
++    st.disk_hash_ckpt   = hash_chk;
++    st.disk_is_seq_file = true;
++    states.push_back(std::move(st));
+     const double save_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_save_start).count();
+     const size_t total_saved = wrote_tgt + wrote_dft + wrote_chk;
+     const double save_mbps = save_s > 0.0 ? (total_saved / 1e6) / save_s : 0.0;
+@@ -918,6 +2188,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             continue;
+         }
+ 
++        // Skip incremental hybrid/recurrent entries that have neither a usable recr_tail nor a usable recr_ckpt.
++        if (it->disk_is_incremental &&
++            plan_incremental_load(*it, lcp_cur, tokens_new).mode == incr_load_mode::none) {
++            SRV_TRC("   - skipping incremental entry with lcp = %d (no usable recr_tail or recr_ckpt)\n", lcp_cur);
++            continue;
++        }
++
+         if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+             f_keep_best = f_keep_cur;
+             f_sim_best  = f_sim_cur;
+@@ -933,6 +2210,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+ 
+         const int64_t t_start = ggml_time_us();
+ 
++        if (it_best->disk_is_incremental) {
++            const bool res = load_incremental(prompt, it_best, lcp_best, tokens_new, ctx_tgt, id_slot);
++            if (res) {
++                SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
++            }
++            return res;
++        }
++
+         std::list<std::shared_ptr<const common_prompt_checkpoint>> loaded_ckpts;
+         if (it_best->on_disk()) {
+             const auto t_load_start = std::chrono::steady_clock::now();
+@@ -1141,6 +2426,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
+         }
+ 
++        release_slot_lineage(id_slot, /*defer=*/true);
+         prompt = std::move(it_best->prompt);
+         if (!loaded_ckpts.empty()) {
+             prompt.checkpoints = std::move(loaded_ckpts);
+@@ -1175,21 +2461,7 @@ void server_prompt_cache::update() {
+     }
+ 
+     if (!disk_disabled && limit_disk_size > 0) {
+-        size_t cur_disk = disk_size();
+-        while (cur_disk > limit_disk_size) {
+-            auto it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & s) {
+-                return s.on_disk();
+-            });
+-            if (it == states.end()) {
+-                break;
+-            }
+-            const size_t evicted = it->disk_size();
+-            SRV_WRN(" - disk cache size limit reached, removing oldest disk entry (size = %.3f MiB)\n",
+-                    evicted / (1024.0 * 1024.0));
+-            remove_disk_file(*it);
+-            states.erase(it);
+-            cur_disk = cur_disk >= evicted ? cur_disk - evicted : 0;
+-        }
++        evict_disk_for(0, /*protected_slot=*/-1);
+     }
+ 
+     // average size per token
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index e27c7ba99..83dd7bb12 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -6,6 +6,7 @@
+ 
+ #include <list>
+ #include <memory>
++#include <unordered_map>
+ #include <vector>
+ 
+ // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
+@@ -63,6 +64,64 @@ struct server_prompt_data {
+     }
+ };
+ 
++// Refcounted on-disk segment/blob file (unlinked cleanly when last reference drops).
++struct disk_file_ref {
++    std::string         path;
++    size_t              bytes       = 0;
++    uint64_t            hash        = 0;
++    disk_unlink_queue * defer_queue = nullptr;
++
++    disk_file_ref() = default;
++    disk_file_ref(std::string p, size_t b, uint64_t h)
++        : path(std::move(p)), bytes(b), hash(h) {}
++    disk_file_ref(const disk_file_ref &)             = delete;
++    disk_file_ref & operator=(const disk_file_ref &) = delete;
++
++    ~disk_file_ref() {
++        if (!path.empty()) {
++            if (defer_queue) {
++                defer_queue->enqueue(std::move(path));
++            } else {
++                std::remove(path.c_str());
++            }
++        }
++    }
++};
++
++struct disk_attn_seg {
++    llama_pos                      kv_begin     = 0; // inclusive cell position
++    llama_pos                      kv_end       = 0; // exclusive valid cell position in this chat
++    llama_pos                      file_kv_end  = 0; // exclusive cell position physically in file (>= kv_end)
++    int64_t                        n_tokens     = 0; // prefix token count covered up to kv_end
++    size_t                         tensor_bytes = 0;
++    std::vector<uint8_t>           meta;             // small llama_state_seq_park_get ATTN meta
++    std::shared_ptr<disk_file_ref> file;
++};
++
++struct disk_recr_blob {
++    llama_pos                      pos_min      = -1;
++    llama_pos                      pos_max      = -1;
++    size_t                         tensor_bytes = 0;
++    std::vector<uint8_t>           meta;             // small llama_state_seq_park_get RECR meta
++    std::shared_ptr<disk_file_ref> file;
++};
++
++struct disk_recr_ckpt {
++    int64_t                        n_tokens = 0;
++    llama_pos                      pos_min  = -1;
++    llama_pos                      pos_max  = -1;
++    size_t                         raw_size = 0;
++    uint64_t                       raw_hash = 0;
++    std::shared_ptr<disk_file_ref> file;
++};
++
++struct slot_disk_lineage {
++    llama_tokens                          tokens;
++    std::vector<common_adapter_lora_info> lora;
++    std::vector<disk_attn_seg>            attn_segs;
++    std::vector<disk_recr_ckpt>           recr_ckpts;
++};
++
+ struct server_prompt_cache_state {
+     server_prompt prompt;
+     server_prompt_data data;
+@@ -78,11 +137,36 @@ struct server_prompt_cache_state {
+     uint64_t disk_hash_ckpt  = 0;
+     bool disk_is_seq_file    = false;
+ 
++    // Split-part incremental KV + single-RECR lazy load state (patches/0015 + 0026)
++    bool disk_is_incremental = false;
++    uint32_t disk_park_parts = 0;
++    llama_pos disk_n_kv      = 0;
++    std::vector<disk_attn_seg>  disk_attn_segs;
++    disk_recr_blob              disk_recr_tail;
++    std::vector<disk_recr_ckpt> disk_recr_ckpts;
++
+     bool on_disk() const {
+-        return !disk_path.empty();
++        return !disk_path.empty() || disk_is_incremental;
+     }
+ 
+     size_t disk_size() const {
++        if (disk_is_incremental) {
++            size_t res = 0;
++            for (const auto & seg : disk_attn_segs) {
++                if (seg.file) {
++                    res += seg.file->bytes;
++                }
++            }
++            if (disk_recr_tail.file) {
++                res += disk_recr_tail.file->bytes;
++            }
++            for (const auto & ckpt : disk_recr_ckpts) {
++                if (ckpt.file) {
++                    res += ckpt.file->bytes;
++                }
++            }
++            return res;
++        }
+         return disk_size_tgt + disk_size_dft + disk_header_bytes + disk_ckpt_size;
+     }
+ 
+@@ -160,11 +244,26 @@ struct server_prompt_cache {
+                                       uint64_t expected_hash,
+                                       std::vector<common_prompt_checkpoint> & out,
+                                       bool * out_oom = nullptr);
++    bool can_use_incremental_disk(const server_prompt & prompt,
++                                  llama_context * ctx_tgt,
++                                  llama_context * ctx_dft,
++                                  int32_t id_slot) const;
++    bool save_incremental(const server_prompt & prompt,
++                          llama_context * ctx_tgt,
++                          int32_t id_slot);
++    bool load_incremental(server_prompt & prompt,
++                          std::list<server_prompt_cache_state>::iterator it_best,
++                          int lcp_best,
++                          const server_tokens & tokens_new,
++                          llama_context * ctx_tgt,
++                          int32_t id_slot);
+     void remove_disk_file(server_prompt_cache_state & state);
+     void defer_remove_disk_file(server_prompt_cache_state & state);
+-    void evict_disk_for(size_t incoming_bytes);
+-    bool ensure_disk_free_space(size_t incoming_bytes);
++    void release_slot_lineage(int32_t id_slot, bool defer = false);
++    void evict_disk_for(size_t incoming_bytes, int32_t protected_slot = -1);
++    bool ensure_disk_free_space(size_t incoming_bytes, int32_t protected_slot = -1);
+ 
++    std::unordered_map<int32_t, slot_disk_lineage> active_slots;
+     disk_unlink_queue unlink_queue;
+ };
+ 
