@@ -532,16 +532,41 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
                   p.total_gib, budget_gib);
     p.why = why;
 
+    // Headroom-gated Tier-1 GDDR6 RAM cache + abortable idle pre-save (Disk Cache v2):
+    // - Text-only models with >= 1.5 GiB free headroom get a bounded Tier-1 RAM cache
+    //   (256..1024 MiB, 64 MiB steps) that spills older chats to SSD and calls
+    //   ps5lm_heap_trim(), always keeping >= 1.0 GiB untouched for GPU.
+    // - Tight models (< 1.5 GiB headroom, e.g. 18B/27B) and vision models (!mmproj.empty(),
+    //   per #75) keep -cram 0 and enable multi-chat abortable idle pre-save (3000 ms).
+    // - When disk_cache is off/disabled, args remain 100% identical to main (-cram 0).
+    uint32_t cram_mib = 0;
+    bool     presave_enabled = false;
+    if (disk_enabled) {
+        if (m.mmproj.empty() && headroom_gib >= 1.5) {
+            const uint32_t bounded = std::min<uint32_t>(
+                1024u, (static_cast<uint32_t>((headroom_gib - 1.0) * 512.0) / 64u) * 64u);
+            if (bounded >= 256u) {
+                cram_mib = bounded;
+            }
+        }
+        if (cram_mib == 0) {
+            presave_enabled = true;
+        }
+    }
+
     p.args = { "-m", m.path, "-ngl", "999", "-fit", "off", "-lm", "none",
                "-c", std::to_string(p.ctx), "-fa", "on", "-ctk", p.kv_type, "-ctv", p.kv_type,
                "-b", std::to_string(causal_vision ? kVisionImageCap : std::max<uint32_t>(256, p.ubatch)),
                "-ub", std::to_string(p.ubatch), "-np", "1",
-               // One prompt checkpoint and no RAM cache: llama-server's defaults
+               // One prompt checkpoint and bounded/no RAM cache: llama-server's defaults
                // (32 checkpoints, 8 GiB) are for a PC, and the CPU shares this pool.
-               "-ctxcp", "1", "-cram", "0",
+               "-ctxcp", "1", "-cram", std::to_string(cram_mib),
                "--host", "0.0.0.0", "--port", "8081" };
     if (disk_enabled) {
         p.args.insert(p.args.end(), { "--cache-disk", disk_cache_dir, "--cache-disk-mib", std::to_string(disk_cache_mib) });
+        if (presave_enabled) {
+            p.args.insert(p.args.end(), { "--cache-disk-presave-ms", "3000" });
+        }
     }
     if (!m.mmproj.empty()) {
         p.args.insert(p.args.end(), { "--mmproj", m.mmproj });
