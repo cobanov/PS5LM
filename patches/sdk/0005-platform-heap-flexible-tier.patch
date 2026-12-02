@@ -68,3 +68,24 @@ index 3ad437f..6e3bcf0 100644
        mapped_bytes -= segments[i].bytes;
     }
     memmove(&segments[first], &segments[last], (segment_count - last) * sizeof(segments[0]));
+diff --git a/platform/tests/host_kernel.c b/platform/tests/host_kernel.c
+index 814effa..517af8f 100644
+--- a/platform/tests/host_kernel.c
++++ b/platform/tests/host_kernel.c
+@@ -294,6 +294,16 @@ sceKernelConfiguredFlexibleMemorySize(size_t *configured)
+    return 0;
+ }
+ 
++int32_t
++sceKernelMapFlexibleMemory(void **address, size_t length, int protection, int flags)
++{
++   (void)address;
++   (void)length;
++   (void)protection;
++   (void)flags;
++   return FAILED;
++}
++
+ uint64_t
+ sceKernelReadTsc(void)
+ {
