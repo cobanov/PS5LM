@@ -78,10 +78,10 @@ class PlannerTests(unittest.TestCase):
     def test_window_state_and_per_worker_memory(self):
         info = dict(model(), swa_kv_bytes_per_layer_per_token=[32]*6, sliding_window=100,
                     state_bytes_per_layer=[1000]*6, per_worker_bytes=4096)
-        result = planner.plan(info, inventory(), 300)
-        # 512-token cache; window layers keep min(512, 100 + 128) padded to 256.
-        self.assertEqual(result['window_tokens'], 256)
-        self.assertEqual(sum(n['kv_bytes'] for n in result['nodes']), 6*64*512 + 6*32*256)
+        result = planner.plan(info, inventory(), 1000)
+        # 1024-token cache; window layers keep min(1024, 100 + 256) padded to 256.
+        self.assertEqual(result['window_tokens'], 512)
+        self.assertEqual(sum(n['kv_bytes'] for n in result['nodes']), 6*64*1024 + 6*32*512)
         self.assertEqual(sum(n['state_bytes'] for n in result['nodes']), 6000)
         plain = planner.plan(model(), inventory(), 300)
         for with_extras, without in zip(result['nodes'], plain['nodes']):
@@ -127,7 +127,10 @@ class PlannerTests(unittest.TestCase):
     def test_parallel_slots(self):
         # Each slot its own stream: ctx-size / slots cells each, padded to 256.
         self.assertEqual(planner.cache_cells(1000, 4), (1024, 0, 256))
-        self.assertEqual(planner.cache_cells(4096, 4, window=100), (4096, 4 * 256, 1024))
+        self.assertEqual(planner.UBATCH, 256)
+        self.assertEqual(planner.cache_cells(4096, 4, window=100), (4096, 4 * 512, 1024))
+        # A 256-aligned sliding window keeps window + 256 cells per stream.
+        self.assertEqual(planner.cache_cells(8192, 2, window=1024), (8192, 2 * 1280, 4096))
         # One shared stream; window layers keep window * slots + ubatch.
         self.assertEqual(planner.cache_cells(4096, 4, unified=True, window=100), (4096, 768, 4096))
         info = dict(model(), state_bytes_per_layer=[1000]*6)
