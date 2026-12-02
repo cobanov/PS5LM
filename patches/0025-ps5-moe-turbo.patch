@@ -118,7 +118,7 @@ index 9825076f0..38fbccdf8 100644
          temp_buffer.resize(std::min(size, kChunk));
          size_t done = 0;
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 61beb9e5e..6e71577e5 100644
+index 61beb9e5e..def809b3a 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -1370,6 +1370,9 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
@@ -258,7 +258,7 @@ index 61beb9e5e..6e71577e5 100644
 +    int                   copy_threads   = 4;
 +    uint32_t              prio_sync      = 1;
 +    uint32_t              prio_pf        = 1;
-+    uint64_t              merge_gap      = 0;
++    uint64_t              merge_gap      = 512ull * 1024ull;
      std::vector<uint32_t> file_ids;
      std::vector<uint64_t> file_sizes;
  
@@ -288,10 +288,11 @@ index 61beb9e5e..6e71577e5 100644
  
      bool     warned_err     = false;
      uint64_t pf_hit_ranges  = 0;
-@@ -1583,10 +1706,20 @@ struct ps5_apr_engine {
+@@ -1583,16 +1706,30 @@ struct ps5_apr_engine {
              merge_gap = (uint64_t) std::max(0, std::min(1024, std::atoi(emg))) * 1024ull;
          }
  
+-        size_t sync_mib = 12;
 +        if (const char * epip = std::getenv("LLAMA_APR_PIPELINE"); epip != nullptr && *epip != '\0') {
 +            pipeline = (std::atoi(epip) != 0);
 +        }
@@ -299,7 +300,7 @@ index 61beb9e5e..6e71577e5 100644
 +            copy_threads = std::max(1, std::min(6, std::atoi(ect)));
 +        }
 +
-         size_t sync_mib = 12;
++        size_t sync_mib = 24;
          if (const char * es = std::getenv("LLAMA_APR_SYNC_MIB"); es != nullptr && *es != '\0') {
              sync_mib = (size_t) std::max(4, std::min(128, std::atoi(es)));
          }
@@ -309,7 +310,18 @@ index 61beb9e5e..6e71577e5 100644
  
          int pf_k = 1;
          if (const char * pk = std::getenv("LLAMA_APR_PREFETCH_K"); pk != nullptr && *pk != '\0') {
-@@ -1644,7 +1777,18 @@ struct ps5_apr_engine {
+             pf_k = std::max(0, std::min(16, std::atoi(pk)));
+         }
+-        size_t pf_mib = (pf_k == 0) ? 0 : (pf_k <= 1 ? 4 : 8);
++        int pf_prefill_k = 12;
++        if (const char * ppk = std::getenv("LLAMA_APR_PF_PREFILL_K"); ppk != nullptr && *ppk != '\0') {
++            pf_prefill_k = std::max(0, std::min(32, std::atoi(ppk)));
++        }
++        size_t pf_mib = (pf_k == 0 && pf_prefill_k == 0) ? 0 : (pf_prefill_k > 0 ? 32 : (pf_k <= 1 ? 4 : 8));
+         if (const char * ef = std::getenv("LLAMA_APR_PF_MIB"); ef != nullptr && *ef != '\0') {
+             pf_mib = (size_t) std::max(0, std::min(64, std::atoi(ef)));
+         }
+@@ -1644,7 +1781,18 @@ struct ps5_apr_engine {
              return;
          }
  
@@ -329,7 +341,7 @@ index 61beb9e5e..6e71577e5 100644
          for (int b = 0; b < 2; ++b) {
              init_cb(pf_banks[b].cb, cmd_mem.va + (size_t) (b + 1) * CMD_SLOT_BYTES, (uint32_t) CMD_SLOT_BYTES);
              if (pf_mem.va != nullptr) {
-@@ -1660,15 +1804,17 @@ struct ps5_apr_engine {
+@@ -1660,15 +1808,17 @@ struct ps5_apr_engine {
              pf_banks[b].cmd_id  = INVALID_ID;
              pf_banks[b].slots.clear();
          }
@@ -349,7 +361,7 @@ index 61beb9e5e..6e71577e5 100644
          for (int b = 0; b < 2; ++b) {
              if (pf_banks[b].pending) {
                  sceKernelAprWaitCommandBuffer(pf_banks[b].cmd_id);
-@@ -1679,6 +1825,9 @@ struct ps5_apr_engine {
+@@ -1679,6 +1829,9 @@ struct ps5_apr_engine {
              pf_banks[b].mem_va   = nullptr;
              pf_banks[b].mem_size = 0;
          }
@@ -359,7 +371,7 @@ index 61beb9e5e..6e71577e5 100644
          active = false;
          cmd_mem.release();
          sync_mem.release();
-@@ -1817,7 +1966,7 @@ struct ps5_apr_engine {
+@@ -1817,7 +1970,7 @@ struct ps5_apr_engine {
              const uint64_t a_off = r.offs & ~(uint64_t) (PAGE_ALIGN - 1);
              const uint64_t a_end = (r.offs + r.size + PAGE_ALIGN - 1) & ~(uint64_t) (PAGE_ALIGN - 1);
              if (!active || r.file >= file_ids.size() || file_ids[r.file] == INVALID_ID ||
@@ -368,16 +380,52 @@ index 61beb9e5e..6e71577e5 100644
                  files[r.file]->read_at(r.offs, r.dst, r.size);
                  continue;
              }
-@@ -1884,7 +2033,7 @@ struct ps5_apr_engine {
+@@ -1849,12 +2002,15 @@ struct ps5_apr_engine {
+                     }
+                 }
+             }
++            copy_jobs_tmp.clear();
++            size_t pf_copy_bytes = 0;
+             for (const pf_match & m : pf_matches_tmp) {
+                 const llama_read_req & r = reqs[m.req_idx];
+                 if (bank_ok[m.bank]) {
+                     const pf_bank & bk = pf_banks[m.bank];
+                     const pf_slot & s  = bk.slots[m.slot_idx];
+-                    std::memcpy(r.dst, bk.mem_va + s.buf_off + (r.offs - s.a_off), r.size);
++                    copy_jobs_tmp.push_back({ r.dst, bk.mem_va + s.buf_off + (r.offs - s.a_off), r.size });
++                    pf_copy_bytes += r.size;
+                     pf_hit_ranges++;
+                     pf_hit_bytes += r.size;
+                 } else {
+@@ -1863,6 +2019,9 @@ struct ps5_apr_engine {
+                     files[r.file]->read_at(r.offs, r.dst, r.size);
+                 }
+             }
++            if (!copy_jobs_tmp.empty()) {
++                copier.run(copy_jobs_tmp, pf_copy_bytes);
++            }
+         };
+ 
+         if (apr_items_tmp.empty()) {
+@@ -1877,14 +2036,15 @@ struct ps5_apr_engine {
+         chunks_tmp.clear();
+         chunks_tmp.reserve(apr_items_tmp.size());
+ 
++        const uint64_t eff_gap = apr_items_tmp.size() >= 8 ? merge_gap : 0;
+         for (size_t i = 0; i < apr_items_tmp.size();) {
+             const uint16_t f = apr_items_tmp[i].file;
+             const uint64_t a_off = apr_items_tmp[i].a_off;
+             uint64_t a_end = apr_items_tmp[i].a_end;
              size_t j = i + 1;
-             while (j < apr_items_tmp.size() && apr_items_tmp[j].file == f && apr_items_tmp[j].a_off <= a_end + merge_gap) {
+-            while (j < apr_items_tmp.size() && apr_items_tmp[j].file == f && apr_items_tmp[j].a_off <= a_end + merge_gap) {
++            while (j < apr_items_tmp.size() && apr_items_tmp[j].file == f && apr_items_tmp[j].a_off <= a_end + eff_gap) {
                  const uint64_t cand_end = std::max(a_end, apr_items_tmp[j].a_end);
 -                if (cand_end - a_off > sync_mem.size) {
 +                if (cand_end - a_off > sync_bank_size) {
                      break;
                  }
                  a_end = cand_end;
-@@ -1894,61 +2043,57 @@ struct ps5_apr_engine {
+@@ -1894,61 +2054,57 @@ struct ps5_apr_engine {
              i = j;
          }
  
@@ -468,7 +516,7 @@ index 61beb9e5e..6e71577e5 100644
                      const chunk & c = chunks_tmp[ci];
                      for (size_t k = c.item_beg; k < c.item_end; ++k) {
                          const apr_item & it = apr_items_tmp[k];
-@@ -1956,8 +2101,49 @@ struct ps5_apr_engine {
+@@ -1956,8 +2112,48 @@ struct ps5_apr_engine {
                      }
                  }
              }
@@ -477,13 +525,19 @@ index 61beb9e5e..6e71577e5 100644
 -            w_beg = w_end;
 +        bool pf_done = pf_matches_tmp.empty();
 +
-+        // Double-buffered ping-pong APR pipeline:
-+        // Submit wave w+1 to bank (1-cur) immediately after wave w completes, then run
-+        // multi-threaded VRAM copy of wave w from bank cur concurrently with wave w+1 DMA!
++        // Depth-2 bubble-free ping-pong APR pipeline:
++        // Keep BOTH banks in flight in the APR queue back-to-back (wave 0 + wave 1 pre-submitted)
++        // so NVMe never drains to idle between waves, while multi-threaded VRAM copy of wave w
++        // overlaps with wave w+1 DMA and immediately re-arms bank cur for wave w+2!
 +        if (!waves_tmp.empty()) {
-+            int      cur    = 0;
-+            uint32_t cur_id = INVALID_ID;
-+            int      cur_rc = submit_wave(0, cur, cur_id);
++            int      cur_bank = 0;
++            uint32_t w_ids[2] = { INVALID_ID, INVALID_ID };
++            int      w_rcs[2] = { -1, -1 };
++
++            w_rcs[0] = submit_wave(0, 0, w_ids[0]);
++            if (pipeline && waves_tmp.size() > 1) {
++                w_rcs[1] = submit_wave(1, 1, w_ids[1]);
++            }
 +
 +            if (!pf_done) {
 +                complete_pf_hits();
@@ -491,36 +545,29 @@ index 61beb9e5e..6e71577e5 100644
 +            }
 +
 +            for (size_t wi = 0; wi < waves_tmp.size(); ++wi) {
-+                if (cur_rc == 0) {
++                int rc = w_rcs[cur_bank];
++                if (rc == 0) {
 +                    const int64_t tw0 = ggml_time_us();
-+                    cur_rc = sceKernelAprWaitCommandBuffer(cur_id);
++                    rc = sceKernelAprWaitCommandBuffer(w_ids[cur_bank]);
 +                    apr_sync_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - tw0);
 +                }
 +
-+                int      next_bank = pipeline ? (1 - cur) : 0;
-+                uint32_t next_id   = INVALID_ID;
-+                int      next_rc   = -1;
-+                if (pipeline && wi + 1 < waves_tmp.size()) {
-+                    next_rc = submit_wave(wi + 1, next_bank, next_id);
-+                }
++                finish_wave_copy(wi, cur_bank, rc);
 +
-+                finish_wave_copy(wi, cur, cur_rc);
-+
-+                if (wi + 1 < waves_tmp.size()) {
-+                    if (pipeline) {
-+                        cur    = next_bank;
-+                        cur_id = next_id;
-+                        cur_rc = next_rc;
-+                    } else {
-+                        cur_rc = submit_wave(wi + 1, 0, cur_id);
++                if (pipeline) {
++                    if (wi + 2 < waves_tmp.size()) {
++                        w_rcs[cur_bank] = submit_wave(wi + 2, cur_bank, w_ids[cur_bank]);
 +                    }
++                    cur_bank = 1 - cur_bank;
++                } else if (wi + 1 < waves_tmp.size()) {
++                    w_rcs[0] = submit_wave(wi + 1, 0, w_ids[0]);
 +                }
 +            }
          }
  
          if (!pf_done) {
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 03c3a140c..68a2675b0 100644
+index 03c3a140c..b6aa62b45 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -44,6 +44,9 @@ struct moe_cache_lru {
@@ -661,15 +708,28 @@ index 03c3a140c..68a2675b0 100644
          size_t host_bytes = 0;
          int32_t n_slots = 0;
          moe_cache_lru lru;
-@@ -422,6 +482,7 @@ struct llama_moe_cache::impl {
+@@ -422,6 +482,8 @@ struct llama_moe_cache::impl {
  
      // online L-1 -> L conditional-probability predictor for async APR speculative prefetch
      int32_t prefetch_k     = 0;
++    int32_t pf_prefill_k   = 12;    // top-K uncached experts of il_next prefetched during prefill GPU compute (env LLAMA_APR_PF_PREFILL_K)
 +    int64_t pf_max_ntok    = 8;     // gate co-occurrence updates to decode/small batches (env LLAMA_APR_PF_MAX_NTOK)
      int32_t pf_n_expert    = 0;
      int32_t pf_mode        = 0;     // 0=noisy-OR, 1=max P(e|p), 2=sum P(e|p)
      int32_t pf_min_visits  = 2;
-@@ -681,6 +742,14 @@ struct llama_moe_cache::impl {
+@@ -432,8 +494,9 @@ struct llama_moe_cache::impl {
+     std::vector<int32_t>  pf_next_layer; // [n_layer] next streamed layer, -1 if none
+     std::vector<int32_t>  pf_layer_idx;  // [n_layer] dense index in pf_cooc, -1 if none
+     std::vector<uint8_t>  pf_cooc;       // [n_stream_layers * n_expert * n_expert]
+-    std::vector<uint16_t> pf_visits;     // [n_stream_layers * n_expert]
+-    std::vector<float>    pf_scores;     // [n_expert]
++    std::vector<uint16_t> pf_visits;       // [n_stream_layers * n_expert]
++    std::vector<uint16_t> pf_prefill_freq; // [n_stream_layers * n_expert] per-layer prefill popularity
++    std::vector<float>    pf_scores;       // [n_expert]
+ 
+     double split_sum = 0.0; // of the budget shares of the devices
+ 
+@@ -681,6 +744,14 @@ struct llama_moe_cache::impl {
              }
          }
  
@@ -684,7 +744,7 @@ index 03c3a140c..68a2675b0 100644
          // moe_stream: a staging buffer per device, in the host memory of the device (pinned) if it has such a buffer type
          // a device reads the buffer until its next synchronize, so the devices do not share one
          for (size_t id = 0; stream && id < devices.size(); ++id) {
-@@ -688,6 +757,38 @@ struct llama_moe_cache::impl {
+@@ -688,6 +759,38 @@ struct llama_moe_cache::impl {
              if (!d.ctx) {
                  continue;
              }
@@ -723,7 +783,7 @@ index 03c3a140c..68a2675b0 100644
              d.staging_size = staging_size_default;
              if (const char * kib = getenv("LLAMA_MOE_STREAM_STAGING_KIB"); kib != nullptr && *kib != '\0') {
                  d.staging_size = (size_t) std::max(1ll, atoll(kib))*1024;
-@@ -756,8 +857,13 @@ struct llama_moe_cache::impl {
+@@ -756,8 +859,13 @@ struct llama_moe_cache::impl {
                  }
              }
              if (stream) {
@@ -739,7 +799,7 @@ index 03c3a140c..68a2675b0 100644
              }
          }
  
-@@ -770,6 +876,9 @@ struct llama_moe_cache::impl {
+@@ -770,14 +878,20 @@ struct llama_moe_cache::impl {
              if (const char * pt = getenv("LLAMA_APR_PF_THRESH"); pt != nullptr && *pt != '\0') {
                  pf_thresh = std::clamp((float) atof(pt), 0.0f, 10.0f);
              }
@@ -749,7 +809,41 @@ index 03c3a140c..68a2675b0 100644
              if (const char * pm = getenv("LLAMA_APR_PF_MODE"); pm != nullptr && *pm != '\0') {
                  pf_mode = std::clamp(atoi(pm), 0, 2);
              }
-@@ -1060,8 +1169,14 @@ struct llama_moe_cache::impl {
+             if (const char * pv = getenv("LLAMA_APR_PF_MIN_VISITS"); pv != nullptr && *pv != '\0') {
+                 pf_min_visits = std::clamp(atoi(pv), 1, 64);
+             }
++            if (const char * ppk = getenv("LLAMA_APR_PF_PREFILL_K"); ppk != nullptr && *ppk != '\0') {
++                pf_prefill_k = std::clamp(atoi(ppk), 0, 32);
++            }
+             pf_n_expert = (int32_t) model.hparams.n_expert;
+-            if (prefetch_k > 0 && pf_n_expert > 0 && pf_n_expert <= 1024) {
++            if ((prefetch_k > 0 || pf_prefill_k > 0) && pf_n_expert > 0 && pf_n_expert <= 1024) {
+                 pf_next_layer.assign(layers.size(), -1);
+                 pf_layer_idx.assign(layers.size(), -1);
+                 std::vector<int32_t> slayers;
+@@ -793,15 +907,18 @@ struct llama_moe_cache::impl {
+                     }
+                     pf_cooc.assign((size_t) slayers.size() * pf_n_expert * pf_n_expert, 0);
+                     pf_visits.assign((size_t) slayers.size() * pf_n_expert, 0);
++                    pf_prefill_freq.assign((size_t) slayers.size() * pf_n_expert, 0);
+                     pf_scores.assign(pf_n_expert, 0.0f);
+-                    LLAMA_LOG_INFO("%s: APR speculative prefetch enabled: K=%d, thresh=%.2f, mode=%d, min_visits=%d, %zu streamed layers, cooc=%.2f MiB\n",
+-                        __func__, prefetch_k, pf_thresh, pf_mode, pf_min_visits, slayers.size(),
+-                        (pf_cooc.size() + pf_visits.size() * sizeof(uint16_t)) / 1048576.0);
++                    LLAMA_LOG_INFO("%s: APR speculative prefetch enabled: K=%d, prefill_K=%d, thresh=%.2f, mode=%d, min_visits=%d, %zu streamed layers, cooc=%.2f MiB\n",
++                        __func__, prefetch_k, pf_prefill_k, pf_thresh, pf_mode, pf_min_visits, slayers.size(),
++                        (pf_cooc.size() + (pf_visits.size() + pf_prefill_freq.size()) * sizeof(uint16_t)) / 1048576.0);
+                 } else {
+                     prefetch_k = 0;
++                    pf_prefill_k = 0;
+                 }
+             } else {
+                 prefetch_k = 0;
++                pf_prefill_k = 0;
+             }
+         }
+     }
+@@ -1060,8 +1177,14 @@ struct llama_moe_cache::impl {
          ids.resize(ggml_nelements(sel));
          const int64_t t_ids0 = ggml_time_us();
          prof.t_scan += t_ids0 - t_scan0;
@@ -766,7 +860,7 @@ index 03c3a140c..68a2675b0 100644
          prof.t_ids += ggml_time_us() - t_ids0;
  
          if (trace != nullptr) {
-@@ -1123,14 +1238,21 @@ struct llama_moe_cache::impl {
+@@ -1123,14 +1246,84 @@ struct llama_moe_cache::impl {
  
          // the next copy synchronizes the backend before it changes the slot map again
          const int64_t t_map0 = ggml_time_us();
@@ -780,17 +874,81 @@ index 03c3a140c..68a2675b0 100644
          prof.t_map += ggml_time_us() - t_map0;
  
          // Async APR speculative prefetch for the next streamed layer during GPU compute
-         if (prefetch_k > 0 && on_disk) {
+-        if (prefetch_k > 0 && on_disk) {
++        if ((prefetch_k > 0 || pf_prefill_k > 0) && on_disk) {
              const int64_t n_tok = sel->src[0]->ne[1];
              const int32_t cur_idx = pf_layer_idx[il];
 -            if (n_tok >= 1 && !ids.empty() && cur_idx >= 0) {
 +            if (n_tok > pf_max_ntok) {
 +                pf_prev_il = -1;
-+            } else if (n_tok >= 1 && !ids.empty() && cur_idx >= 0) {
++                // Prefill GPU-compute overlap: track per-layer expert popularity and async-prefetch
++                // top-K uncached experts of il_next while GPU executes layer il (19-60+ ms window).
++                if (cur_idx >= 0 && pf_prefill_k > 0 && n_tok >= 32 && !ids.empty()) {
++                    uint16_t * cur_freq = pf_prefill_freq.data() + (size_t) cur_idx * pf_n_expert;
++                    bool need_halve = false;
++                    for (int32_t e : ids) {
++                        if (e >= 0 && e < pf_n_expert) {
++                            if (++cur_freq[e] >= 60000) { need_halve = true; }
++                        }
++                    }
++                    if (need_halve) {
++                        for (int32_t e = 0; e < pf_n_expert; ++e) { cur_freq[e] >>= 1; }
++                    }
++
++                    const int32_t il_next = pf_next_layer[il];
++                    const int32_t next_idx = il_next >= 0 ? pf_layer_idx[il_next] : -1;
++                    if (next_idx >= 0 && !layers[il_next].srcs.empty()) {
++                        const layer & ln = layers[il_next];
++                        const group & gn = groups[ln.ig];
++                        const int32_t * slots_next = gn.lru.slot_map[il_next];
++                        if (slots_next != nullptr) {
++                            const uint16_t * next_freq = pf_prefill_freq.data() + (size_t) next_idx * pf_n_expert;
++                            int32_t  top_e[32];
++                            uint16_t top_f[32];
++                            int32_t  n_top = 0;
++                            for (int32_t e = 0; e < pf_n_expert; ++e) {
++                                if (slots_next[e] < gn.n_slots) continue;
++                                const uint16_t fr = next_freq[e];
++                                if (fr == 0) continue;
++                                if (n_top < pf_prefill_k) {
++                                    int32_t pos = n_top++;
++                                    while (pos > 0 && top_f[pos - 1] < fr) {
++                                        top_f[pos] = top_f[pos - 1];
++                                        top_e[pos] = top_e[pos - 1];
++                                        pos--;
++                                    }
++                                    top_f[pos] = fr;
++                                    top_e[pos] = e;
++                                } else if (fr > top_f[n_top - 1]) {
++                                    int32_t pos = n_top - 1;
++                                    while (pos > 0 && top_f[pos - 1] < fr) {
++                                        top_f[pos] = top_f[pos - 1];
++                                        top_e[pos] = top_e[pos - 1];
++                                        pos--;
++                                    }
++                                    top_f[pos] = fr;
++                                    top_e[pos] = e;
++                                }
++                            }
++                            if (n_top > 0) {
++                                pf_reqs.clear();
++                                for (size_t ip = 0; ip < ln.experts.size(); ++ip) {
++                                    const stream_src & ssrc = ln.srcs[ip];
++                                    const size_t esz = ln.experts[ip]->nb[2];
++                                    for (int32_t k = 0; k < n_top; ++k) {
++                                        pf_reqs.push_back({ ssrc.file, ssrc.offs + (uint64_t) top_e[k] * esz, esz, nullptr });
++                                    }
++                                }
++                                model.prefetch_ranges(pf_reqs.data(), pf_reqs.size());
++                            }
++                        }
++                    }
++                }
++            } else if (prefetch_k > 0 && n_tok >= 1 && !ids.empty() && cur_idx >= 0) {
                  // 1. Update L-1 -> L conditional transition counts (works on both prompt eval and decode ubatches)
                  if (pf_prev_il >= 0 && pf_next_layer[pf_prev_il] == il && pf_prev_ntok == n_tok &&
                      pf_prev_ids.size() == ids.size()) {
-@@ -1273,6 +1395,44 @@ struct llama_moe_cache::impl {
+@@ -1273,6 +1466,44 @@ struct llama_moe_cache::impl {
          const group  & g = groups[l.ig];
          const device & d = devices[g.id];
  
@@ -835,6 +993,19 @@ index 03c3a140c..68a2675b0 100644
          uint8_t * staging = (uint8_t *) ggml_backend_buffer_get_base(d.staging.get());
          GGML_ASSERT(staging != nullptr);
  
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 003b6786d..1db013a2d 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -36,7 +36,7 @@ using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggm
+ class llama_moe_cache {
+ public:
+     // larger ubatches do not read the cache
+-    static constexpr int64_t max_batch = 32;
++    static constexpr int64_t max_batch = 512;
+ 
+     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
+     // cpu_share is the share of the misses computed on the CPU instead of uploaded
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
 index a7ffd9f46..d5d3c5bca 100644
 --- a/tools/server/server-slot-sched.cpp
@@ -911,16 +1082,3 @@ index a7ffd9f46..d5d3c5bca 100644
                      ok = false;
                      if (!reader_dft.open(it_best->disk_path_dft)) {
                          SRV_WRN("prompt-cache: failed to open draft disk state %s\n", it_best->disk_path_dft.c_str());
-diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
-index 003b6786d..b52e9bc6d 100644
---- a/src/llama-moe-cache.h
-+++ b/src/llama-moe-cache.h
-@@ -36,7 +36,7 @@ using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggm
- class llama_moe_cache {
- public:
-     // larger ubatches do not read the cache
--    static constexpr int64_t max_batch = 32;
-+    static constexpr int64_t max_batch = 128;
- 
-     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
-     // cpu_share is the share of the misses computed on the CPU instead of uploaded

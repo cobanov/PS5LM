@@ -304,19 +304,25 @@ int main(int argc, char ** argv) {
         assert(fm.ok && fm.n_expert == 512 && fm.n_kv_layers() == 15);
         assert(fm.resident_bytes > res_size && fm.resident_bytes < res_size + (64ull << 20));
 
-        // 64k cap, disk off -> q4_0, -ub 128, -ctxcp 1, ~6.8-7.1 GiB MoE cache
+        // 64k cap, disk off -> q4_0, -ub 512, -b 512, -ctxcp 1, ~6.4-7.0 GiB MoE cache
         const ps5lm::Plan m64 = ps5lm::plan_model(fm, 11.65, 65536, "auto", ps5lm::kPromptUbatch, "off");
         assert(m64.fits && m64.moe_stream && m64.ctx == 65536 && m64.kv_type == "q4_0");
-        assert(m64.ubatch == ps5lm::kMoeStreamUbatch && has_args(m64, "-ub", "128") && has_args(m64, "-b", "256"));
+        assert(m64.ubatch == ps5lm::kMoeStreamUbatch && has_args(m64, "-ub", "512") && has_args(m64, "-b", "512"));
         assert(has_args(m64, "--moe-stream", "--moe-cache-mib") && has_args(m64, "-ctxcp", "1"));
-        assert(m64.moe_cache_mib >= 6912 && m64.moe_cache_mib <= 7424);
+        assert(m64.moe_cache_mib >= 6400 && m64.moe_cache_mib <= 7040);
 
-        // 131k cap, disk auto -> q4_0, -ub 128, -ctxcp 0 + --cache-disk, >= 6144 MiB MoE cache
+        // 131k cap, disk auto -> q4_0, -ub 512, -ctxcp 1 + --cache-disk, calibrated safe MoE cache
         const ps5lm::Plan m131 = ps5lm::plan_model(fm, 11.65, 131072, "auto", ps5lm::kPromptUbatch, "auto", 4096);
         assert(m131.fits && m131.moe_stream && m131.ctx == 131072 && m131.kv_type == "q4_0");
-        assert(has_args(m131, "-ub", "128") && has_args(m131, "-ctxcp", "1") &&
+        assert(has_args(m131, "-ub", "512") && has_args(m131, "-b", "512") && has_args(m131, "-ctxcp", "1") &&
                has_args(m131, "--cache-disk", "/data/PS5LM/cache/prompts"));
-        assert(m131.moe_cache_mib >= 6400 && m131.moe_cache_mib <= 7040);
+        assert(m131.moe_cache_mib >= 5760 && m131.moe_cache_mib <= 6400);
+
+        // 262k cap -> q4_0, -ub 512, full native 262,144 context fits with >= 4.0 GiB MoE cache
+        const ps5lm::Plan m262 = ps5lm::plan_model(fm, 11.98, 262144, "auto", ps5lm::kPromptUbatch, "off");
+        assert(m262.fits && m262.moe_stream && m262.ctx == 262144 && m262.kv_type == "q4_0");
+        assert(has_args(m262, "-ub", "512") && has_args(m262, "-b", "512"));
+        assert(m262.moe_cache_mib >= 4096 && m262.moe_cache_mib <= 5632);
 
         // Oversized dense model (n_expert == 0) still refuses to fit.
         ps5lm::ModelInfo big_dense;

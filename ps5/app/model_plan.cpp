@@ -572,7 +572,7 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     }
 
     char why[192];
-    // Oversized MoE streaming fallback (--moe-stream + auto --moe-cache-mib + -ub 128).
+    // Oversized MoE streaming fallback (--moe-stream + auto --moe-cache-mib + -ub 512).
     // Only triggers when the model does not fit wholly in VRAM, keeping all resident plans identical.
     if (!p.fits && m.n_expert > 0 && m.decision.empty()) {
         const double resident_gib = m.resident_bytes > 0
@@ -586,9 +586,12 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
         // Keep -ctxcp 1 even with --cache-disk on recurrent hybrids: llama-server needs the
         // checkpoint saved alongside the disk entry to roll back past generated tokens on prefix reuse.
         const bool stream_ctxcp = true;
-        const double stream_reserve = 1.25 + (stream_ctxcp ? p.state_gib : 0.0)
-                                    + (m.mmproj.empty() ? 0.0 : 0.25)
-                                    + (wide || causal_vision ? 0.5 : 0.0);
+        // Calibrated on live PS5 with Qwen3.8-Flash-Next 176.9B Q2_0 at 32K/131K/262K (-ub 512):
+        // CPU heap (~1.0 GiB) + APR ping-pong/prefetch (56 MiB) + base compute + wider -ub 512 scratch.
+        const double stream_reserve_base = 1.45 + (stream_ubatch > 128 ? 0.15 : 0.0)
+                                         + (stream_ctxcp ? p.state_gib : 0.0)
+                                         + (m.mmproj.empty() ? 0.0 : 0.25)
+                                         + (wide || causal_vision ? 0.5 : 0.0);
 
         auto try_stream_fit = [&](double min_cache_gib) -> bool {
             for (uint32_t ctx : ctxs) {
@@ -612,6 +615,8 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
                     const uint32_t swa_tokens = std::min(ctx, (m.swa_window + stream_ubatch + 255) / 256 * 256);
                     const double kv = (kv_bytes_per_token(m, t) * ctx +
                                        m.n_swa_layers * kv_bytes_per_layer_token(m, t) * swa_tokens) / kGiB;
+                    // Long-context compute/runtime scratch grows modestly with ctx (~0.25 GiB at 131K, ~0.50 GiB at 262K).
+                    const double stream_reserve = stream_reserve_base + 0.25 * (double) ctx / 131072.0;
                     const double fixed = resident_gib + kv + p.state_gib + stream_reserve;
                     const double avail = budget_gib - fixed;
                     if (avail < min_cache_gib) {

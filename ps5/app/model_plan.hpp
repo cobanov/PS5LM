@@ -78,7 +78,7 @@ const Preset * find_preset(const ModelInfo & m);
 // scripts/bench-ubatch.py measures the others there. Decision models and
 // image encoders take 2048 whatever this says (a whole prompt or image in one).
 constexpr uint32_t kPromptUbatch    = 64;
-constexpr uint32_t kMoeStreamUbatch = 128;
+constexpr uint32_t kMoeStreamUbatch = 512;
 
 // Vision models whose image tokens go through the model causally (Qwen's
 // projectors) take an image in n_batch pieces, so they need no wide ubatch.
