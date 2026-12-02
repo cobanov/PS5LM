@@ -155,6 +155,7 @@ cxx -std=c++20 -fexceptions -fcxx-exceptions -c "$root/ps5/app/ftp_writer.cpp" -
 cxx -std=c++20 -fexceptions -fcxx-exceptions -c "$root/ps5/app/rpc_cache_writer.cpp" -o "$obj/rpc_cache_writer.o"
 cxx -std=c++20 -fexceptions -fcxx-exceptions -c "$root/ps5/app/rpc_park_writer.cpp" -o "$obj/rpc_park_writer.o"
 cxx -std=c++20 -fexceptions -fcxx-exceptions -c "$root/ps5/app/heap_info.cpp" -o "$obj/heap_info.o"
+cxx -std=c++20 -fexceptions -fcxx-exceptions -c "$root/ps5/app/prompt_cache_writer.cpp" -o "$obj/prompt_cache_writer.o"
 cxx -std=c++20 -fexceptions -fcxx-exceptions -I "$llama/vendor" -I "$root/ps5/app" -I "$root/third_party/ps5-homebrew-ui/src" -c "$root/ps5/app/activity.cpp" -o "$obj/activity.o"
 "$root/ps5/app/ps5cc" -O2 -I "$llama/vendor/hash" -c "$llama/vendor/hash/sha256/sha256.c" -o "$obj/sha256.o"
 "$root/ps5/app/ps5cc" -O2 -c "$root/ps5/app/compat_app.c" -o "$obj/compat_app.o"
@@ -241,6 +242,21 @@ for lib in libSceAgc libSceAgcDriver; do
     "$sdk/bin/prospero-lld" --shared -soname "$lib.prx" -o "$out/stubs/$lib.so" "$obj/${lib}_stub.o"
 done
 
+# AMPR (hardware SSD APR DMA) comes from libSceAmpr.prx.
+cat > "$out/stubs/libSceAmpr.c" <<'AMPR_EOF'
+#include <stdint.h>
+int sceAmprCommandBufferConstructor(void *cb) { (void)cb; return -1; }
+int sceAmprCommandBufferReset(void *cb) { (void)cb; return -1; }
+int sceAmprCommandBufferSetBuffer(void *cb, void *mem, uint32_t size) { (void)cb; (void)mem; (void)size; return -1; }
+uint32_t sceAmprCommandBufferGetCurrentOffset(void *cb) { (void)cb; return 0; }
+int sceAmprAprCommandBufferConstructor(void *cb, void *map, void *sg) { (void)cb; (void)map; (void)sg; return -1; }
+int sceAmprAprCommandBufferReadFile(void *cb, void *map, void *sg, uint32_t id, void *dst, uint64_t size, uint64_t off) {
+    (void)cb; (void)map; (void)sg; (void)id; (void)dst; (void)size; (void)off; return -1;
+}
+AMPR_EOF
+"$root/ps5/app/ps5cc" -O2 -fPIC -c "$out/stubs/libSceAmpr.c" -o "$obj/libSceAmpr_stub.o"
+"$sdk/bin/prospero-lld" --shared -soname "libSceAmpr.prx" -o "$out/stubs/libSceAmpr.so" "$obj/libSceAmpr_stub.o"
+
 # shellcheck source=/dev/null
 source "$vk/tools/radv-link.sh"
 PS5_CLANG="$shim/clang" radv_link_recipe "$vk" "$sdk" "$archive" || exit 2
@@ -259,9 +275,9 @@ mapfile -t libs < <(find "$out/llama" -name '*.a' | sort)
 "$sdk/bin/prospero-lld" "${radv_linker_script[@]}" --eh-frame-hdr "${radv_link_flags[@]}" \
     --version-script "$vk/tooling/native/app-symbols.map" --exclude-libs=ALL "${heap_link[@]}" \
     -e _start -o "$out/llvm-pie.elf" \
-    "$obj/app_crt.o" "$obj/app_cpp_runtime.o" "$obj/main.o" "$obj/display.o" "$obj/model_plan.o" "$obj/fleet_worker.o" "$obj/settings.o" "$obj/report.o" "$obj/storage.o" "$obj/log_sink.o" "$obj/probes.o" "$obj/fetch.o" "$obj/market.o" "$obj/ftp_writer.o" "$obj/rpc_cache_writer.o" "$obj/rpc_park_writer.o" "$obj/heap_info.o" "$obj/activity.o" "$obj/sha256.o" "$obj/dashboard.o" "$obj/stats.o" \
+    "$obj/app_crt.o" "$obj/app_cpp_runtime.o" "$obj/main.o" "$obj/display.o" "$obj/model_plan.o" "$obj/fleet_worker.o" "$obj/settings.o" "$obj/report.o" "$obj/storage.o" "$obj/log_sink.o" "$obj/probes.o" "$obj/fetch.o" "$obj/market.o" "$obj/ftp_writer.o" "$obj/rpc_cache_writer.o" "$obj/rpc_park_writer.o" "$obj/prompt_cache_writer.o" "$obj/heap_info.o" "$obj/activity.o" "$obj/sha256.o" "$obj/dashboard.o" "$obj/stats.o" \
     --start-group "${libs[@]}" "$obj/libps5lm_kit.a" "$obj/libps5app_compat.a" "${heap_lib[@]}" "$out/gl/libps5lm_gl.a" --end-group \
-    "$out/stubs/libSceAgc.so" "$out/stubs/libSceAgcDriver.so" \
+    "$out/stubs/libSceAgc.so" "$out/stubs/libSceAgcDriver.so" "$out/stubs/libSceAmpr.so" \
     "${radv_link_inputs[@]}" \
     --as-needed "$sdk"/target/lib/*.so
 # The heap came from patches/sdk, not the stock archive: lld takes the first
@@ -277,7 +293,7 @@ if [ ${#heap_lib[@]} -gt 0 ]; then
 fi
 "$tool" link --in "$out/llvm-pie.elf" --out "$out/eboot.elf" \
     --stub-dir "$sdk/target/lib" --stub "$out/stubs/libSceAgc.so" \
-    --stub "$out/stubs/libSceAgcDriver.so" --module-sdk 0x02000009 \
+    --stub "$out/stubs/libSceAgcDriver.so" --stub "$out/stubs/libSceAmpr.so" --module-sdk 0x02000009 \
     --companion-sdk 0x08050001 --file-name eboot.elf
 
 title_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["titleId"])' "$param")
@@ -287,7 +303,8 @@ PS5_PAYLOAD_SDK="$sdk" "$sdk/bin/prospero-clang" -Wall -Werror -O2 -DTITLE_ID="\
 app="$out/title/$title_id"
 rm -rf -- "$app"
 mkdir -p "$app/sce_sys" "$app/sce_module"
-"$tool" self --sign --in "$out/eboot.elf" --out "$app/eboot.bin" --magic 0x1D3D154F
+"$tool" self --sign --in "$out/eboot.elf" --out "$app/eboot.bin" --magic "${PS5LM_SELF_MAGIC:-0x1D3D154F}"
+"$tool" self --sign --in "$out/eboot.elf" --out "$out/eboot-ppr.bin" --magic 0xEEF51454
 cp "$param" "$app/sce_sys/param.json"
 # The home screen backgrounds (3840x2160 BC7 DDS) are made from source/background.png
 # (scripts/render-artwork.sh renders it from the SVG) by PS5_Vulkan's asset tools,

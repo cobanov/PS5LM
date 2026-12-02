@@ -29,10 +29,12 @@ struct ModelInfo {
     uint32_t    key_length      = 0;   // per KV head
     uint32_t    value_length    = 0;
     uint32_t    full_attn_every = 1;   // 1: every layer is attention
+    uint32_t    n_attn_layers   = 0;   // layers with a KV cache, when the file lists them per layer; 0: by full_attn_every
     uint32_t    n_swa_layers    = 0;   // attention layers that keep only a sliding window
     uint32_t    swa_window      = 0;   // that window, in tokens
     uint32_t    n_ctx_train     = 0;
     uint32_t    n_expert        = 0;   // 0: dense
+    uint64_t    resident_bytes  = 0;   // non-routed-expert tensor bytes for MoE streaming (0 if unknown)
     uint64_t    state_bytes     = 0;   // recurrent state, all layers (f32)
     std::string mmproj;                // a vision projector beside the model, or empty
     uint64_t    mmproj_bytes    = 0;
@@ -40,7 +42,9 @@ struct ModelInfo {
     bool        ok              = false;
     std::string error;
 
-    uint32_t n_kv_layers() const { return full_attn_every > 1 ? n_layer / full_attn_every : n_layer; }
+    uint32_t n_kv_layers() const {
+        return n_attn_layers ? n_attn_layers : full_attn_every > 1 ? n_layer / full_attn_every : n_layer;
+    }
 };
 
 // Reads the metadata of a GGUF file (not its tensors).
@@ -73,7 +77,8 @@ const Preset * find_preset(const ModelInfo & m);
 // the GPU at once. 64 is what the console has run since the first release;
 // scripts/bench-ubatch.py measures the others there. Decision models and
 // image encoders take 2048 whatever this says (a whole prompt or image in one).
-constexpr uint32_t kPromptUbatch = 64;
+constexpr uint32_t kPromptUbatch    = 64;
+constexpr uint32_t kMoeStreamUbatch = 512;
 
 // Vision models whose image tokens go through the model causally (Qwen's
 // projectors) take an image in n_batch pieces, so they need no wide ubatch.
@@ -90,9 +95,11 @@ constexpr uint32_t kVisionImageCap = 1280;
 bool causal_projector(const std::string & projector_type);
 
 struct Plan {
-    bool        fits = false;
-    uint32_t    ctx  = 0;
-    uint32_t    ubatch = 0;
+    bool        fits          = false;
+    bool        moe_stream    = false;
+    uint32_t    moe_cache_mib = 0;
+    uint32_t    ctx           = 0;
+    uint32_t    ubatch        = 0;
     std::string kv_type;      // cache type for K and V
     double      weights_gib  = 0;
     double      kv_gib       = 0;
@@ -107,7 +114,8 @@ struct Plan {
 // kv_force: one cache type ("f16", "q8_0", "q4_0") instead of the best that fits.
 // ubatch: the prompt batch for a language model (its compute buffers grow with it).
 Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap = 65536, const char * kv_force = nullptr,
-                uint32_t ubatch = kPromptUbatch);
+                uint32_t ubatch = kPromptUbatch, const char * disk_cache_mode = "off", uint32_t disk_cache_mib = 4096,
+                const char * disk_cache_dir = "/data/PS5LM/cache/prompts");
 
 // Every .gguf in the given folders (not recursive), sorted by name. Split
 // files are listed by their first part only.
