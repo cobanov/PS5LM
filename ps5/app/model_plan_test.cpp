@@ -71,7 +71,8 @@ int main(int argc, char ** argv) {
     assert(dp.fits && dp.ctx == 4096 && has_args(dp, "-ub", "2048") && has_args(dp, "-b", "2048"));
     assert(dp.why.find("decision model (clef)") == 0);
 
-    // The same model without the decision key is a chat model with the narrow batch.
+    // The same model without the decision key is a chat model: with ample
+    // headroom auto -ub steps up to 512 (not the 2048 wide decision batch).
     Gguf chat;
     chat.kv("general.architecture", "qwen35").kv("general.name", "Qwen3.5 9B")
         .kv("qwen35.block_count", 32u).kv("qwen35.attention.head_count", 16u)
@@ -80,7 +81,7 @@ int main(int argc, char ** argv) {
     const ps5lm::ModelInfo c = ps5lm::read_model_header("Qwen3.5-9B-Q4_K_M.gguf", chat.bytes(), 5ull << 30);
     assert(c.ok && c.decision.empty() && ps5lm::find_preset(c));
     const ps5lm::Plan cp = ps5lm::plan_model(c, budget);
-    assert(cp.fits && cp.ctx > 4096 && has_args(cp, "-ub", "64"));
+    assert(cp.fits && cp.ctx > 4096 && has_args(cp, "-ub", "512") && has_args(cp, "-b", "512"));
 
     // Inkling 2 Mini (inkling2_loop): layers 6 to 17 run three times, each pass
     // with its own cache slot, so 48 slots: the full-attention layers 5 and 23
@@ -154,12 +155,23 @@ int main(int argc, char ** argv) {
     }
 
     // A larger prompt batch costs compute buffer, counted by the feed-forward width.
+    // Explicit ubatch is honored; auto ubatch steps down instead of sacrificing ctx or KV.
     Gguf wide_ff = chat;
     wide_ff.kv("qwen35.feed_forward_length", 12288u);
     const ps5lm::ModelInfo w = ps5lm::read_model_header("Qwen3.5-9B-Q4_K_M.gguf", wide_ff.bytes(), 5ull << 30);
-    const ps5lm::Plan w64 = ps5lm::plan_model(w, budget), w512 = ps5lm::plan_model(w, budget, 65536, nullptr, 512);
+    const ps5lm::Plan w64  = ps5lm::plan_model(w, budget, 65536, nullptr, ps5lm::kPromptUbatch);
+    const ps5lm::Plan w512 = ps5lm::plan_model(w, budget, 65536, nullptr, 512);
     assert(w.n_ff == 12288 && has_args(w64, "-ub", "64") && has_args(w512, "-ub", "512") && has_args(w512, "-b", "512"));
     assert(w512.reserve_gib - w64.reserve_gib > 0.18 && w512.reserve_gib - w64.reserve_gib < 0.21);
+
+    // Tight VRAM: give only enough room above the 64k base for -ub 128 (+0.028 GiB),
+    // not -ub 256 (+0.084 GiB) or -ub 512 (+0.195 GiB). Context and KV stay intact.
+    const ps5lm::Plan w_tight_128 = ps5lm::plan_model(w, w64.total_gib + 0.05, 65536, w64.kv_type.c_str());
+    assert(w_tight_128.fits && w_tight_128.ctx == w64.ctx && w_tight_128.kv_type == w64.kv_type);
+    assert(has_args(w_tight_128, "-ub", "128") && has_args(w_tight_128, "-b", "256"));
+    const ps5lm::Plan w_tight_64 = ps5lm::plan_model(w, w64.total_gib + 0.01, 65536, w64.kv_type.c_str());
+    assert(w_tight_64.fits && w_tight_64.ctx == w64.ctx && w_tight_64.kv_type == w64.kv_type);
+    assert(has_args(w_tight_64, "-ub", "64") && has_args(w_tight_64, "-b", "256"));
 
     // Bonsai 2: upstream's Q2_0 loads with its preset (64k at most, PrismML's
     // sampling); PrismML's own PQ2_0 and PTQ1_0 say what to do instead.
