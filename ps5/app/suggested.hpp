@@ -51,9 +51,10 @@ inline constexpr Suggestion kSuggestions[] = {
       {} },
     // Inkling 2 Mini, Thinking Machines' looped MoE (26B, 3.4B active). Unsloth's
     // repository root holds their fork's layout; upstream llama.cpp reads the
-    // files in Mainline_Support. UD-Q2_K_XL leaves a 64k q8_0 cache. Checked with
-    // ggml-vulkan on a PC; not yet run on the console.
+    // files in Mainline_Support. UD-Q2_K_XL leaves a 64k q8_0 cache. Console run
+    // in docs/FLEET.md#inkling-2-mini.
     { "Inkling 2 Mini", false, "Looped MoE, strong at code, with a 64k context", 0, "unsloth/Inkling-2-Mini-GGUF",
+      "8078d149286eec7193795413b9e0643da6d11fa1",
       { "Mainline_Support/Inkling-2-Mini-UD-Q2_K_XL.gguf_file", 9138716608ull,
         "b42841608ea380ddde5a3f1125081357128a3c71b80d006246de4e31292fc6c1", "Inkling-2-Mini-UD-Q2_K_XL.gguf" },
       {} },

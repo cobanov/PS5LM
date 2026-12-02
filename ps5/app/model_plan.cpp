@@ -248,9 +248,6 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
     m.value_length    = (uint32_t) num("attention.value_length", head_dim);
     m.full_attn_every = (uint32_t) std::max<uint64_t>(1, num("full_attention_interval", 1));
     m.n_ctx_train     = (uint32_t) num("context_length");
-    // Sliding-window attention with its layers listed (true: a window layer),
-    // as llama.cpp reads it. A pattern only in llama.cpp's code (Gemma) or a
-    // single number is counted as full attention, which over-reserves.
     // Which layers keep a KV cache and which a recurrent state, by llama.cpp's
     // rule for the architecture. A per-layer head_count_kv (Nemotron-H, Granite
     // 4 hybrid, LFM2, Jamba) gives a cache only to its non-zero layers; the
@@ -282,6 +279,9 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
     }
     uint64_t n_rec = std::count(is_rec.begin(), is_rec.end(), 1);
 
+    // Sliding-window attention with its layers listed (true: a window layer),
+    // as llama.cpp reads it. A pattern only in llama.cpp's code (Gemma) or a
+    // single number is counted as full attention, which over-reserves.
     const auto pattern = sums.find(a + "attention.sliding_window_pattern");
     if (pattern != sums.end() && num("attention.sliding_window")) {
         m.n_swa_layers = (uint32_t) std::min<uint64_t>(pattern->second, m.n_kv_layers());
