@@ -70,10 +70,13 @@ const std::vector<Preset> & presets();
 const Preset * find_preset(const ModelInfo & m);
 
 // llama-server's -ub for language models: how many prompt tokens go through
-// the GPU at once. 64 is what the console has run since the first release;
-// scripts/bench-ubatch.py measures the others there. Decision models and
-// image encoders take 2048 whatever this says (a whole prompt or image in one).
-constexpr uint32_t kPromptUbatch = 64;
+// the GPU at once. kPromptUbatch (64) is the minimum/floor batch; passing
+// kPromptUbatchAuto (0, the default) first picks the longest context and best
+// KV cache at 64, then steps -ub up through {512, 256, 128} while the total
+// still fits the budget. Decision models and non-causal image encoders take
+// 2048 whatever this says (a whole prompt or image in one).
+constexpr uint32_t kPromptUbatch     = 64;
+constexpr uint32_t kPromptUbatchAuto = 0;
 
 // Vision models whose image tokens go through the model causally (Qwen's
 // projectors) take an image in n_batch pieces, so they need no wide ubatch.
@@ -105,9 +108,9 @@ struct Plan {
 
 // budget_gib: device memory free before loading (the app reads it from ggml).
 // kv_force: one cache type ("f16", "q8_0", "q4_0") instead of the best that fits.
-// ubatch: the prompt batch for a language model (its compute buffers grow with it).
+// ubatch: prompt batch for a language model (0 = auto step-up 512/256/128/64 within budget).
 Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap = 65536, const char * kv_force = nullptr,
-                uint32_t ubatch = kPromptUbatch);
+                uint32_t ubatch = kPromptUbatchAuto);
 
 // Every .gguf in the given folders (not recursive), sorted by name. Split
 // files are listed by their first part only.
