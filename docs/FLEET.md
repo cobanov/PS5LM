@@ -597,7 +597,11 @@ at a time:
 - `-ub` 256 to 1024 are within 2% of each other, whereas 128 -> 256 adds ~11%
   prefill over PS5 RPC for ~140 MiB of compute buffer (4,609-token prompt,
   1-node PS5 RPC, flash attention on; 2026-12-02), so `fleet/planner.py` sets
-  `UBATCH = 256` and single-PS5 replicas default to `-ub 256`:
+  `UBATCH = 256` and single-PS5 replicas default to `-ub 256`. When a split or
+  local GPU is tight on headroom, `llama_check` / `direct_check` automatically
+  step `--ubatch-size` down (`256 -> 128 -> 64 -> 32` for RPC, `512 -> 256 ->
+  128 -> 64` for local GPU) using `llama-fit-params` so compute buffers never
+  force a context shrink or OOM:
 
   | Model (1-node PS5 RPC) | `-ub 128` | `-ub 256` | `-ub 512` |
   |---|---|---|---|
