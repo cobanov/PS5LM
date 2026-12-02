@@ -186,6 +186,63 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(controller.check_margin(128), 16)      # the RPC smoke test's workers
         self.assertEqual(controller.check_margin(4), 1)
 
+    def test_llama_check_steps_ubatch_down_when_compute_exceeds_headroom(self):
+        result = planner.plan(model(), inventory(memory=1000))
+        seen = []
+
+        def fake_fit(args, timeout):
+            ub = int(args[args.index('--ubatch-size') + 1])
+            seen.append(ub)
+            # Compute buffer scales with ubatch; fits with 125 MiB margin at ub=64.
+            compute = ub * 2
+            return {'RPC0': [500, 200, compute], 'RPC1': [500, 200, compute]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server = Path(tmp) / 'llama-server'
+            (Path(tmp) / 'llama-fit-params').write_text('')
+            with patch.object(controller, 'fit_rows', side_effect=fake_fit):
+                report = controller.llama_check(server, '/tmp/m.gguf', result)
+        self.assertEqual(seen, [256, 128, 64])
+        self.assertEqual(result['ubatch'], 64)
+        self.assertEqual(report['n0']['ubatch'], 64)
+        cmd = controller.command('/tmp/server', '/tmp/m.gguf', result)
+        self.assertEqual(cmd[cmd.index('--batch-size') + 1], '64')
+        self.assertEqual(cmd[cmd.index('--ubatch-size') + 1], '64')
+
+    def test_llama_check_fails_fast_when_weights_and_cache_already_exceed_budget(self):
+        result = planner.plan(model(), inventory(memory=1000))
+        seen = []
+
+        def fake_fit(args, timeout):
+            seen.append(int(args[args.index('--ubatch-size') + 1]))
+            return {'RPC0': [700, 200, 100], 'RPC1': [500, 200, 100]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server = Path(tmp) / 'llama-server'
+            (Path(tmp) / 'llama-fit-params').write_text('')
+            with patch.object(controller, 'fit_rows', side_effect=fake_fit), \
+                    self.assertRaisesRegex(planner.FleetError, 'more memory'):
+                controller.llama_check(server, '/tmp/m.gguf', result)
+        self.assertEqual(seen, [256])
+
+    def test_direct_check_steps_ubatch_down_for_tight_gpu(self):
+        seen = []
+
+        def fake_fit(args, timeout):
+            ub = int(args[args.index('--ubatch-size') + 1])
+            seen.append(ub)
+            return {'CUDA0': [7000, 400, ub]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server = Path(tmp) / 'llama-server'
+            (Path(tmp) / 'llama-fit-params').write_text('')
+            with patch.object(controller, 'fit_rows', side_effect=fake_fit):
+                report = controller.direct_check(server, '/tmp/m.gguf', 'CUDA0', 8000, 4096)
+        self.assertEqual(seen, [512, 256])
+        self.assertEqual(report['ubatch'], 256)
+        cmd = controller.direct_command('/tmp/server', '/tmp/m.gguf', 'CUDA0', 4096, 18100, ubatch=report['ubatch'])
+        self.assertEqual(cmd[cmd.index('--ubatch-size') + 1], '256')
+
     def test_direct_command_uses_one_local_gpu(self):
         args = controller.direct_command('/tmp/server', '/tmp/m.gguf', 'CUDA0', 65536, 18100, slots=2,
                                          cache_type='q8_0', flash_attn=True)
