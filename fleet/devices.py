@@ -477,11 +477,12 @@ def launch_app(address, launcher, timeout=10):
     return True
 
 
-def replica_args(ps5_path, context, slots, cache_type, flash_attn, unified=False, ubatch=128):
+def replica_args(ps5_path, context, slots, cache_type, flash_attn, unified=False, ubatch=256):
     """llama-server arguments for a console serving a model by itself, one per line
-    in app-args.txt. Uses ubatch 128 by default (matching fleet/planner.py's UBATCH
-    and staying OOM-safe even at tight contexts), one checkpoint, and no RAM prompt
-    cache, with the pool's context, slots and cache."""
+    in app-args.txt. Uses ubatch 256 by default (matching fleet/planner.py's UBATCH,
+    +23% prefill over 64 while staying inside the 512 MiB PS5 reserve), one
+    checkpoint, and no RAM prompt cache, with the pool's context, slots and
+    cache."""
     args = ['-m', ps5_path, '-ngl', '999', '-fit', 'off', '-lm', 'none',
             '-c', str(context * (1 if unified else slots)), '-np', str(slots),
             '-fa', 'on' if flash_attn else 'off', '-ctk', cache_type, '-ctv', cache_type,

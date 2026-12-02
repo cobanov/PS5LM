@@ -154,9 +154,11 @@ Measured on the console (12 GiB pool, flash attention on, 6,830-token prompt, 25
 | Ornith-1.5-9B Q4_K_M | 262k / `q8_0` | 512 | 1.47 GiB | 497.3 tok/s | 50.3 tok/s |
 
 At 131k on Qwen3.8-27B, `-ub 256` fails to allocate the context while `-ub 128` fits and runs at full
-speed, which is why the planner steps `-ub` down before touching context length and single-console
-Fleet replicas (`fleet/devices.py`) default to `-ub 128`. `scripts/bench-ubatch.py` measures speed and
-memory on the console, size by size.
+speed, which is why the console planner steps `-ub` down before touching context length. Fleet-managed
+splits (`fleet/planner.py`) and single-console replicas (`fleet/devices.py`, which keep Fleet's 512 MiB
+PS5 reserve) default to `-ub 256` (see `docs/FLEET.md`), with `replica_args(..., ubatch=...)` available
+when a tighter context needs a smaller batch. `scripts/bench-ubatch.py` measures speed and memory on
+the console, size by size.
 
 ### Probes
 
