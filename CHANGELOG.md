@@ -8,6 +8,14 @@ v0.1.x are the upstream payload releases by cobanov.
 ## [Unreleased]
 
 ### Added
+- **Inkling 2 Mini** (Thinking Machines' looped MoE, 26B with 3.4B active) in Suggested, as
+  Unsloth's `UD-Q2_K_XL` from `Mainline_Support` (upstream llama.cpp cannot read the files in
+  the repository root, which use Unsloth's fork layout). The planner counts its cache slots:
+  layers 6 to 17 run three times a token, each pass with its own KV and conv state, so 48
+  slots, 8 of them full attention and 40 sliding window. Its relative position bias adds about
+  208 bytes of compute buffer per context and ubatch token (832 MiB at 64k, `-ub 64`, measured
+  with ggml-vulkan). At 11.38 GiB that is a 64k `q8_0` cache, 11.24 GiB planned. Checked on a PC
+  with ggml-vulkan and the patched tree: it answers correctly.
 - **A fleet worker leaves worker mode on request**: a `/data/PS5LM/leave-worker` file
   makes it delete `fleet-worker.txt` and restart as the app, the way a model change
   restarts it. Before, a worker could only quit, and someone had to open PS5LM again
@@ -274,6 +282,19 @@ v0.1.x are the upstream payload releases by cobanov.
   build against one CPU RPC worker, with and without flash attention.
 
 ### Fixed
+- **The planner counts only a hybrid model's attention layers as KV cache** (#107). Files that
+  list `attention.head_count_kv` per layer (Nemotron-H, Granite 4 hybrid, LFM2, Jamba) give a
+  cache only to the layers where it is not zero, and the recurrent state to the layers llama.cpp
+  makes recurrent: those without KV heads, and on Nemotron-H also without a feed-forward. Before,
+  every layer counted as attention: Nemotron Nano 9B v2 (56 layers, 4 attention) got a 64k `q4_0`
+  cache planned at about 3.9 GiB and no Mamba state. Now it is 64k `q8_0`, 0.53 GiB of cache and
+  0.14 GiB of state. Pure Mamba files now count their state, and Falcon-H1 both.
+- **A model loads again with File tools on** (#122). Since llama.cpp d2bceda3d, llama-server
+  refuses to start server tools on a non-loopback address without an API key, and the app
+  serves on the LAN with File tools on by default, so every model load failed. The app now
+  passes `--allow-unauthenticated-tools` with `--tools`, which is what 0.11.0 did: the tools
+  were reachable from the LAN without a key, inside the scratch folder (patches/0003). An API
+  key in Settings is #78.
 - **Suggested downloads no longer fail their checksum when a repository re-uploads a file**
   (#105). The entries pin each file's size and sha256 but were fetched from `resolve/main/`, so
   once a repository replaced a file, the download got the new one, failed "the checksum does not
@@ -318,6 +339,16 @@ v0.1.x are the upstream payload releases by cobanov.
   `convert_hf_to_gguf.py` writes them: older LLaVA-style projectors store the CLIP's own
   `projection_dim` there (768), and they, like any projector without the key, are paired by name
   as before. `ps5/app/model_plan_test.cpp` covers the three cases and a legacy LLaVA pair.
+- **A test keeps a streamed reply's keep-alive connection in check.** Until the llama.cpp move,
+  llama-server's chunk provider called `done()` and then returned false, and cpp-httplib counted
+  that as a cancelled response: it closed the connection right after one that advertised
+  `Keep-Alive`, and Open WebUI agent chats stopped after their first tool call with "Server
+  Connection Error". The fix comes with the llama.cpp move (ggml-org/llama.cpp#30492).
+  `tests/server_stream_keepalive_test.py` guards it: two streams and a plain request over one
+  connection on chat, messages, responses and completion (upstream's test covers only
+  `/completion`). On the console (Qwen 3.8 27B, Open WebUI agent chat with tool calls), no
+  connection dropped. From @MCsumz's fork,
+  [PS5LM-memfix](https://github.com/MCsumz/PS5LM-memfix) (#98).
 - **A new message after a Qwen3.5 turn no longer processes the whole turn again** (#84). Qwen3.5's
   chat template renders an assistant message's thinking only after the last user message, so the
   next user message rendered the turn before it differently and the cache no longer matched: on the
@@ -335,6 +366,15 @@ v0.1.x are the upstream payload releases by cobanov.
   leave its visible reply empty in 4 of 6 Open WebUI follow-ups, so no empty block is rendered.
   `tests/test-chat.cpp` checks that a new message only appends and that no empty block is rendered.
   From @MCsumz's fork, [PS5LM-memfix](https://github.com/MCsumz/PS5LM-memfix).
+- **MiniCPM-V 4.7 keeps an agent turn in the cache for clients that send the thinking back.** It is
+  a Qwen3.5 model with openbmb's own template, which renders an assistant message's thinking only
+  after the last user message and an empty block everywhere else, with no `preserve_thinking`
+  switch. On the console (MiniCPM-V 4.7 1B, PS5 Pro), only 24 of an agent turn's 276 prompt tokens
+  (8.7 %) were still a prefix after the next message, so the whole turn was processed again; Open
+  WebUI, which sends no thinking back, kept 100 %. `patches/0013` now gives that template the same
+  switch: with `--reasoning-preserve` (the default) a message keeps its thinking wherever it is,
+  and one without thinking keeps the template's empty block. `tests/test-chat.cpp` checks it with
+  the template from the Suggested file (`models/templates/openbmb-MiniCPM-V-4.7-1B.jinja`).
 - **A fleet worker no longer loses memory with every prompt batch**: llama.cpp's
   RPC server kept a copy of every graph a host sent (about 4 MiB for a 27B
   model) until 1,024 had come, and a host sends a new one for nearly every batch
