@@ -3819,7 +3819,7 @@ index 6a393525f..4cbf47840 100644
  
      void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index def809b3a..325731e08 100644
+index def809b3a..cc147dc8e 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -1373,6 +1373,9 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
@@ -3838,7 +3838,7 @@ index def809b3a..325731e08 100644
      static constexpr size_t   CMD_POOL_BYTES  = 2 * 1024 * 1024;
 -    static constexpr size_t   CMD_SLOT_BYTES  = 512 * 1024;
 +    static constexpr size_t   CMD_SLOT_BYTES  = 256 * 1024;
-+    static constexpr int      PF_BANKS        = 6; // 2 sync + 6 pf = 8 * 256 KiB = 2 MiB CMD_POOL_BYTES
++    static constexpr int      MAX_PF_BANKS    = 6; // 2 sync + up to 6 pf = 8 * 256 KiB = 2 MiB CMD_POOL_BYTES
      static constexpr uint64_t MAX_SINGLE_READ = 4 * 1024 * 1024;
      static constexpr uint32_t INVALID_ID      = 0xffffffffu;
  
@@ -4095,10 +4095,10 @@ index def809b3a..325731e08 100644
 +                    });
 +                    parked.fetch_sub(1, std::memory_order_seq_cst);
 +                    cur = epoch.load(std::memory_order_acquire);
-                 }
++                }
 +                if (stop.load(std::memory_order_acquire)) {
 +                    return;
-+                }
+                 }
 +                seen = cur;
 +                drain();
 +                done_cnt.fetch_add(1, std::memory_order_release);
@@ -4118,13 +4118,15 @@ index def809b3a..325731e08 100644
      std::vector<uint32_t> file_ids;
      std::vector<uint64_t> file_sizes;
  
-@@ -1627,17 +1766,21 @@ struct ps5_apr_engine {
+@@ -1627,17 +1766,23 @@ struct ps5_apr_engine {
      ps5_ampr_cb cb_sync[2]     = {};
      uint8_t *   sync_va[2]     = { nullptr, nullptr };
      size_t      sync_bank_size = 0;
 -    pf_bank     pf_banks[2];
-+    pf_bank     pf_banks[PF_BANKS];
++    pf_bank     pf_banks[MAX_PF_BANKS];
++    int         pf_banks_n     = 4; // configurable via LLAMA_APR_PF_BANKS (1..MAX_PF_BANKS)
      int         pf_cur         = 0;
++    int64_t     pf_pre_copy_us = 999999; // invoke post_wait_cb before copier when final wave wait >= threshold
      copy_pool   copier;
  
      // Reusable scratch vectors (protected by mtx)
@@ -4147,7 +4149,7 @@ index def809b3a..325731e08 100644
  
      bool     warned_err     = false;
      uint64_t pf_hit_ranges  = 0;
-@@ -1649,6 +1792,7 @@ struct ps5_apr_engine {
+@@ -1649,6 +1794,7 @@ struct ps5_apr_engine {
      uint64_t pf_submits     = 0;
      uint64_t pf_skip_waits  = 0;
      uint64_t apr_sync_us    = 0;
@@ -4155,7 +4157,7 @@ index def809b3a..325731e08 100644
  
      static std::string normalize_path(const char * raw) {
          std::string out;
-@@ -1709,6 +1853,9 @@ struct ps5_apr_engine {
+@@ -1709,6 +1855,9 @@ struct ps5_apr_engine {
          if (const char * epip = std::getenv("LLAMA_APR_PIPELINE"); epip != nullptr && *epip != '\0') {
              pipeline = (std::atoi(epip) != 0);
          }
@@ -4165,12 +4167,18 @@ index def809b3a..325731e08 100644
          if (const char * ect = std::getenv("LLAMA_APR_COPY_THREADS"); ect != nullptr && *ect != '\0') {
              copy_threads = std::max(1, std::min(6, std::atoi(ect)));
          }
-@@ -1729,15 +1876,13 @@ struct ps5_apr_engine {
+@@ -1729,15 +1878,19 @@ struct ps5_apr_engine {
          if (const char * ppk = std::getenv("LLAMA_APR_PF_PREFILL_K"); ppk != nullptr && *ppk != '\0') {
              pf_prefill_k = std::max(0, std::min(32, std::atoi(ppk)));
          }
 -        size_t pf_mib = (pf_k == 0 && pf_prefill_k == 0) ? 0 : (pf_prefill_k > 0 ? 32 : (pf_k <= 1 ? 4 : 8));
 +        size_t pf_mib = (pf_k == 0 && pf_prefill_k == 0) ? 0 : (pf_prefill_k > 0 ? 36 : 12);
++        if (const char * eb = std::getenv("LLAMA_APR_PF_BANKS"); eb != nullptr && *eb != '\0') {
++            pf_banks_n = std::max(1, std::min(MAX_PF_BANKS, std::atoi(eb)));
++        }
++        if (const char * epc = std::getenv("LLAMA_APR_PF_PRE_COPY_US"); epc != nullptr && *epc != '\0') {
++            pf_pre_copy_us = (int64_t) std::max(0, std::atoi(epc));
++        }
          if (const char * ef = std::getenv("LLAMA_APR_PF_MIB"); ef != nullptr && *ef != '\0') {
              pf_mib = (size_t) std::max(0, std::min(64, std::atoi(ef)));
          }
@@ -4179,12 +4187,12 @@ index def809b3a..325731e08 100644
 -        }
          if (pf_mib > 0) {
 -            pf_mib = (pf_mib + 3) & ~(size_t) 3; // multiple of 4 MiB so each bank is 2 MiB-aligned
-+            pf_mib = std::max<size_t>(pf_mib, (size_t) PF_BANKS * 2u);
++            pf_mib = std::max<size_t>(pf_mib, (size_t) pf_banks_n * 2u);
 +            pf_mib = ((pf_mib + 1u) / 2u) * 2u;
          }
  
          file_ids.assign(files.size(), INVALID_ID);
-@@ -1782,7 +1927,7 @@ struct ps5_apr_engine {
+@@ -1782,7 +1935,7 @@ struct ps5_apr_engine {
          }
  
          init_cb(cb_sync[0], cmd_mem.va, (uint32_t) CMD_SLOT_BYTES);
@@ -4193,44 +4201,46 @@ index def809b3a..325731e08 100644
          if (pipeline && sync_mem.size >= 4u * 1024u * 1024u) {
              sync_bank_size = sync_mem.size / 2;
              sync_va[0]     = sync_mem.va;
-@@ -1793,12 +1938,12 @@ struct ps5_apr_engine {
+@@ -1793,12 +1946,12 @@ struct ps5_apr_engine {
              sync_va[0]     = sync_mem.va;
              sync_va[1]     = sync_mem.va;
          }
 -        for (int b = 0; b < 2; ++b) {
 -            init_cb(pf_banks[b].cb, cmd_mem.va + (size_t) (b + 1) * CMD_SLOT_BYTES, (uint32_t) CMD_SLOT_BYTES);
-+        for (int b = 0; b < PF_BANKS; ++b) {
-+            init_cb(pf_banks[b].cb, cmd_mem.va + (size_t) (b + 2) * CMD_SLOT_BYTES, (uint32_t) CMD_SLOT_BYTES);
-             if (pf_mem.va != nullptr) {
+-            if (pf_mem.va != nullptr) {
 -                const size_t half = pf_mem.size / 2;
 -                pf_banks[b].mem_va   = pf_mem.va + (size_t) b * half;
 -                pf_banks[b].mem_size = half;
-+                const size_t bank_sz = (pf_mem.size / (size_t) PF_BANKS) & ~(PAGE_ALIGN - 1);
++        for (int b = 0; b < MAX_PF_BANKS; ++b) {
++            init_cb(pf_banks[b].cb, cmd_mem.va + (size_t) (b + 2) * CMD_SLOT_BYTES, (uint32_t) CMD_SLOT_BYTES);
++            if (pf_mem.va != nullptr && b < pf_banks_n) {
++                const size_t bank_sz = (pf_mem.size / (size_t) pf_banks_n) & ~(PAGE_ALIGN - 1);
 +                pf_banks[b].mem_va   = pf_mem.va + (size_t) b * bank_sz;
 +                pf_banks[b].mem_size = bank_sz;
              } else {
                  pf_banks[b].mem_va   = nullptr;
                  pf_banks[b].mem_size = 0;
-@@ -1811,15 +1956,15 @@ struct ps5_apr_engine {
+@@ -1811,15 +1964,16 @@ struct ps5_apr_engine {
          copier.start(copy_threads);
          pf_cur = 0;
          active = true;
 -        LLAMA_LOG_INFO("llama_model: PS5 APR active (%zu/%zu files, prio_sync=%u, prio_pf=%u, sync=%zu MiB wb%s, copy_threads=%d, prefetch=%zu MiB wb x2 banks)\n",
-+        LLAMA_LOG_INFO("llama_model: PS5 APR active (%zu/%zu files, prio_sync=%u, prio_pf=%u, sync=%zu MiB wb%s, copy_threads=%d, prefetch=%zu MiB wb x%d banks)\n",
++        LLAMA_LOG_INFO("llama_model: PS5 APR active (%zu/%zu files, prio_sync=%u, prio_pf=%u, sync=%zu MiB wb%s, copy_threads=%d, prefetch=%zu MiB wb x%d banks (%.2f MiB/bank), pre_copy_us=%lld)\n",
              n_resolved, files.size(), (unsigned) prio_sync, (unsigned) prio_pf,
 -            sync_mem.size >> 20, pipeline ? " x2 ping-pong" : "", copy_threads, pf_mem.size >> 20);
-+            sync_mem.size >> 20, pipeline ? " x2 ping-pong" : "", copy_threads, pf_mem.size >> 20, PF_BANKS);
++            sync_mem.size >> 20, pipeline ? " x2 ping-pong" : "", copy_threads, pf_mem.size >> 20, pf_banks_n,
++            pf_banks_n > 0 ? (double) pf_banks[0].mem_size / 1048576.0 : 0.0, (long long) pf_pre_copy_us);
      }
  
      void shutdown() {
          std::lock_guard<std::mutex> lock(mtx);
          copier.shutdown();
 -        for (int b = 0; b < 2; ++b) {
-+        for (int b = 0; b < PF_BANKS; ++b) {
++        for (int b = 0; b < MAX_PF_BANKS; ++b) {
              if (pf_banks[b].pending) {
                  sceKernelAprWaitCommandBuffer(pf_banks[b].cmd_id);
                  pf_banks[b].pending = false;
-@@ -1844,12 +1989,16 @@ struct ps5_apr_engine {
+@@ -1844,12 +1998,16 @@ struct ps5_apr_engine {
  
      void prefetch_ranges(const llama_read_req * reqs, size_t n) {
          std::lock_guard<std::mutex> lock(mtx);
@@ -4245,11 +4255,35 @@ index def809b3a..325731e08 100644
 -        // Write into the older bank so an in-flight prefetch from L-1 is never waited on here.
 -        const int next = 1 - pf_cur;
 +        // Write into the oldest bank so in-flight prefetches from the current/prior layer stay intact.
-+        const int next = (pf_cur + 1) % PF_BANKS;
++        const int next = (pf_cur + 1) % pf_banks_n;
          pf_bank & bk = pf_banks[next];
          if (bk.pending) {
              const int64_t t0 = ggml_time_us();
-@@ -1921,18 +2070,123 @@ struct ps5_apr_engine {
+@@ -1860,8 +2018,11 @@ struct ps5_apr_engine {
+         bk.valid = false;
+         bk.slots.clear();
+ 
++        // Preserve descending router-priority order when capping to bank capacity so
++        // top-ranked experts are always prefetched in full before sorting by file offset.
+         pf_ranges_tmp.clear();
+         pf_ranges_tmp.reserve(n);
++        size_t est_bytes = 0;
+         for (size_t i = 0; i < n; ++i) {
+             const llama_read_req & r = reqs[i];
+             if (r.size == 0 || r.file >= file_ids.size() || file_ids[r.file] == INVALID_ID) {
+@@ -1872,6 +2033,11 @@ struct ps5_apr_engine {
+             if (a_end > file_sizes[r.file]) {
+                 continue;
+             }
++            const size_t a_len = (size_t) (a_end - a_off);
++            if (est_bytes + a_len > bk.mem_size) {
++                continue;
++            }
++            est_bytes += a_len;
+             pf_ranges_tmp.push_back({ r.file, a_off, a_end });
+         }
+         if (pf_ranges_tmp.empty()) {
+@@ -1921,18 +2087,123 @@ struct ps5_apr_engine {
          }
      }
  
@@ -4275,15 +4309,15 @@ index def809b3a..325731e08 100644
 +        if (pf_matches_tmp.empty()) {
              return;
          }
-+        bool bank_ok[PF_BANKS];
-+        for (int b = 0; b < PF_BANKS; ++b) {
++        bool bank_ok[MAX_PF_BANKS];
++        for (int b = 0; b < pf_banks_n; ++b) {
 +            bank_ok[b] = true;
 +        }
-+        bool bank_hit[PF_BANKS] = {};
++        bool bank_hit[MAX_PF_BANKS] = {};
 +        for (const pf_match & m : pf_matches_tmp) {
 +            bank_hit[m.bank] = true;
 +        }
-+        for (int b = 0; b < PF_BANKS; ++b) {
++        for (int b = 0; b < pf_banks_n; ++b) {
 +            if (!bank_hit[b] || !pf_banks[b].pending) {
 +                continue;
 +            }
@@ -4372,31 +4406,31 @@ index def809b3a..325731e08 100644
 +        }
 +
 +        // 1. Metadata-only hit scan BEFORE waiting on any in-flight prefetch.
-+        bool bank_hit[PF_BANKS] = {};
-+        int  b_order[PF_BANKS];
-+        for (int bi = 0; bi < PF_BANKS; ++bi) {
-+            b_order[bi] = (pf_cur - bi + PF_BANKS) % PF_BANKS;
++        bool bank_hit[MAX_PF_BANKS] = {};
++        int  b_order[MAX_PF_BANKS];
++        for (int bi = 0; bi < pf_banks_n; ++bi) {
++            b_order[bi] = (pf_cur - bi + pf_banks_n) % pf_banks_n;
 +        }
  
          for (size_t i = 0; i < n; ++i) {
              const llama_read_req & r = reqs[i];
-@@ -1944,7 +2198,7 @@ struct ps5_apr_engine {
+@@ -1944,7 +2215,7 @@ struct ps5_apr_engine {
              }
  
              bool matched = false;
 -            for (int bi = 0; bi < 2 && !matched; ++bi) {
-+            for (int bi = 0; bi < PF_BANKS && !matched; ++bi) {
++            for (int bi = 0; bi < pf_banks_n && !matched; ++bi) {
                  const int b = b_order[bi];
                  const pf_bank & bk = pf_banks[b];
                  if (!bk.valid) {
-@@ -1977,164 +2231,100 @@ struct ps5_apr_engine {
+@@ -1977,188 +2248,183 @@ struct ps5_apr_engine {
              apr_items_tmp.push_back({ i, r.file, r.offs, r.size, a_off, a_end, r.dst });
          }
  
 -        if (!bank_hit[0] && !bank_hit[1] && (pf_banks[0].pending || pf_banks[1].pending)) {
 +        bool any_hit = false;
 +        bool any_pending = false;
-+        for (int b = 0; b < PF_BANKS; ++b) {
++        for (int b = 0; b < pf_banks_n; ++b) {
 +            any_hit     |= bank_hit[b];
 +            any_pending |= pf_banks[b].pending;
 +        }
@@ -4556,9 +4590,10 @@ index def809b3a..325731e08 100644
 -                        files[it.file]->read_at(it.offs, it.dst, it.size);
 -                    }
 -                }
-+    void finish_waves_locked(const llama_read_req * reqs, const llama_files & files,
++    bool finish_waves_locked(const llama_read_req * reqs, const llama_files & files,
 +                             const llama_read_req * pf1_reqs, size_t pf1_n,
-+                             const llama_read_req * pf2_reqs, size_t pf2_n) {
++                             const llama_read_req * pf2_reqs, size_t pf2_n,
++                             llama_model::llama_apr_pf_cb post_wait_cb = nullptr, void * post_wait_ud = nullptr) {
 +        auto submit_pfs = [&]() {
 +            if (pf1_reqs != nullptr && pf1_n > 0) {
 +                prefetch_ranges_locked(pf1_reqs, pf1_n);
@@ -4570,6 +4605,7 @@ index def809b3a..325731e08 100644
  
          bool pf_done = pf_matches_tmp.empty();
 +        bool pf_submitted = false;
++        bool cb_ran = false;
  
 -        // Depth-2 bubble-free ping-pong APR pipeline:
 -        // Keep BOTH banks in flight in the APR queue back-to-back (wave 0 + wave 1 pre-submitted)
@@ -4599,17 +4635,30 @@ index def809b3a..325731e08 100644
 +                pf_submitted = true;
 +            }
 +
++            int64_t total_wait_us = 0;
              for (size_t wi = 0; wi < waves_tmp.size(); ++wi) {
                  int rc = w_rcs[cur_bank];
                  if (rc == 0) {
-@@ -2143,22 +2333,64 @@ struct ps5_apr_engine {
-                     apr_sync_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - tw0);
+                     const int64_t tw0 = ggml_time_us();
+                     rc = sceKernelAprWaitCommandBuffer(w_ids[cur_bank]);
+-                    apr_sync_us += (uint64_t) std::max<int64_t>(0, ggml_time_us() - tw0);
++                    const int64_t w_us = std::max<int64_t>(0, ggml_time_us() - tw0);
++                    apr_sync_us += (uint64_t) w_us;
++                    total_wait_us += w_us;
                  }
  
 -                finish_wave_copy(wi, cur_bank, rc);
 +                // Submit speculative prefetches AFTER the final critical-path APR wait completes
 +                // (overlapping copier + GPU compute with zero NVMe contention against apr_sync!)
 +                if (pf_post_sync && !pf_submitted && wi + 1 == waves_tmp.size()) {
++                    if (post_wait_cb != nullptr && total_wait_us >= pf_pre_copy_us) {
++                        const llama_read_req * cb_p1 = nullptr; size_t cb_n1 = 0;
++                        const llama_read_req * cb_p2 = nullptr; size_t cb_n2 = 0;
++                        post_wait_cb(post_wait_ud, &cb_p1, &cb_n1, &cb_p2, &cb_n2);
++                        cb_ran = true;
++                        if (cb_p1 != nullptr && cb_n1 > 0) { pf1_reqs = cb_p1; pf1_n = cb_n1; }
++                        if (cb_p2 != nullptr && cb_n2 > 0) { pf2_reqs = cb_p2; pf2_n = cb_n2; }
++                    }
 +                    submit_pfs();
 +                    pf_submitted = true;
 +                }
@@ -4636,6 +4685,7 @@ index def809b3a..325731e08 100644
 +        if (!pf_submitted) {
 +            submit_pfs();
 +        }
++        return cb_ran;
 +    }
 +
 +    void read_ranges(const llama_read_req * reqs, size_t n, const llama_files & files,
@@ -4652,9 +4702,10 @@ index def809b3a..325731e08 100644
 +        pending_async = true;
 +    }
 +
-+    void read_ranges_finish(const llama_files & files,
++    bool read_ranges_finish(const llama_files & files,
 +                            const llama_read_req * pf1_reqs = nullptr, size_t pf1_n = 0,
-+                            const llama_read_req * pf2_reqs = nullptr, size_t pf2_n = 0) {
++                            const llama_read_req * pf2_reqs = nullptr, size_t pf2_n = 0,
++                            llama_model::llama_apr_pf_cb post_wait_cb = nullptr, void * post_wait_ud = nullptr) {
 +        std::lock_guard<std::mutex> lock(mtx);
 +        if (!pending_async) {
 +            if (pf1_reqs != nullptr && pf1_n > 0) {
@@ -4663,15 +4714,17 @@ index def809b3a..325731e08 100644
 +            if (pf2_reqs != nullptr && pf2_n > 0) {
 +                prefetch_ranges_locked(pf2_reqs, pf2_n);
 +            }
-+            return;
++            return false;
          }
-+        finish_waves_locked(pending_reqs_tmp.data(), files, pf1_reqs, pf1_n, pf2_reqs, pf2_n);
++        const bool cb_ran = finish_waves_locked(pending_reqs_tmp.data(), files, pf1_reqs, pf1_n, pf2_reqs, pf2_n,
++                                                post_wait_cb, post_wait_ud);
 +        pending_reqs_tmp.clear();
 +        pending_async = false;
++        return cb_ran;
      }
  };
  #endif
-@@ -3442,6 +3674,18 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -3442,6 +3708,18 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
          tn, ne, flags);
  }
  
@@ -4690,7 +4743,7 @@ index def809b3a..325731e08 100644
  std::string llama_model::arch_name() const {
      return llm_arch_name(arch);
  }
-@@ -3528,12 +3772,15 @@ bool llama_model::stream_src(const ggml_tensor * t, uint16_t & file, uint64_t &
+@@ -3528,12 +3806,15 @@ bool llama_model::stream_src(const ggml_tensor * t, uint16_t & file, uint64_t &
      return true;
  }
  
@@ -4708,7 +4761,7 @@ index def809b3a..325731e08 100644
  #endif
      for (size_t i = 0; i < n; ++i) {
          const llama_read_req & req = reqs[i];
-@@ -3544,6 +3791,28 @@ void llama_model::read_ranges(const llama_read_req * reqs, size_t n) const {
+@@ -3544,6 +3825,30 @@ void llama_model::read_ranges(const llama_read_req * reqs, size_t n) const {
      }
  }
  
@@ -4722,22 +4775,24 @@ index def809b3a..325731e08 100644
 +    read_ranges(reqs, n);
 +}
 +
-+void llama_model::read_ranges_finish(const llama_read_req * pf1_reqs, size_t pf1_n,
-+                                     const llama_read_req * pf2_reqs, size_t pf2_n) const {
++bool llama_model::read_ranges_finish(const llama_read_req * pf1_reqs, size_t pf1_n,
++                                     const llama_read_req * pf2_reqs, size_t pf2_n,
++                                     llama_apr_pf_cb post_wait_cb, void * post_wait_ud) const {
 +#if defined(__PROSPERO__)
 +    if (pimpl->apr && pimpl->apr->active) {
-+        pimpl->apr->read_ranges_finish(pimpl->files, pf1_reqs, pf1_n, pf2_reqs, pf2_n);
-+        return;
++        return pimpl->apr->read_ranges_finish(pimpl->files, pf1_reqs, pf1_n, pf2_reqs, pf2_n, post_wait_cb, post_wait_ud);
 +    }
 +#else
 +    (void) pf1_reqs; (void) pf1_n; (void) pf2_reqs; (void) pf2_n;
++    (void) post_wait_cb; (void) post_wait_ud;
 +#endif
++    return false;
 +}
 +
  void llama_model::prefetch_ranges(const llama_read_req * reqs, size_t n) const {
  #if defined(__PROSPERO__)
      if (pimpl->apr && pimpl->apr->active) {
-@@ -3566,7 +3835,7 @@ void llama_model::apr_stats(uint64_t & pf_hit_ranges, uint64_t & pf_miss_ranges,
+@@ -3566,7 +3871,7 @@ void llama_model::apr_stats(uint64_t & pf_hit_ranges, uint64_t & pf_miss_ranges,
                              uint64_t & pf_hit_bytes,  uint64_t & pf_miss_bytes,
                              uint64_t & pf_wait_us,    uint64_t & apr_sync_us,
                              uint64_t * pf_submits,    uint64_t * pf_drain_us,
@@ -4746,7 +4801,7 @@ index def809b3a..325731e08 100644
  #if defined(__PROSPERO__)
      if (pimpl->apr) {
          std::lock_guard<std::mutex> lock(pimpl->apr->mtx);
-@@ -3579,6 +3848,7 @@ void llama_model::apr_stats(uint64_t & pf_hit_ranges, uint64_t & pf_miss_ranges,
+@@ -3579,6 +3884,7 @@ void llama_model::apr_stats(uint64_t & pf_hit_ranges, uint64_t & pf_miss_ranges,
          if (pf_submits)    *pf_submits    = pimpl->apr->pf_submits;
          if (pf_drain_us)   *pf_drain_us   = pimpl->apr->pf_drain_us;
          if (pf_skip_waits) *pf_skip_waits = pimpl->apr->pf_skip_waits;
@@ -4754,7 +4809,7 @@ index def809b3a..325731e08 100644
          return;
      }
  #endif
-@@ -3586,6 +3856,7 @@ void llama_model::apr_stats(uint64_t & pf_hit_ranges, uint64_t & pf_miss_ranges,
+@@ -3586,6 +3892,7 @@ void llama_model::apr_stats(uint64_t & pf_hit_ranges, uint64_t & pf_miss_ranges,
      if (pf_submits)    *pf_submits    = 0;
      if (pf_drain_us)   *pf_drain_us   = 0;
      if (pf_skip_waits) *pf_skip_waits = 0;
@@ -4763,7 +4818,7 @@ index def809b3a..325731e08 100644
  
  uint64_t llama_model::n_elements() const {
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 5955694d4..c2e5ac82c 100644
+index 5955694d4..59a9811a4 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -404,6 +404,8 @@ struct llama_layer {
@@ -4784,7 +4839,7 @@ index 5955694d4..c2e5ac82c 100644
      struct ggml_tensor * wqkv_z              = nullptr; // [wqkv | wqkv_gate] in one weight
      struct ggml_tensor * ssm_beta_alpha_cat  = nullptr; // [ssm_beta | ssm_alpha] in one weight, unlike the grouped ssm_beta_alpha
  
-@@ -1051,7 +1055,13 @@ struct llama_model {
+@@ -1051,7 +1055,19 @@ struct llama_model {
  
      // read n byte ranges of the model files, the only way the data left on disk is read
      // returns when all ranges are read, throws if one cannot be read in full
@@ -4792,14 +4847,20 @@ index 5955694d4..c2e5ac82c 100644
 +    void read_ranges(const llama_read_req * reqs, size_t n,
 +                     const llama_read_req * next_pf_reqs = nullptr, size_t next_pf_n = 0) const;
 +
++    using llama_apr_pf_cb = void (*)(void * ud,
++                                     const llama_read_req ** out_pf1, size_t * out_pf1_n,
++                                     const llama_read_req ** out_pf2, size_t * out_pf2_n);
++
 +    // split async APR read for GPU-overlapped execution (begin submits NVMe DMA, finish waits + copies + prefetches)
++    // returns true if post_wait_cb ran and submitted prefetches prior to copier
 +    void read_ranges_begin(const llama_read_req * reqs, size_t n) const;
-+    void read_ranges_finish(const llama_read_req * pf1_reqs = nullptr, size_t pf1_n = 0,
-+                            const llama_read_req * pf2_reqs = nullptr, size_t pf2_n = 0) const;
++    bool read_ranges_finish(const llama_read_req * pf1_reqs = nullptr, size_t pf1_n = 0,
++                            const llama_read_req * pf2_reqs = nullptr, size_t pf2_n = 0,
++                            llama_apr_pf_cb post_wait_cb = nullptr, void * post_wait_ud = nullptr) const;
  
      // asynchronous prefetch hint for upcoming read_ranges() calls (no-op if unsupported)
      void prefetch_ranges(const llama_read_req * reqs, size_t n) const;
-@@ -1064,7 +1074,7 @@ struct llama_model {
+@@ -1064,7 +1080,7 @@ struct llama_model {
                     uint64_t & pf_hit_bytes,  uint64_t & pf_miss_bytes,
                     uint64_t & pf_wait_us,    uint64_t & apr_sync_us,
                     uint64_t * pf_submits = nullptr, uint64_t * pf_drain_us = nullptr,
@@ -4808,7 +4869,7 @@ index 5955694d4..c2e5ac82c 100644
  
      // total number of parameters in the model
      uint64_t n_elements() const;
-@@ -1149,6 +1159,10 @@ struct llama_model_base : public llama_model {
+@@ -1149,6 +1165,10 @@ struct llama_model_base : public llama_model {
      // convenience overload of create_tensor that doesn't require llama_model_loader
      ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
  
@@ -4820,10 +4881,10 @@ index 5955694d4..c2e5ac82c 100644
      void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
                  int64_t n_ff_, int64_t n_expert_, int flags);
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index b6aa62b45..a0302e25a 100644
+index b6aa62b45..3e18a8007 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
-@@ -429,8 +429,13 @@ struct llama_moe_cache::impl {
+@@ -429,8 +429,14 @@ struct llama_moe_cache::impl {
      struct layer {
          int32_t ig = -1;                    // -1 if the layer is not cached
          ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
@@ -4831,18 +4892,20 @@ index b6aa62b45..a0302e25a 100644
 +        ggml_tensor * slot_map_miss = nullptr; // Phase-2 decode overlap slot map (misses valid, hits -1)
          ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
          ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
-+        ggml_tensor * shadow_ids   = nullptr; // I32 [K, 1] predicted il+1 router top-K (decode only)
-+        ggml_tensor * shadow_ids_2    = nullptr; // I32 [K, 1] predicted il+2 router top-K (decode only)
++        ggml_tensor * shadow_ids      = nullptr; // I32 [K, 1] predicted il+1 router top-K (legacy fallback)
++        ggml_tensor * shadow_logits   = nullptr; // F32 [n_expert, 1] predicted il+1 raw logits (computed in Split A)
++        ggml_tensor * shadow_ids_2    = nullptr; // I32 [K, 1] predicted il+2 router top-K (legacy fallback)
 +        ggml_tensor * shadow_logits_2 = nullptr; // F32 [n_expert, 1] predicted il+2 raw logits (computed in Split A)
          std::vector<int32_t> cpu_experts;   // experts set in cpu_map
          uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
          std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
-@@ -476,10 +481,26 @@ struct llama_moe_cache::impl {
+@@ -476,10 +482,27 @@ struct llama_moe_cache::impl {
  
      // moe_stream: the model has experts left on disk, the cache reads its misses from the model file
      bool stream = false;
 +    bool apr_overlap_gpu = false; // overlap hit experts + shexp GPU compute with async APR DMA (env LLAMA_APR_OVERLAP_GPU)
 +    bool skip_zero_miss  = true;  // skip Split B miss_exp prefix on 0-miss layers (env LLAMA_APR_SKIP_ZERO_MISS)
++    float shadow_margin  = -1e9f; // min (logit - top10_cutoff) to prefetch il+1 expert (env LLAMA_APR_SHADOW_MARGIN)
 +    float shadow_margin2 = -1e9f; // min (logit - top10_cutoff) to prefetch il+2 expert (env LLAMA_APR_SHADOW_MARGIN2)
 +    std::vector<float> shadow_logits_buf;
      std::vector<llama_read_req> reqs;
@@ -4864,7 +4927,7 @@ index b6aa62b45..a0302e25a 100644
      // online L-1 -> L conditional-probability predictor for async APR speculative prefetch
      int32_t prefetch_k     = 0;
      int32_t pf_prefill_k   = 12;    // top-K uncached experts of il_next prefetched during prefill GPU compute (env LLAMA_APR_PF_PREFILL_K)
-@@ -498,13 +519,52 @@ struct llama_moe_cache::impl {
+@@ -498,13 +521,52 @@ struct llama_moe_cache::impl {
      std::vector<uint16_t> pf_prefill_freq; // [n_stream_layers * n_expert] per-layer prefill popularity
      std::vector<float>    pf_scores;       // [n_expert]
  
@@ -4918,7 +4981,7 @@ index b6aa62b45..a0302e25a 100644
  
      std::vector<int32_t> ids;
      std::vector<moe_cache_lru::fill> fills;
-@@ -680,7 +740,7 @@ struct llama_moe_cache::impl {
+@@ -680,7 +742,7 @@ struct llama_moe_cache::impl {
                  devices[id].ctx = init_ctx(n_tensors[id]);
              }
          }
@@ -4927,7 +4990,7 @@ index b6aa62b45..a0302e25a 100644
          ctx_views = init_ctx(2);
  
          ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
-@@ -717,12 +777,24 @@ struct llama_moe_cache::impl {
+@@ -717,12 +779,24 @@ struct llama_moe_cache::impl {
                  }
                  l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                  ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
@@ -4954,7 +5017,7 @@ index b6aa62b45..a0302e25a 100644
                      buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_cpu), alignment_host);
                      l.cpu_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                      ggml_format_name(l.cpu_map, "moe_cache.cpu_map-%d", il);
-@@ -869,6 +941,48 @@ struct llama_moe_cache::impl {
+@@ -869,6 +943,51 @@ struct llama_moe_cache::impl {
              }
          }
  
@@ -4991,6 +5054,9 @@ index b6aa62b45..a0302e25a 100644
 +                const int v = atoi(tm2);
 +                shadow_top_m2 = (v <= 0) ? 24 : std::clamp(v, 1, 24);
 +            }
++            if (const char * sm1 = getenv("LLAMA_APR_SHADOW_MARGIN"); sm1 != nullptr && *sm1 != '\0') {
++                shadow_margin = (float) atof(sm1);
++            }
 +            if (const char * sm2 = getenv("LLAMA_APR_SHADOW_MARGIN2"); sm2 != nullptr && *sm2 != '\0') {
 +                shadow_margin2 = (float) atof(sm2);
 +            }
@@ -5003,7 +5069,7 @@ index b6aa62b45..a0302e25a 100644
          // Initialize online L-1 -> L conditional-probability speculative prefetcher when APR is active
          if (!no_alloc && stream && model.has_apr()) {
              prefetch_k = 1;
-@@ -905,8 +1019,13 @@ struct llama_moe_cache::impl {
+@@ -905,8 +1024,13 @@ struct llama_moe_cache::impl {
                      for (size_t i = 0; i < slayers.size(); ++i) {
                          pf_next_layer[slayers[i]] = slayers[(i + 1) % slayers.size()];
                      }
@@ -5019,13 +5085,19 @@ index b6aa62b45..a0302e25a 100644
                      pf_prefill_freq.assign((size_t) slayers.size() * pf_n_expert, 0);
                      pf_scores.assign(pf_n_expert, 0.0f);
                      LLAMA_LOG_INFO("%s: APR speculative prefetch enabled: K=%d, prefill_K=%d, thresh=%.2f, mode=%d, min_visits=%d, %zu streamed layers, cooc=%.2f MiB\n",
-@@ -961,6 +1080,109 @@ struct llama_moe_cache::impl {
+@@ -961,6 +1085,207 @@ struct llama_moe_cache::impl {
      }
  
      // moe_stream: the experts left on disk are computed from the cache only, so it must hold the experts of any ubatch
 +    void set_shadow_ids(int32_t il, ggml_tensor * t) {
 +        if (il >= 0 && (size_t) il < layers.size()) {
 +            layers[il].shadow_ids = t;
++        }
++    }
++
++    void set_shadow_logits(int32_t il, ggml_tensor * t) {
++        if (il >= 0 && (size_t) il < layers.size()) {
++            layers[il].shadow_logits = t;
 +        }
 +    }
 +
@@ -5039,6 +5111,98 @@ index b6aa62b45..a0302e25a 100644
 +        if (il >= 0 && (size_t) il < layers.size()) {
 +            layers[il].shadow_logits_2 = t;
 +        }
++    }
++
++    // Exact CPU top-M descending logit scan of shadow_logits (il+1, 2 KiB direct VRAM -> ~0.8 us, zero GPU top_k!)
++    // Deduplicates against il+2 prefetches already submitted by layer (il-1) for layer (il+1).
++    bool scan_shadow_logits_1(int32_t il, ggml_backend_t backend) {
++        const layer & l = layers[il];
++        const group & g = groups[l.ig];
++        const int32_t il_next = il + 1;
++        if (shadow_k <= 0 || l.shadow_logits == nullptr || l.shadow_logits->buffer == nullptr ||
++            il_next >= (int32_t) layers.size() || layers[il_next].ig < 0 || layers[il_next].srcs.empty()) {
++            return false;
++        }
++        const int32_t n_exp = (int32_t) std::min<int64_t>(l.shadow_logits->ne[0], model.hparams.n_expert);
++        if (n_exp <= 0) {
++            return false;
++        }
++        const layer & ln = layers[il_next];
++        const group & gn = groups[ln.ig];
++        const int32_t * slots_next = gn.lru.slot_map[il_next];
++        if (slots_next == nullptr) {
++            return false;
++        }
++        const float * logits_ptr = nullptr;
++        const void * sh1_host = devices[g.id].direct_vram ? ggml_backend_tensor_host_ptr(l.shadow_logits) : nullptr;
++        if (sh1_host != nullptr) {
++            logits_ptr = (const float *) sh1_host;
++        } else {
++            shadow_logits_buf.resize((size_t) n_exp);
++            ggml_backend_tensor_get(l.shadow_logits, shadow_logits_buf.data(), 0, (size_t) n_exp * sizeof(float));
++            logits_ptr = shadow_logits_buf.data();
++        }
++        (void) backend;
++        const int32_t m_keep = std::min<int32_t>(24, std::max<int32_t>(n_expert_used, shadow_top_m));
++        float   top_v[24];
++        int32_t top_e[24];
++        int32_t n_top = 0;
++        float   min_v = -1e30f;
++        for (int32_t e = 0; e < n_exp; ++e) {
++            const float v = logits_ptr[e];
++            if (n_top < m_keep) {
++                int32_t pos = n_top++;
++                while (pos > 0 && top_v[pos - 1] < v) {
++                    top_v[pos] = top_v[pos - 1];
++                    top_e[pos] = top_e[pos - 1];
++                    --pos;
++                }
++                top_v[pos] = v;
++                top_e[pos] = e;
++                min_v = top_v[n_top - 1];
++            } else if (v > min_v) {
++                int32_t pos = m_keep - 1;
++                while (pos > 0 && top_v[pos - 1] < v) {
++                    top_v[pos] = top_v[pos - 1];
++                    top_e[pos] = top_e[pos - 1];
++                    --pos;
++                }
++                top_v[pos] = v;
++                top_e[pos] = e;
++                min_v = top_v[m_keep - 1];
++            }
++        }
++        const float top_cut = (n_top >= n_expert_used) ? top_v[n_expert_used - 1] : (n_top > 0 ? top_v[n_top - 1] : -1e30f);
++        shadow_prev_raw.assign(top_e, top_e + n_top);
++        shadow_prev_uncached.clear();
++        pf_reqs.clear();
++        int32_t pf_added = 0;
++        const shadow2_entry & s2_n = shadow2_ring[il_next & 3];
++        for (int32_t rank = 0; rank < n_top; ++rank) {
++            const int32_t e = top_e[rank];
++            if (slots_next[e] >= gn.n_slots) {
++                shadow_prev_uncached.push_back(e);
++                if (rank < shadow_top_m && pf_added < shadow_k &&
++                    (shadow_margin <= -1e8f || top_v[rank] >= top_cut + shadow_margin)) {
++                    bool already_pf = false;
++                    if (s2_n.target_il == il_next) {
++                        for (int32_t pe : s2_n.prefetched) {
++                            if (pe == e) { already_pf = true; break; }
++                        }
++                    }
++                    if (!already_pf) {
++                        for (size_t ip = 0; ip < ln.experts.size(); ++ip) {
++                            const stream_src & ssrc = ln.srcs[ip];
++                            const size_t esz = ln.experts[ip]->nb[2];
++                            pf_reqs.push_back({ ssrc.file, ssrc.offs + (uint64_t) e * esz, esz, nullptr });
++                        }
++                        ++pf_added;
++                    }
++                }
++            }
++        }
++        shadow_prev_il = il_next;
++        return model.has_apr();
 +    }
 +
 +    // Exact CPU top-M descending logit scan of shadow_logits_2 (2 KiB direct VRAM -> ~0.8 us, zero GPU top_k!)
@@ -5129,7 +5293,7 @@ index b6aa62b45..a0302e25a 100644
      void check_stream(int64_t n_ubatch) const {
          for (const group & g : groups) {
              if (!get_stream_src(g.ref[0], nullptr)) {
-@@ -1109,26 +1331,27 @@ struct llama_moe_cache::impl {
+@@ -1109,26 +1434,27 @@ struct llama_moe_cache::impl {
          int64_t n = 0, t_copy = 0, t_ids = 0, t_gap = 0, t_last_end = 0, t_scan = 0, t_plan = 0, t_map = 0, t_read = 0, t_up = 0, fills = 0;
      } prof;
      struct prof_scope {
@@ -5163,7 +5327,7 @@ index b6aa62b45..a0302e25a 100644
                  }
                  p.t_copy = p.t_ids = p.t_gap = p.t_scan = p.t_plan = p.t_map = p.t_read = p.t_up = p.fills = 0;
              }
-@@ -1141,13 +1364,75 @@ struct llama_moe_cache::impl {
+@@ -1141,13 +1467,106 @@ struct llama_moe_cache::impl {
          if (it == layer_of.end()) {
              return false;
          }
@@ -5188,11 +5352,39 @@ index b6aa62b45..a0302e25a 100644
 +            const llama_read_req * p2_ptr = (ovl.used_shadow_pf && !pf_reqs_2.empty()) ? pf_reqs_2.data() : nullptr;
 +            const size_t           p2_n   = (ovl.used_shadow_pf && !pf_reqs_2.empty()) ? pf_reqs_2.size() : 0;
 +
++            const bool split_a_shadow1 = (shadow_k  > 0 && l.shadow_logits   != nullptr && l.shadow_logits->buffer   != nullptr);
 +            const bool split_a_shadow2 = (shadow_k2 > 0 && l.shadow_logits_2 != nullptr && l.shadow_logits_2->buffer != nullptr);
++            struct split_a_pf_ctx {
++                impl * self;
++                int32_t il;
++                ggml_backend_t backend;
++                bool do_s1;
++                bool do_s2;
++            } pf_cb_ctx { this, il, backend, split_a_shadow1, split_a_shadow2 };
++            auto pf_cb_fn = [](void * ud,
++                               const llama_read_req ** out_p1, size_t * out_n1,
++                               const llama_read_req ** out_p2, size_t * out_n2) {
++                auto * c = (split_a_pf_ctx *) ud;
++                ggml_backend_synchronize(c->backend);
++                if (c->do_s1 && c->self->scan_shadow_logits_1(c->il, c->backend) && !c->self->pf_reqs.empty()) {
++                    *out_p1 = c->self->pf_reqs.data();
++                    *out_n1 = c->self->pf_reqs.size();
++                }
++                if (c->do_s2 && c->self->scan_shadow_logits_2(c->il, c->backend) && !c->self->pf_reqs_2.empty()) {
++                    *out_p2 = c->self->pf_reqs_2.data();
++                    *out_n2 = c->self->pf_reqs_2.size();
++                }
++            };
++
 +            const int64_t t_fin0 = ggml_time_us();
++            bool split_a_pf_done = false;
 +            if (ovl.has_reqs) {
 +                try {
-+                    model.read_ranges_finish(p1_ptr, p1_n, split_a_shadow2 ? nullptr : p2_ptr, split_a_shadow2 ? 0 : p2_n);
++                    split_a_pf_done = model.read_ranges_finish(
++                        split_a_shadow1 ? nullptr : p1_ptr, split_a_shadow1 ? 0 : p1_n,
++                        split_a_shadow2 ? nullptr : p2_ptr, split_a_shadow2 ? 0 : p2_n,
++                        (split_a_shadow1 || split_a_shadow2) ? +pf_cb_fn : nullptr,
++                        (split_a_shadow1 || split_a_shadow2) ? &pf_cb_ctx : nullptr);
 +                } catch (const std::exception & err) {
 +                    GGML_ABORT("failed to finish async APR read for layer %d: %s", il, err.what());
 +                }
@@ -5203,15 +5395,18 @@ index b6aa62b45..a0302e25a 100644
 +                stats_file.ranges += ovl.n_ranges;
 +                stats_file.bytes  += ovl.bytes;
 +            } else if (ovl.used_shadow_pf) {
-+                if (p1_ptr != nullptr) { model.prefetch_ranges(p1_ptr, p1_n); }
++                if (!split_a_shadow1 && p1_ptr != nullptr) { model.prefetch_ranges(p1_ptr, p1_n); }
 +                if (!split_a_shadow2 && p2_ptr != nullptr) { model.prefetch_ranges(p2_ptr, p2_n); }
 +            }
 +
-+            if (split_a_shadow2) {
-+                // Split A computed shadow_logits_2 overlapped with apr_sync; retire Split A fence
-+                // (which Split B would otherwise wait on 2 us later) and submit exact-sorted il+2 prefetch!
++            if ((split_a_shadow1 || split_a_shadow2) && !split_a_pf_done) {
++                // Split A computed shadow_logits (il+1) / shadow_logits_2 (il+2) overlapped with apr_sync;
++                // retire Split A fence (which Split B would otherwise wait on 2 us later) and submit exact-sorted prefetches!
 +                ggml_backend_synchronize(backend);
-+                if (scan_shadow_logits_2(il, backend) && !pf_reqs_2.empty()) {
++                if (split_a_shadow1 && scan_shadow_logits_1(il, backend) && !pf_reqs.empty()) {
++                    model.prefetch_ranges(pf_reqs.data(), pf_reqs.size());
++                }
++                if (split_a_shadow2 && scan_shadow_logits_2(il, backend) && !pf_reqs_2.empty()) {
 +                    model.prefetch_ranges(pf_reqs_2.data(), pf_reqs_2.size());
 +                }
 +            }
@@ -5241,7 +5436,7 @@ index b6aa62b45..a0302e25a 100644
          const int64_t t_scan0 = ggml_time_us();
          // the get_rows that looks up the slots of the selected experts
          const int n_nodes = ggml_graph_n_nodes(graph);
-@@ -1216,10 +1501,294 @@ struct llama_moe_cache::impl {
+@@ -1216,10 +1635,298 @@ struct llama_moe_cache::impl {
              }
          }
  
@@ -5345,7 +5540,11 @@ index b6aa62b45..a0302e25a 100644
 +                    s2_cur.target_il = -1;
 +                }
 +
-+                if (shadow_k > 0 && l.shadow_ids != nullptr && l.shadow_ids->buffer != nullptr) {
++                if (kind == 0 && shadow_k > 0 && l.shadow_logits != nullptr && l.shadow_logits->buffer != nullptr) {
++                    if (scan_shadow_logits_1(il, backend)) {
++                        used_shadow_pf = true;
++                    }
++                } else if (shadow_k > 0 && l.shadow_ids != nullptr && l.shadow_ids->buffer != nullptr) {
 +                    const int64_t n_cand = std::min<int64_t>(24, l.shadow_ids->ne[0]);
 +                    if (n_cand > 0) {
 +                        shadow_prev_raw.resize((size_t) n_cand);
@@ -5538,7 +5737,7 @@ index b6aa62b45..a0302e25a 100644
          for (size_t ip = 0; !on_disk && ip < l.experts.size(); ++ip) {
              const ggml_tensor * w    = l.experts[ip];
              ggml_tensor       * bank = g.banks[ip];
-@@ -1255,7 +1824,7 @@ struct llama_moe_cache::impl {
+@@ -1255,7 +1962,7 @@ struct llama_moe_cache::impl {
          prof.t_map += ggml_time_us() - t_map0;
  
          // Async APR speculative prefetch for the next streamed layer during GPU compute
@@ -5547,7 +5746,7 @@ index b6aa62b45..a0302e25a 100644
              const int64_t n_tok = sel->src[0]->ne[1];
              const int32_t cur_idx = pf_layer_idx[il];
              if (n_tok > pf_max_ntok) {
-@@ -1461,7 +2030,8 @@ struct llama_moe_cache::impl {
+@@ -1461,7 +2168,8 @@ struct llama_moe_cache::impl {
      // the experts go through the staging buffer of the device, one chunk that fits it at a time:
      // a chunk is read with one call, then its uploads are issued, and they are done before the buffer is filled again
      // the uploads of the last chunk can be pending on return, the next copy to this device synchronizes it before it reads again
@@ -5557,7 +5756,7 @@ index b6aa62b45..a0302e25a 100644
          const layer  & l = layers[il];
          const group  & g = groups[l.ig];
          const device & d = devices[g.id];
-@@ -1489,7 +2059,7 @@ struct llama_moe_cache::impl {
+@@ -1489,7 +2197,7 @@ struct llama_moe_cache::impl {
              if (!reqs.empty()) {
                  const int64_t t_start_us = ggml_time_us();
                  try {
@@ -5566,7 +5765,7 @@ index b6aa62b45..a0302e25a 100644
                  } catch (const std::exception & err) {
                      GGML_ABORT("failed to read the experts of layer %d from the model file (--moe-stream): %s", il, err.what());
                  }
-@@ -1588,6 +2158,20 @@ struct llama_moe_cache::impl {
+@@ -1588,6 +2296,20 @@ struct llama_moe_cache::impl {
          if (stats_copy.hits > 0) {
              LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
          }
@@ -5587,7 +5786,7 @@ index b6aa62b45..a0302e25a 100644
          if (stream) {
              LLAMA_LOG_INFO("llama_moe_cache: read from file: %zu calls, %zu ranges, %.2f MiB in %.2f ms (%.2f MiB/s)\n",
                  stats_file.calls, stats_file.ranges, stats_file.bytes/1024.0/1024.0, stats_file.t_us/1000.0,
-@@ -1659,6 +2243,15 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -1659,6 +2381,15 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      if (slot_map == nullptr) {
          return {};
      }
@@ -5603,7 +5802,7 @@ index b6aa62b45..a0302e25a 100644
      for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
          if (w == nullptr) {
              continue;
-@@ -1699,7 +2292,18 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -1699,7 +2430,18 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
      }
  
@@ -5623,12 +5822,16 @@ index b6aa62b45..a0302e25a 100644
  }
  
  ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-@@ -1718,6 +2322,22 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const
+@@ -1718,6 +2460,26 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const
      return experts;
  }
  
 +void llama_moe_cache::set_shadow_ids(int32_t il, ggml_tensor * shadow_ids) const {
 +    pimpl->set_shadow_ids(il, shadow_ids);
++}
++
++void llama_moe_cache::set_shadow_logits(int32_t il, ggml_tensor * shadow_logits) const {
++    pimpl->set_shadow_logits(il, shadow_logits);
 +}
 +
 +void llama_moe_cache::set_shadow_ids_2(int32_t il, ggml_tensor * shadow_ids_2) const {
@@ -5647,7 +5850,7 @@ index b6aa62b45..a0302e25a 100644
      return pimpl->copy(backend, src, dst, graph);
  }
 diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
-index 1db013a2d..3fb84a9ac 100644
+index 1db013a2d..4f77f9a07 100644
 --- a/src/llama-moe-cache.h
 +++ b/src/llama-moe-cache.h
 @@ -18,13 +18,16 @@ struct llama_moe_cache_layer {
@@ -5670,7 +5873,7 @@ index 1db013a2d..3fb84a9ac 100644
  };
  
  // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
-@@ -52,11 +55,20 @@ public:
+@@ -52,11 +55,21 @@ public:
      //    returns no slots if the layer does not read its experts from the cache for this ubatch
      llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
  
@@ -5684,6 +5887,7 @@ index 1db013a2d..3fb84a9ac 100644
  
 +    // register a shadow-router top-K expert ID or raw logit tensor computed in layer il predicting layer il+1 / il+2
 +    void set_shadow_ids(int32_t il, ggml_tensor * shadow_ids) const;
++    void set_shadow_logits(int32_t il, ggml_tensor * shadow_logits) const;
 +    void set_shadow_ids_2(int32_t il, ggml_tensor * shadow_ids_2) const;
 +    void set_shadow_logits_2(int32_t il, ggml_tensor * shadow_logits_2) const;
 +    bool overlap_enabled() const;
@@ -5706,7 +5910,7 @@ index b12642fb9..238a150a9 100644
          ggml_tensor * build_hc_combine(
                      ggml_tensor * residual,
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index d15c28ca1..ebe018303 100644
+index d15c28ca1..c39885423 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1,4 +1,5 @@
@@ -6016,7 +6220,7 @@ index d15c28ca1..ebe018303 100644
      // pool only the blocks this ubatch completes or regroups
      ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
      rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
-@@ -1218,34 +1362,110 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1218,34 +1362,97 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
  
  ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
      GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
@@ -6028,40 +6232,30 @@ index d15c28ca1..ebe018303 100644
 +        const char * e = getenv("LLAMA_APR_SHADOW_K");
 +        return e && *e ? atoi(e) : 2;
 +    }();
-+    static const int shadow_top_m_cfg = []() {
-+        const char * e = getenv("LLAMA_APR_SHADOW_TOP_M");
-+        if (e && *e) {
-+            int v = atoi(e);
-+            return (v <= 0) ? 24 : std::clamp(v, 1, 24);
-+        }
-+        return 10;
-+    }();
 +    static const int shadow_k2_cfg = []() {
 +        const char * e = getenv("LLAMA_APR_SHADOW_K2");
 +        return e && *e ? atoi(e) : 0;
 +    }();
-+    static const int shadow_top_m2_cfg = []() {
-+        const char * e = getenv("LLAMA_APR_SHADOW_TOP_M2");
-+        if (e && *e) {
-+            int v = atoi(e);
-+            return (v <= 0) ? 24 : std::clamp(v, 1, 24);
-+        }
-+        return 10;
-+    }();
 +    if (moe_cache != nullptr) {
-+        if (shadow_k_cfg > 0 && nt == 1 && il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp != nullptr) {
++        const bool has_shexp_pre = (layer.ffn_gate_up_shexp != nullptr || layer.ffn_up_shexp != nullptr);
++        const bool want_shadow1  = (shadow_k_cfg  > 0 && nt == 1 && il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp != nullptr);
++        const bool want_shadow2  = (shadow_k2_cfg > 0 && nt == 1 && il + 2 < n_layer && model.layers[il + 2].ffn_gate_inp != nullptr);
++        const bool shadow1_in_split_a = want_shadow1 && moe_cache->overlap_enabled() && has_shexp_pre;
++        const bool shadow2_in_split_a = want_shadow2 && moe_cache->overlap_enabled() && has_shexp_pre;
++
++        moe_cache->set_shadow_ids(il, nullptr);
++        if (want_shadow1 && !shadow1_in_split_a) {
 +            const auto & next_l = model.layers[il + 1];
 +            ggml_tensor * w_next = next_l.ffn_gate_inp;
 +            if (next_l.ffn_gate_inp_has_shexp) {
 +                w_next = ggml_view_2d(ctx0, w_next, w_next->ne[0], n_expert, w_next->nb[1], 0);
 +            }
 +            ggml_tensor * shadow_logits = build_lora_mm(w_next, cur);
-+            ggml_tensor * shadow_ids = ggml_top_k(ctx0, shadow_logits, shadow_top_m_cfg);
-+            ggml_set_output(shadow_ids);
-+            ggml_build_forward_expand(gf, shadow_ids);
-+            moe_cache->set_shadow_ids(il, shadow_ids);
++            ggml_set_output(shadow_logits);
++            ggml_build_forward_expand(gf, shadow_logits);
++            moe_cache->set_shadow_logits(il, shadow_logits);
 +        } else {
-+            moe_cache->set_shadow_ids(il, nullptr);
++            moe_cache->set_shadow_logits(il, nullptr);
 +        }
  
 -    ggml_tensor * moe_out =
@@ -6077,9 +6271,6 @@ index d15c28ca1..ebe018303 100644
 -            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
 -            nullptr, model.layers[il].ffn_gate_up_exps);
 -    cb(moe_out, "ffn_moe_out", il);
-+        const bool has_shexp_pre = (layer.ffn_gate_up_shexp != nullptr || layer.ffn_up_shexp != nullptr);
-+        const bool want_shadow2  = (shadow_k2_cfg > 0 && nt == 1 && il + 2 < n_layer && model.layers[il + 2].ffn_gate_inp != nullptr);
-+        const bool shadow2_in_split_a = want_shadow2 && moe_cache->overlap_enabled() && has_shexp_pre;
 +        moe_cache->set_shadow_ids_2(il, nullptr);
 +        if (want_shadow2 && !shadow2_in_split_a) {
 +            const auto & next2_l = model.layers[il + 2];
@@ -6095,16 +6286,7 @@ index d15c28ca1..ebe018303 100644
 +            moe_cache->set_shadow_logits_2(il, nullptr);
 +        }
 +    }
- 
--    // shared experts, as in the Qwen3Next reference
--    if (model.layers[il].ffn_up_shexp != nullptr) {
--        ggml_tensor * ffn_shexp =
--            build_ffn(cur,
--                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
--                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
--                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
--                NULL,
--                LLM_FFN_SILU, LLM_FFN_PAR, il);
++
 +    ggml_tensor * router_logits = nullptr;
 +    ggml_tensor * shared_gate_pre = nullptr;
 +    if (layer.ffn_gate_inp_has_shexp) {
@@ -6118,7 +6300,16 @@ index d15c28ca1..ebe018303 100644
 +            shared_gate_pre = ggml_cont(ctx0, shared_gate_pre);
 +        }
 +    }
-+
+ 
+-    // shared experts, as in the Qwen3Next reference
+-    if (model.layers[il].ffn_up_shexp != nullptr) {
+-        ggml_tensor * ffn_shexp =
+-            build_ffn(cur,
+-                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
+-                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
+-                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+-                NULL,
+-                LLM_FFN_SILU, LLM_FFN_PAR, il);
 +    const bool has_shexp = (layer.ffn_gate_up_shexp != nullptr || layer.ffn_up_shexp != nullptr);
 +    auto build_shexp_fn = [&]() -> ggml_tensor * {
 +        ggml_tensor * ffn_shexp = nullptr;
@@ -6150,21 +6341,33 @@ index d15c28ca1..ebe018303 100644
          cb(shared_gate, "shared_expert_gate", il);
  
          shared_gate = ggml_sigmoid(ctx0, shared_gate);
-@@ -1253,11 +1473,48 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1253,11 +1460,60 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
  
          ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
          cb(ffn_shexp, "ffn_shexp_gated", il);
-+        if (moe_cache != nullptr && moe_cache->overlap_enabled() && shadow_k2_cfg > 0 && nt == 1 &&
-+            il + 2 < n_layer && model.layers[il + 2].ffn_gate_inp != nullptr) {
-+            const auto & next2_l = model.layers[il + 2];
-+            ggml_tensor * w_next2 = next2_l.ffn_gate_inp;
-+            if (next2_l.ffn_gate_inp_has_shexp) {
-+                w_next2 = ggml_view_2d(ctx0, w_next2, w_next2->ne[0], n_expert, w_next2->nb[1], 0);
++        if (moe_cache != nullptr && moe_cache->overlap_enabled() && nt == 1) {
++            if (shadow_k_cfg > 0 && il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp != nullptr) {
++                const auto & next_l = model.layers[il + 1];
++                ggml_tensor * w_next = next_l.ffn_gate_inp;
++                if (next_l.ffn_gate_inp_has_shexp) {
++                    w_next = ggml_view_2d(ctx0, w_next, w_next->ne[0], n_expert, w_next->nb[1], 0);
++                }
++                ggml_tensor * shadow_logits = build_lora_mm(w_next, cur);
++                ggml_set_output(shadow_logits);
++                ggml_build_forward_expand(gf, shadow_logits);
++                moe_cache->set_shadow_logits(il, shadow_logits);
 +            }
-+            ggml_tensor * shadow_logits_2 = build_lora_mm(w_next2, cur);
-+            ggml_set_output(shadow_logits_2);
-+            ggml_build_forward_expand(gf, shadow_logits_2);
-+            moe_cache->set_shadow_logits_2(il, shadow_logits_2);
++            if (shadow_k2_cfg > 0 && il + 2 < n_layer && model.layers[il + 2].ffn_gate_inp != nullptr) {
++                const auto & next2_l = model.layers[il + 2];
++                ggml_tensor * w_next2 = next2_l.ffn_gate_inp;
++                if (next2_l.ffn_gate_inp_has_shexp) {
++                    w_next2 = ggml_view_2d(ctx0, w_next2, w_next2->ne[0], n_expert, w_next2->nb[1], 0);
++                }
++                ggml_tensor * shadow_logits_2 = build_lora_mm(w_next2, cur);
++                ggml_set_output(shadow_logits_2);
++                ggml_build_forward_expand(gf, shadow_logits_2);
++                moe_cache->set_shadow_logits_2(il, shadow_logits_2);
++            }
 +        }
 +        return ffn_shexp;
 +    };
@@ -6183,7 +6386,7 @@ index d15c28ca1..ebe018303 100644
 +            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
 +            router_logits, layer.ffn_gate_up_exps,
 +            nullptr, nullptr, 1e-5f,
-+            has_shexp ? [](void * ud) -> ggml_tensor * { return (*static_cast<decltype(build_shexp_fn) *>(ud))(); } : nullptr,
++            has_shexp ? +[](void * ud) -> ggml_tensor * { return (*static_cast<decltype(build_shexp_fn) *>(ud))(); } : nullptr,
 +            has_shexp ? (void *) &build_shexp_fn : nullptr,
 +            &shexp_fused);
 +    cb(moe_out, "ffn_moe_out", il);
