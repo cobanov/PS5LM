@@ -82,6 +82,21 @@ int main(int argc, char ** argv) {
     const ps5lm::Plan cp = ps5lm::plan_model(c, budget);
     assert(cp.fits && cp.ctx > 4096 && has_args(cp, "-ub", "64"));
 
+    // A quantized cache takes flash attention's f16 copy of one layer, made at
+    // load (patches/0029): 4 heads x (256 + 256) x 64k x 2 bytes. An f16 cache
+    // is read in place and a ubatch under 64 is never copied.
+    assert(ps5lm::fa_scratch_bytes(c, "q8_0", 65536, 64) == 256ull << 20);
+    assert(ps5lm::fa_scratch_bytes(c, "q4_0", 65536, 64) == 256ull << 20);
+    assert(ps5lm::fa_scratch_bytes(c, "f16", 65536, 64) == 0);
+    assert(ps5lm::fa_scratch_bytes(c, "q8_0", 65536, 32) == 0);
+    assert(cp.kv_type != "f16" && cp.scratch_bytes == ps5lm::fa_scratch_bytes(c, cp.kv_type, cp.ctx, 64));
+    // The plan counts it: a budget 1 MiB short of the plan no longer holds that
+    // cache at that context, though it would without the scratch.
+    const double gib = 1073741824.0;
+    const ps5lm::Plan short_by_1mib = ps5lm::plan_model(c, cp.total_gib - 1.0 / 1024);
+    assert(cp.total_gib - cp.scratch_bytes / gib < cp.total_gib - 1.0 / 1024);
+    assert(!(short_by_1mib.ctx == cp.ctx && short_by_1mib.kv_type == cp.kv_type));
+
     // Inkling 2 Mini (inkling2_loop): layers 6 to 17 run three times, each pass
     // with its own cache slot, so 48 slots: the full-attention layers 5 and 23
     // once, 11 and 17 three times (8), and 40 window layers.
