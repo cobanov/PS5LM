@@ -386,6 +386,13 @@ double kv_bytes_per_token(const ModelInfo & m, const std::string & type) {
     return (m.n_kv_layers() - m.n_swa_layers) * kv_bytes_per_layer_token(m, type);
 }
 
+uint64_t fa_scratch_bytes(const ModelInfo & m, const std::string & type, uint32_t tokens, uint32_t ubatch) {
+    if (type == "f16" || ubatch < 64) {
+        return 0;
+    }
+    return (uint64_t) m.n_head_kv * (m.key_length + m.value_length) * tokens * 2;
+}
+
 // Sampling as each model's authors recommend it. Settings the planner works
 // out (context, cache type) are not here.
 const std::vector<Preset> & presets() {
@@ -503,12 +510,16 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
             }
             const double kv    = kv_for(ctx, t, p.ubatch);
             const double bias  = m.bias_bytes * ctx * p.ubatch / kGiB;
-            const double total = p.weights_gib + kv + bias + p.state_gib + p.reserve_gib;
+            // Flash attention copies the largest layer: a full-attention one
+            // holds the whole context, a window layer only its window.
+            const uint64_t scratch = fa_scratch_bytes(m, t, m.n_kv_layers() > m.n_swa_layers ? ctx : swa_tokens, p.ubatch);
+            const double total = p.weights_gib + kv + bias + scratch / kGiB + p.state_gib + p.reserve_gib;
             if (total <= budget_gib) {
                 p.fits = true;
                 p.ctx = ctx;
                 p.kv_type = t;
                 p.kv_gib = kv;
+                p.scratch_bytes = scratch;
                 p.total_gib = total;
                 break;
             }
