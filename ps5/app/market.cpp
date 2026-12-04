@@ -506,7 +506,7 @@ bool Market::fetch(Download & d) {
     if (own_storage) {
         ftp_error = "the app's own storage is not visible to ftpsrv";
     }
-    const bool via_ftp = !own_storage && connect_ftp_writer(ftp, ftp_error);
+    const bool via_ftp = !own_storage && connect_ftp_writer(ftp, ftp_error, /*prefer_own=*/true);
     const std::string direct_note = via_ftp ? "" : "written without ftpsrv, slower after about 2 GB";
     if (!via_ftp) {
         ps5lm::log_line("download %s: the app writes the file itself, which gets slow after about 2.2 GB (%s)\n",
