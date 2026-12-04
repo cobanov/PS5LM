@@ -1,0 +1,205 @@
+PS5LM: Allocate full-vocab backend-sampling host output buffers lazily and
+avoid copying/scanning unused full-vocab logits after terminal greedy sampling.
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index ef931bcc0..1dd6d1d8e 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -920,10 +920,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+         return common_sampler_sample_checked(gsmpl, ctx, idx, grammar_first);
+     }
+ 
+-    gsmpl->set_logits(ctx, idx);
+-
+     // Check if a backend sampler has already sampled a token in which case we
+-    // return that token id directly.
++    // return that token id directly without copying or scanning full-vocab logits.
+     {
+         id = llama_get_sampled_token_ith(ctx, idx);
+ 
+@@ -933,17 +931,26 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+             GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
+             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
+ 
+-            for (size_t i = 0; i < cur_p.size; ++i) {
+-                if (cur_p.data[i].id == id) {
+-                    cur_p.selected = i;
+-                    break;
++            if (llama_get_sampled_probs_ith(ctx, idx) != nullptr ||
++                llama_get_sampled_logits_ith(ctx, idx) != nullptr) {
++                gsmpl->set_logits(ctx, idx);
++                for (size_t i = 0; i < cur_p.size; ++i) {
++                    if (cur_p.data[i].id == id) {
++                        cur_p.selected = i;
++                        break;
++                    }
+                 }
++            } else {
++                gsmpl->cur = { llama_token_data{ id, 0.0f, 1.0f } };
++                gsmpl->cur_p = { gsmpl->cur.data(), 1, 0, true };
+             }
+ 
+             return id;
+         }
+     }
+ 
++    gsmpl->set_logits(ctx, idx);
++
+     // apply reasoning budget first
+     llama_sampler_apply(rbudget, &cur_p);
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 1fb30a36c..c3088675d 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2625,6 +2625,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+         if (has_samplers) {
+             const auto stride = n_vocab;
++            auto any_non_null = [](const std::vector<ggml_tensor *> & v) {
++                for (auto * t : v) {
++                    if (t != nullptr) {
++                        return true;
++                    }
++                }
++                return false;
++            };
++            const size_t full_need = (size_t) n_outputs_all * (size_t) n_vocab;
++            if (!sampling.logits.has_data() && any_non_null(res->t_sampled_logits)) {
++                sampling.lazy_logits.resize(full_need);
++                sampling.logits = { sampling.lazy_logits.data(), full_need };
++            }
++            if (!sampling.probs.has_data() && any_non_null(res->t_sampled_probs)) {
++                sampling.lazy_probs.resize(full_need);
++                sampling.probs = { sampling.lazy_probs.data(), full_need };
++            }
++            if (!sampling.candidates.has_data() && any_non_null(res->t_candidates)) {
++                sampling.lazy_candidates.resize(full_need);
++                sampling.candidates = { sampling.lazy_candidates.data(), full_need };
++            }
+ 
+             // async copy the sampling data from the backend to the host
+             copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
+@@ -2763,10 +2784,16 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+     }
+ 
+     // Allocate backend sampling output buffers if there are backend samplers configured.
++    // Avoid eagerly allocating 3 * n_vocab * n_outputs_max full-vocab host buffers; decode()
++    // allocates lazy fallback storage only if a sampler actually emits logits/probs/candidates.
+     const bool has_sampling = !sampling.samplers.empty();
+     if (has_sampling) {
+-        backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
+-        backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
++        if (!graph_has_logits && sampling.on_demand.empty()) {
++            has_logits  = false;
++            logits.size = 0;
++        }
++        backend_float_count = 0;
++        backend_token_count = n_outputs_max; // sampled tokens only
+     }
+ 
+     if (output_ids.empty()) {
+@@ -2838,18 +2865,13 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+     }
+ 
+     if (has_sampling) {
+-        sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+-        offset += sampling.logits.size * sizeof(float);
+-
+-        sampling.probs = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+-        offset += sampling.probs.size * sizeof(float);
++        sampling.logits     = {nullptr, 0};
++        sampling.probs      = {nullptr, 0};
++        sampling.candidates = {nullptr, 0};
+ 
+         sampling.sampled = {(llama_token *) (base + offset), (size_t)n_outputs_max};
+         offset += sampling.sampled.size * sizeof(llama_token);
+ 
+-        sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+-        offset += sampling.candidates.size * sizeof(llama_token);
+-
+         // The count vectors keep track of the actual number of logits/probs/candidates
+         // copied from the backend for each output row.
+ 
+@@ -2952,24 +2974,27 @@ void llama_context::output_reorder() {
+         }
+ 
+         if (!sampling.samplers.empty()) {
+-            assert(sampling.logits.size > 0);
+-            assert(sampling.probs.size > 0);
+-            assert(sampling.candidates.size > 0);
+             assert(sampling.sampled.size > 0);
+             assert(sampling.logits_count.size() > 0);
+             assert(sampling.probs_count.size() > 0);
+             assert(sampling.candidates_count.size() > 0);
+ 
+-            for (uint64_t k = 0; k < n_vocab; ++k) {
+-                std::swap(sampling.logits.data[i0*n_vocab + k], sampling.logits.data[i1*n_vocab + k]);
++            if (sampling.logits.has_data()) {
++                for (uint64_t k = 0; k < n_vocab; ++k) {
++                    std::swap(sampling.logits.data[i0*n_vocab + k], sampling.logits.data[i1*n_vocab + k]);
++                }
+             }
+ 
+-            for (uint64_t k = 0; k < n_vocab; ++k) {
+-                std::swap(sampling.probs.data[i0*n_vocab + k], sampling.probs.data[i1*n_vocab + k]);
++            if (sampling.probs.has_data()) {
++                for (uint64_t k = 0; k < n_vocab; ++k) {
++                    std::swap(sampling.probs.data[i0*n_vocab + k], sampling.probs.data[i1*n_vocab + k]);
++                }
+             }
+ 
+-            for (uint64_t k = 0; k < n_vocab; ++k) {
+-                std::swap(sampling.candidates.data[i0*n_vocab + k], sampling.candidates.data[i1*n_vocab + k]);
++            if (sampling.candidates.has_data()) {
++                for (uint64_t k = 0; k < n_vocab; ++k) {
++                    std::swap(sampling.candidates.data[i0*n_vocab + k], sampling.candidates.data[i1*n_vocab + k]);
++                }
+             }
+ 
+             std::swap(sampling.sampled.data[i0],     sampling.sampled.data[i1]);
+diff --git a/src/llama-context.h b/src/llama-context.h
+index dfc2736c2..6e4dc3c67 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -388,6 +388,11 @@ private:
+         std::vector<uint32_t> probs_count;
+         std::vector<uint32_t> candidates_count;
+ 
++        // Lazy host fallback storage when backend sampling does not need full-vocab buffers upfront
++        std::vector<float>       lazy_logits;
++        std::vector<float>       lazy_probs;
++        std::vector<llama_token> lazy_candidates;
++
+         // optimization
+         std::vector<llama_token> token_ids_full_vocab;
+ 
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index 7c0771ffd..0a92a1a89 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -1093,7 +1093,10 @@ static void llama_sampler_greedy_backend_apply(
+         ggml_set_name(curl, "greedy_sampled_token");
+     }
+ 
+-    data->sampled = curl;
++    data->sampled    = curl;
++    data->logits     = nullptr;
++    data->probs      = nullptr;
++    data->candidates = nullptr;
+ }
+ 
+ static struct llama_sampler_i llama_sampler_greedy_i = {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 456b94f7b..0a802795c 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2366,7 +2366,7 @@ private:
+                 return false;
+             }
+ 
+-            const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
++            const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && (!task.params.post_sampling_probs || task.params.sampling.temp <= 0.0f);
+ 
+             bool use_backend_sampling = task.params.sampling.backend_sampling;
+ 
