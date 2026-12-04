@@ -1,0 +1,174 @@
+PS5LM: Collapse order-preserving greedy backend-sampling chains into one
+batched 2D ggml_argmax(ctx0, res->t_logits) node (zero ggml_pad VRAM copy,
+1 Vulkan dispatch across all output rows, 1 async token-ID transfer).
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 1fb30a36c..a365f77e3 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2633,6 +2633,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+         }
+ 
++        if (has_samplers && res->t_sampled_batched != nullptr) {
++            GGML_ASSERT(res->t_sampled_batched->ne[0] == (int64_t) n_outputs);
++            ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_sampled_batched);
++            GGML_ASSERT(backend != nullptr);
++            ggml_backend_tensor_get_async(backend, res->t_sampled_batched,
++                    sampling.sampled.data + n_outputs_prev, 0, n_outputs * sizeof(llama_token));
++        }
++
+         n_outputs_prev += n_outputs;
+         n_tokens_prev  += ubatch.n_tokens;
+     } while (mctx->next());
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index a0b463170..2341934f3 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-graph.h"
++#include "llama-sampler.h"
+ 
+ #include "llama-impl.h"
+ #include "llama-model.h"
+@@ -1638,6 +1639,7 @@ void llm_graph_result::reset() {
+     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
+     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
+ 
++    t_sampled_batched = nullptr;
+     t_sampled.clear();
+     t_sampled_probs.clear();
+     t_sampled_logits.clear();
+@@ -4702,9 +4704,6 @@ void llm_graph_context::build_sampling() const {
+     std::array<ggml_tensor *, 2> outs;
+     outs[0] = res->t_logits;
+ 
+-    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+-    res->add_input(std::move(inp_sampling));
+-
+     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
+     uint32_t n_rows = 0;
+     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+@@ -4721,6 +4720,43 @@ void llm_graph_context::build_sampling() const {
+     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
+     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
+ 
++    // Fast path: when every active sampler is a pure order-preserving greedy chain and every
++    // output row is covered, dispatch one batched 2D ggml_argmax on res->t_logits (zero
++    // ggml_pad copy, 1 graph node, parallel across all output rows).
++    bool all_batched_greedy = !samplers.empty() && n_rows > 0 && res->t_logits->ne[1] == (int64_t) n_rows;
++    if (all_batched_greedy) {
++        for (const auto & [seq_id, sampler] : samplers) {
++            if (!llama_sampler_is_batched_greedy(sampler)) {
++                all_batched_greedy = false;
++                break;
++            }
++        }
++    }
++    if (all_batched_greedy) {
++        uint32_t covered = 0;
++        for (const auto & [seq_id, rows] : sampling_rows) {
++            if (samplers.find(seq_id) == samplers.end()) {
++                all_batched_greedy = false;
++                break;
++            }
++            covered += (uint32_t) rows.size();
++        }
++        if (covered != n_rows) {
++            all_batched_greedy = false;
++        }
++    }
++    if (all_batched_greedy) {
++        ggml_tensor * t_argmax = ggml_argmax(ctx0, res->t_logits);
++        ggml_set_name(t_argmax, "greedy_argmax_batched");
++        res->t_sampled_batched = t_argmax;
++        res->t_sampling_all.push_back(t_argmax);
++        ggml_build_forward_expand(gf, t_argmax);
++        return;
++    }
++
++    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
++    res->add_input(std::move(inp_sampling));
++
+     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
+     ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 42a194fe2..33a1ad466 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1037,6 +1037,8 @@ public:
+ 
+     std::vector<ggml_tensor *> t_layer_inp;
+ 
++    ggml_tensor * t_sampled_batched = nullptr;
++
+     std::vector<ggml_tensor *> t_sampled;
+     std::vector<ggml_tensor *> t_sampled_probs;
+     std::vector<ggml_tensor *> t_sampled_logits;
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index 7c0771ffd..16869009c 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -1111,6 +1111,48 @@ static struct llama_sampler_i llama_sampler_greedy_i = {
+     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_greedy>,
+ };
+ 
++bool llama_sampler_is_batched_greedy(const struct llama_sampler * smpl) {
++    if (!smpl || !smpl->iface) {
++        return false;
++    }
++    if (smpl->iface == &llama_sampler_greedy_i) {
++        return true;
++    }
++    if (smpl->iface != &llama_sampler_chain_i) {
++        return false;
++    }
++    const auto * chain = (const llama_sampler_chain *) smpl->ctx;
++    if (!chain || !chain->is_init || chain->samplers.empty()) {
++        return false;
++    }
++    for (const auto & entry : chain->samplers) {
++        if (!entry.is_backend || !entry.ptr || !entry.ptr->iface || !entry.ptr->iface->name) {
++            return false;
++        }
++        const char * nm = entry.ptr->iface->name(entry.ptr);
++        if (!nm) {
++            return false;
++        }
++        if (nm[0] == '?') {
++            continue;
++        }
++        if (nm[0] == '+') {
++            ++nm;
++        }
++        const bool ok =
++            std::strcmp(nm, "greedy")   == 0 ||
++            std::strcmp(nm, "temp")     == 0 ||
++            std::strcmp(nm, "temp-ext") == 0 ||
++            std::strcmp(nm, "top-k")    == 0 ||
++            std::strcmp(nm, "top-p")    == 0 ||
++            std::strcmp(nm, "min-p")    == 0;
++        if (!ok) {
++            return false;
++        }
++    }
++    return chain->samplers.back().ptr->iface == &llama_sampler_greedy_i;
++}
++
+ struct llama_sampler * llama_sampler_init_greedy() {
+     return llama_sampler_init(
+         /* .iface = */ &llama_sampler_greedy_i,
+diff --git a/src/llama-sampler.h b/src/llama-sampler.h
+index e5db2982b..02ea6731b 100644
+--- a/src/llama-sampler.h
++++ b/src/llama-sampler.h
+@@ -38,6 +38,8 @@ struct llama_sampler_chain {
+ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
+ void llama_sampler_backend_begin(llama_sampler * sampler);
+ 
++bool llama_sampler_is_batched_greedy(const struct llama_sampler * smpl);
++
+ struct llama_sampler * llama_sampler_init_dry_testing(
+         float   dry_multiplier,
+         float   dry_base,
