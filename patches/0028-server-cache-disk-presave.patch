@@ -1,0 +1,1552 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 5f3ea8aff..39d74eca3 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1718,6 +1718,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.cache_disk_mib = value;
+         }
+     ).set_env("LLAMA_ARG_CACHE_DISK_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--cache-disk-presave-ms"}, "N",
++        string_format("idle milliseconds before non-destructively pre-saving active slot to disk cache when other cached chats exist (default: %d, 0 - disable)", params.cache_disk_presave_ms),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("cache-disk-presave-ms must be non-negative");
++            }
++            params.cache_disk_presave_ms = value;
++        }
++    ).set_env("LLAMA_ARG_CACHE_DISK_PRESAVE_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"-kvu", "--kv-unified"},
+         {"-no-kvu", "--no-kv-unified"},
+diff --git a/common/common.h b/common/common.h
+index 33f975609..a1db9ec2d 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -673,6 +673,7 @@ struct common_params {
+     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+     std::string cache_disk_dir  = "";    // optional SSD directory for overflowing / low-VRAM prompt cache
+     int32_t cache_disk_mib      = 4096;  // 0 = no limit, -1 = disable, >0 = MiB budget on disk
++    int32_t cache_disk_presave_ms = 0;   // idle ms before non-destructive pre-save to disk cache (0 = disabled)
+ 
+     // llama-connect params
+     bool        server_connect      = false;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7d7e1dda0..756984832 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -630,6 +630,8 @@ struct server_slot {
+ 
+     server_prompt prompt;
+ 
++    int64_t t_presave_done = -1;
++
+     bool prompt_save(server_prompt_cache & prompt_cache) const {
+         if (prompt.tokens.size() == 0) {
+             return false;
+@@ -645,6 +647,28 @@ struct server_slot {
+         return res;
+     }
+ 
++    bool prompt_presave(server_prompt_cache & prompt_cache,
++                        const std::function<bool()> & should_abort,
++                        bool * out_aborted = nullptr) const {
++        if (prompt.tokens.size() == 0) {
++            return false;
++        }
++
++        const int64_t t_start = ggml_time_us();
++
++        const bool res = prompt_cache.save(
++                prompt, ctx_tgt, ctx_dft, id, should_abort, /*preserve_slot_lineage=*/true, out_aborted);
++        if (res) {
++            SLT_INF(*this, "idle pre-save completed in %.2f ms (%zu tokens)\n",
++                    (ggml_time_us() - t_start) / 1000.0, prompt.tokens.size());
++        } else if (out_aborted && *out_aborted) {
++            SLT_INF(*this, "idle pre-save aborted cleanly after %.2f ms (new request arrived)\n",
++                    (ggml_time_us() - t_start) / 1000.0);
++        }
++
++        return res;
++    }
++
+     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+         if (!res) {
+@@ -660,6 +684,7 @@ struct server_slot {
+         mem.seq_rm(id, -1, -1);
+ 
+         prompt.clear();
++        t_presave_done = -1;
+     }
+ 
+     std::vector<common_adapter_lora_info> lora;
+@@ -945,7 +970,8 @@ struct server_slot {
+ 
+             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
+ 
+-            t_last_used = ggml_time_us();
++            t_last_used    = ggml_time_us();
++            t_presave_done = -1;
+ 
+             state = SLOT_STATE_IDLE;
+ 
+@@ -2022,6 +2048,21 @@ private:
+             handle_sleeping_state(sleeping);
+         });
+ 
++        if (params_base.cache_disk_presave_ms > 0) {
++            if (!prompt_cache || prompt_cache->disk_disabled) {
++                SRV_WRN("%s", "--cache-disk-presave-ms requires --cache-disk, disabling\n");
++                params_base.cache_disk_presave_ms = 0;
++            } else {
++                const int64_t poll_ms = std::max<int64_t>(
++                        25, std::min<int64_t>(250, params_base.cache_disk_presave_ms / 4));
++                SRV_INF("disk prompt cache idle pre-save enabled (idle >= %d ms, poll %lld ms)\n",
++                        params_base.cache_disk_presave_ms, (long long) poll_ms);
++                queue_tasks.on_idle([this]() {
++                    maybe_presave_idle_slots();
++                }, poll_ms);
++            }
++        }
++
+         metrics.init();
+ 
+         if (params_base.cache_idle_slots) {
+@@ -2168,6 +2209,71 @@ private:
+         return res;
+     }
+ 
++    // Non-destructively pre-save idle slot(s) to disk cache when >= 1 OTHER chat already
++    // resides on disk, keeping live VRAM KV/RECR 100% intact and aborting immediately if a
++    // new request arrives mid-save (zero extra SSD wear for single-chat sessions).
++    void maybe_presave_idle_slots() {
++        if (params_base.cache_disk_presave_ms <= 0 || !prompt_cache || prompt_cache->disk_disabled || sleeping) {
++            return;
++        }
++
++        for (const auto & slot : slots) {
++            if (slot.is_processing()) {
++                return;
++            }
++        }
++
++        const int64_t now_us       = ggml_time_us();
++        const int64_t threshold_us = static_cast<int64_t>(params_base.cache_disk_presave_ms) * 1000;
++
++        for (auto & slot : slots) {
++            if (slot.prompt.tokens.empty() || slot.t_last_used < 0) {
++                continue;
++            }
++            if (slot.t_presave_done == slot.t_last_used) {
++                continue;
++            }
++            if (now_us - slot.t_last_used < threshold_us) {
++                continue;
++            }
++            if (!prompt_cache->has_other_disk_entry(slot.prompt)) {
++                continue;
++            }
++            if (prompt_cache->has_exact_entry(slot.prompt)) {
++                slot.t_presave_done = slot.t_last_used;
++                continue;
++            }
++
++            const uint64_t seq_before = queue_tasks.urgent_task_seq();
++            if (!queue_tasks.is_running() || queue_tasks.has_pending_urgent_task()) {
++                return;
++            }
++
++            auto should_abort = [this, seq_before]() -> bool {
++                return !queue_tasks.is_running() || queue_tasks.urgent_task_seq() != seq_before;
++            };
++
++            bool aborted = false;
++            bool saved   = false;
++            queue_tasks.yield_to_queue([&]() {
++                if (should_abort()) {
++                    aborted = true;
++                    return;
++                }
++                saved = slot.prompt_presave(*prompt_cache, should_abort, &aborted);
++            });
++
++            if (saved) {
++                prompt_cache->update();
++                slot.t_presave_done = slot.t_last_used;
++            } else if (aborted) {
++                return;
++            } else {
++                slot.t_presave_done = slot.t_last_used;
++            }
++        }
++    }
++
+     // call only when the task is sure to launch on the slot
+     void update_prompt_cache(server_slot & slot, const server_task & task) {
+         SRV_TRC("%s", "updating prompt cache\n");
+@@ -3977,6 +4083,7 @@ private:
+                 SRV_TRC("%s", "all slots are idle\n");
+ 
+                 metrics_flush_idle();
++                maybe_presave_idle_slots();
+ 
+                 return; // skip further processing
+ 
+diff --git a/tools/server/server-disk-io.h b/tools/server/server-disk-io.h
+index 07b86704f..b494e353d 100644
+--- a/tools/server/server-disk-io.h
++++ b/tools/server/server-disk-io.h
+@@ -12,7 +12,9 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cerrno>
++#include <chrono>
+ #include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
+@@ -20,6 +22,7 @@
+ #include <cstring>
+ #include <deque>
+ #include <filesystem>
++#include <functional>
+ #include <mutex>
+ #include <string>
+ #include <thread>
+@@ -416,10 +419,22 @@ public:
+     disk_stream_writer(const disk_stream_writer &)             = delete;
+     disk_stream_writer & operator=(const disk_stream_writer &) = delete;
+ 
++    void set_abort_check(std::function<bool()> fn) {
++        should_abort_ = std::move(fn);
++    }
++
++    bool aborted() const {
++        return aborted_;
++    }
++
+     bool open(const std::string & final_path) {
+         if (open_) {
+             abort();
+         }
++        aborted_ = false;
++        if (check_abort()) {
++            return false;
++        }
+         final_path_ = final_path;
+         part_path_  = final_path + ".part";
+         std::error_code ec;
+@@ -455,17 +470,26 @@ public:
+     }
+ 
+     bool write(const void * data, size_t size) {
+-        if (!open_) {
++        if (!open_ || check_abort()) {
+             return false;
+         }
+         if (size == 0) {
+             return true;
+         }
+-        hash_.update(data, size);
+         const uint8_t * p = static_cast<const uint8_t *>(data);
+         while (size > 0) {
++            if (check_abort()) {
++                return false;
++            }
+             if (buf_.empty() && size >= buf_cap_) {
+-                const size_t chunk = (size / buf_cap_) * buf_cap_;
++                // When abortable, cap each flush_raw slab to <= 512 KiB so large writes poll
++                // should_abort between slabs (< 25 ms abort latency) without fragmenting small
++                // async slots (e.g. buf_cap_ == 4096) into tiny writes.
++                const size_t full_chunks = (size / buf_cap_) * buf_cap_;
++                const size_t chunk = should_abort_
++                        ? (buf_cap_ >= (512u << 10) ? (512u << 10) : std::min<size_t>(full_chunks, 512u << 10))
++                        : full_chunks;
++                hash_.update(p, chunk);
+                 if (!flush_raw(p, chunk)) {
+                     return false;
+                 }
+@@ -479,12 +503,15 @@ public:
+             }
+             const size_t avail = buf_cap_ - buf_.size();
+             const size_t take  = std::min(size, avail);
++            hash_.update(p, take);
+             buf_.insert(buf_.end(), p, p + take);
+             p += take;
+             size -= take;
+             bytes_ += take;
+-            if (buf_.size() == buf_cap_ && !flush_buf()) {
+-                return false;
++            if (buf_.size() == buf_cap_) {
++                if (check_abort() || !flush_buf()) {
++                    return false;
++                }
+             }
+         }
+         return true;
+@@ -494,7 +521,7 @@ public:
+         if (!open_) {
+             return committed_;
+         }
+-        bool ok = flush_buf();
++        bool ok = !check_abort() && flush_buf() && !check_abort();
+         std::vector<uint8_t>().swap(buf_);
+         if (use_ftp_) {
+             if (ok) {
+@@ -509,6 +536,9 @@ public:
+             fd_ = -1;
+         }
+         open_ = false;
++        if (ok && check_abort()) {
++            ok = false;
++        }
+         if (ok) {
+             std::error_code ec;
+             std::filesystem::rename(part_path_, final_path_, ec);
+@@ -567,6 +597,17 @@ private:
+         return fd_ >= 0 && server_disk_io_detail::posix_write_all(fd_, data, size);
+     }
+ 
++    bool check_abort() {
++        if (aborted_) {
++            return true;
++        }
++        if (should_abort_ && should_abort_()) {
++            aborted_ = true;
++            return true;
++        }
++        return false;
++    }
++
+     bool flush_buf() {
+         if (buf_.empty()) {
+             return true;
+@@ -576,6 +617,8 @@ private:
+         return ok;
+     }
+ 
++    std::function<bool()> should_abort_;
++    bool                 aborted_   = false;
+     std::string          final_path_;
+     std::string          part_path_;
+     size_t               buf_cap_;
+@@ -607,9 +650,25 @@ public:
+     async_disk_stream_writer(const async_disk_stream_writer &)             = delete;
+     async_disk_stream_writer & operator=(const async_disk_stream_writer &) = delete;
+ 
++    void set_abort_check(std::function<bool()> fn) {
++        should_abort_ = fn;
++        writer_.set_abort_check(std::move(fn));
++    }
++
++    bool aborted() const {
++        return aborted_.load(std::memory_order_acquire) || writer_.aborted();
++    }
++
+     bool open(const std::string & final_path) {
+         abort();
++        aborted_.store(false, std::memory_order_release);
++        if (check_abort()) {
++            return false;
++        }
+         if (!writer_.open(final_path)) {
++            if (writer_.aborted()) {
++                aborted_.store(true, std::memory_order_release);
++            }
+             return false;
+         }
+         bytes_       = 0;
+@@ -645,25 +704,31 @@ public:
+     }
+ 
+     bool write(const void * data, size_t size) {
+-        if (!open_ || finishing_) {
++        if (!open_ || finishing_ || check_abort()) {
+             return false;
+         }
+         if (size == 0) {
+             return true;
+         }
+-        hash_.update(data, size);
+-        bytes_ += size;
+ 
+         if (sync_mode_) {
+             if (!writer_.write(data, size)) {
++                if (writer_.aborted()) {
++                    aborted_.store(true, std::memory_order_release);
++                }
+                 failed_ = true;
+                 return false;
+             }
++            hash_.update(data, size);
++            bytes_ += size;
+             return true;
+         }
+ 
+         const uint8_t * p = static_cast<const uint8_t *>(data);
+         while (size > 0) {
++            if (check_abort()) {
++                return false;
++            }
+             if (active_slot_ < 0) {
+                 if (!acquire_free_slot()) {
+                     return false;
+@@ -672,10 +737,12 @@ public:
+             Slot & s = slots_[active_slot_];
+             const size_t avail = slot_cap_ - s.len;
+             const size_t take  = std::min(size, avail);
++            hash_.update(p, take);
+             std::memcpy(s.data.data() + s.len, p, take);
+-            s.len += take;
+-            p     += take;
+-            size  -= take;
++            s.len  += take;
++            bytes_ += take;
++            p      += take;
++            size   -= take;
+             if (s.len == slot_cap_) {
+                 submit_active_slot();
+             }
+@@ -782,12 +849,37 @@ private:
+         bool                 ready = false;
+     };
+ 
++    bool check_abort() {
++        if (aborted_.load(std::memory_order_acquire)) {
++            return true;
++        }
++        if (should_abort_ && should_abort_()) {
++            aborted_.store(true, std::memory_order_release);
++            return true;
++        }
++        return false;
++    }
++
+     bool acquire_free_slot() {
+         std::unique_lock<std::mutex> lock(mu_);
+-        cv_.wait(lock, [&]() {
+-            return !slots_[prod_idx_].ready || failed_ || abort_req_;
+-        });
+-        if (failed_ || abort_req_) {
++        if (should_abort_) {
++            while (slots_[prod_idx_].ready && !failed_ && !abort_req_) {
++                if (check_abort()) {
++                    abort_req_ = true;
++                    failed_    = true;
++                    cv_.notify_all();
++                    return false;
++                }
++                cv_.wait_for(lock, std::chrono::milliseconds(5), [&]() {
++                    return !slots_[prod_idx_].ready || failed_ || abort_req_;
++                });
++            }
++        } else {
++            cv_.wait(lock, [&]() {
++                return !slots_[prod_idx_].ready || failed_ || abort_req_;
++            });
++        }
++        if (failed_ || abort_req_ || check_abort()) {
+             return false;
+         }
+         active_slot_             = prod_idx_;
+@@ -832,11 +924,21 @@ private:
+                 cv_.notify_all();
+                 return;
+             }
++            if (check_abort()) {
++                writer_.abort();
++                std::lock_guard<std::mutex> lock(mu_);
++                failed_ = true;
++                cv_.notify_all();
++                return;
++            }
+             if (do_finish) {
+                 if (ok) {
+                     ok = writer_.finish();
+                 }
+                 if (!ok) {
++                    if (writer_.aborted()) {
++                        aborted_.store(true, std::memory_order_release);
++                    }
+                     writer_.abort();
+                 }
+                 std::lock_guard<std::mutex> lock(mu_);
+@@ -849,6 +951,9 @@ private:
+             }
+             if (ok && slots_[idx].len > 0) {
+                 ok = writer_.write(slots_[idx].data.data(), slots_[idx].len);
++                if (!ok && writer_.aborted()) {
++                    aborted_.store(true, std::memory_order_release);
++                }
+             }
+             {
+                 std::lock_guard<std::mutex> lock(mu_);
+@@ -875,6 +980,8 @@ private:
+         }
+     }
+ 
++    std::function<bool()>   should_abort_;
++    std::atomic<bool>       aborted_{ false };
+     size_t                  slot_cap_;
+     disk_stream_writer      writer_;
+     Slot                    slots_[kSlots];
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 75daebb0d..e3e73db01 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -25,6 +25,10 @@ static bool task_resets_idle_timer(server_task_type type) {
+     return type != SERVER_TASK_TYPE_METRICS;
+ }
+ 
++static bool task_aborts_presave(server_task_type type) {
++    return type != SERVER_TASK_TYPE_METRICS && type != SERVER_TASK_TYPE_SLOT_GET;
++}
++
+ int server_queue::post(server_task && task, bool front) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     GGML_ASSERT(task.id != -1);
+@@ -34,6 +38,7 @@ int server_queue::post(server_task && task, bool front) {
+     }
+     const int  task_id     = task.id;
+     const bool reset_timer = task_resets_idle_timer(task.type);
++    const bool is_urgent   = task_aborts_presave(task.type);
+     QUE_DBG("new task, id = %d, front = %d\n", task_id, front);
+     if (front) {
+         queue_tasks.push_front(std::move(task));
+@@ -43,6 +48,9 @@ int server_queue::post(server_task && task, bool front) {
+     if (reset_timer) {
+         time_last_task = ggml_time_ms();
+     }
++    if (is_urgent) {
++        urgent_task_seq_.fetch_add(1, std::memory_order_release);
++    }
+     condition_tasks.notify_one();
+     return task_id;
+ }
+@@ -50,6 +58,7 @@ int server_queue::post(server_task && task, bool front) {
+ int server_queue::post(std::vector<server_task> && tasks, bool front) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     bool reset_timer = false;
++    bool is_urgent   = false;
+     for (auto & task : tasks) {
+         if (task.id == -1) {
+             task.id = id++;
+@@ -59,6 +68,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
+             cleanup_pending_task(task.id_target);
+         }
+         reset_timer |= task_resets_idle_timer(task.type);
++        is_urgent   |= task_aborts_presave(task.type);
+         QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
+         if (front) {
+             queue_tasks.push_front(std::move(task));
+@@ -69,6 +79,9 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
+     if (reset_timer) {
+         time_last_task = ggml_time_ms();
+     }
++    if (is_urgent) {
++        urgent_task_seq_.fetch_add(1, std::memory_order_release);
++    }
+     condition_tasks.notify_one();
+     return 0;
+ }
+@@ -137,9 +150,29 @@ void server_queue::release_inflight() {
+ void server_queue::terminate() {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     running = false;
++    running_atomic_.store(false, std::memory_order_release);
++    urgent_task_seq_.fetch_add(1, std::memory_order_release);
+     condition_tasks.notify_all();
+ }
+ 
++bool server_queue::has_pending_urgent_task() {
++    std::unique_lock<std::mutex> lock(mutex_tasks);
++    if (!running) {
++        return true;
++    }
++    for (const auto & t : queue_tasks) {
++        if (task_aborts_presave(t.type)) {
++            return true;
++        }
++    }
++    for (const auto & t : queue_tasks_unhandled) {
++        if (task_aborts_presave(t.type)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ bool server_queue::process_new_tasks(bool is_yielding) {
+     while (true) {
+         std::unique_lock<std::mutex> lock(mutex_tasks);
+@@ -282,6 +315,7 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
+ 
+ void server_queue::start_loop(int64_t idle_sleep_ms) {
+     running = true;
++    running_atomic_.store(true, std::memory_order_release);
+     time_last_task = ggml_time_ms();
+ 
+     // spawn the worker thread used by yield_to_queue()
+@@ -355,18 +389,26 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
+                 condition_tasks.notify_all(); // notify wait_until_no_sleep()
+                 break; // process new tasks
+             } else {
+-                // wait for new tasks or timeout for checking sleeping condition
+-                bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
++                // wait for new tasks or timeout for checking sleeping / idle pre-save condition
++                const auto wait_time = callback_idle
++                    ? std::chrono::milliseconds(idle_poll_ms_)
++                    : std::chrono::duration_cast<std::chrono::milliseconds>(max_wait_time);
++                bool res = condition_tasks.wait_for(lock, wait_time, [&]{
+                     return (!queue_tasks.empty() || !running);
+                 });
+                 if (res) {
+                     break; // new task arrived or terminate
+                 }
++                if (callback_idle && !sleeping && running && queue_tasks.empty()) {
++                    lock.unlock();
++                    callback_idle();
++                }
+                 // otherwise, loop again to check sleeping condition
+             }
+         }
+     }
+ 
++    running_atomic_.store(false, std::memory_order_release);
+     worker_stop();
+ }
+ 
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+index f9d66be64..3c780ed9f 100644
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -2,6 +2,7 @@
+ 
+ #include "server-task.h"
+ 
++#include <atomic>
+ #include <condition_variable>
+ #include <deque>
+ #include <exception>
+@@ -42,9 +43,15 @@ private:
+     };
+     worker_t worker;
+ 
++    // lock-free wakeup/abort signals for idle pre-save
++    std::atomic<uint64_t> urgent_task_seq_{ 0 };
++    std::atomic<bool>     running_atomic_ { false };
++    int64_t               idle_poll_ms_   = 1000;
++
+     // callback functions
+     std::function<bool(server_task &&, bool)> callback_new_task;
+     std::function<void(void)>                 callback_update_slots;
++    std::function<void(void)>                 callback_idle;
+     std::vector<std::function<void(bool)>>    callback_sleeping_state;
+ 
+ public:
+@@ -82,6 +89,19 @@ public:
+     // end the start_loop routine
+     void terminate();
+ 
++    // Monotonically incremented whenever a non-readonly task (anything other than
++    // METRICS / SLOT_GET) is posted or the queue terminates. Lock-free so idle
++    // pre-save writers can poll between slabs (< 50 ms abort latency).
++    uint64_t urgent_task_seq() const {
++        return urgent_task_seq_.load(std::memory_order_acquire);
++    }
++
++    bool is_running() const {
++        return running_atomic_.load(std::memory_order_acquire);
++    }
++
++    bool has_pending_urgent_task();
++
+     /**
+      * Main loop consists of these steps:
+      * - Wait until a new task arrives
+@@ -132,6 +152,12 @@ public:
+         callback_update_slots = std::move(callback);
+     }
+ 
++    // Register an optional callback invoked on the start_loop() thread while idle
++    void on_idle(std::function<void(void)> callback, int64_t poll_ms = 250) {
++        callback_idle = std::move(callback);
++        idle_poll_ms_ = std::max<int64_t>(25, std::min<int64_t>(1000, poll_ms));
++    }
++
+     // Register callback for sleeping state change; multiple callbacks are allowed
+     // for example: register order cb0, cb1, cb2
+     // entering sleep: queue.sleeping = true --> cb0(true) --> cb1(true) --> cb2(true)
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 439f323e8..2d2d8b17f 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -204,10 +204,12 @@ incr_load_plan plan_incremental_load(
+ 
+ template <typename WriterT>
+ struct park_tensor_write_ctx {
+-    WriterT *            writer    = nullptr;
+-    std::vector<uint8_t> staging;
+-    size_t               bytes_fed = 0;
+-    bool                 ok        = true;
++    WriterT *                     writer       = nullptr;
++    const std::function<bool()> * should_abort = nullptr;
++    std::vector<uint8_t>          staging;
++    size_t                        bytes_fed    = 0;
++    bool                          ok           = true;
++    bool                          aborted      = false;
+ };
+ 
+ template <typename WriterT>
+@@ -216,20 +218,29 @@ bool park_tensor_write_cb(void * user_data, struct ggml_tensor * tensor, size_t
+     if (!ctx->ok || size == 0) {
+         return ctx->ok;
+     }
++    if (ctx->should_abort && *ctx->should_abort && (*ctx->should_abort)()) {
++        ctx->ok      = false;
++        ctx->aborted = true;
++        return false;
++    }
+     // Only read directly through host_ptr when backing memory is CPU-cached;
+     // uncached write-combined VRAM (e.g. PS5 RADV) crawls on CPU reads (~25 MB/s),
+     // so fall back to transfer_queue DMA via ggml_backend_tensor_get.
+     if (const void * host_ptr = ggml_backend_tensor_host_ptr(tensor)) {
+         if (ggml_backend_tensor_host_ptr_is_cached(tensor)) {
+             if (!ctx->writer->write(static_cast<const uint8_t *>(host_ptr) + offset, size)) {
+-                ctx->ok = false;
++                ctx->ok      = false;
++                ctx->aborted = ctx->writer->aborted();
+                 return false;
+             }
+             ctx->bytes_fed += size;
+             return true;
+         }
+     }
+-    const size_t need = std::min(size, kIncrGpuTransferCap);
++    const size_t cap = (ctx->should_abort && *ctx->should_abort)
++            ? std::min<size_t>(kIncrGpuTransferCap, 512u << 10)
++            : kIncrGpuTransferCap;
++    const size_t need = std::min(size, cap);
+     if (ctx->staging.size() < need) {
+         try {
+             ctx->staging.resize(need);
+@@ -240,10 +251,16 @@ bool park_tensor_write_cb(void * user_data, struct ggml_tensor * tensor, size_t
+     }
+     size_t done = 0;
+     while (done < size) {
+-        const size_t n = std::min(kIncrGpuTransferCap, size - done);
++        if (ctx->should_abort && *ctx->should_abort && (*ctx->should_abort)()) {
++            ctx->ok      = false;
++            ctx->aborted = true;
++            return false;
++        }
++        const size_t n = std::min(cap, size - done);
+         ggml_backend_tensor_get(tensor, ctx->staging.data(), offset + done, n);
+         if (!ctx->writer->write(ctx->staging.data(), n)) {
+-            ctx->ok = false;
++            ctx->ok      = false;
++            ctx->aborted = ctx->writer->aborted();
+             return false;
+         }
+         done           += n;
+@@ -323,8 +340,19 @@ bool write_park_part_file(
+         std::vector<uint8_t> & meta_out,
+         uint64_t * out_hash,
+         size_t * out_bytes,
+-        bool async_finish) {
++        bool async_finish,
++        const std::function<bool()> & should_abort = {},
++        bool * out_aborted = nullptr) {
++    if (out_aborted) {
++        *out_aborted = false;
++    }
++    if (should_abort) {
++        writer.set_abort_check(should_abort);
++    }
+     if (!writer.open(path)) {
++        if (out_aborted && writer.aborted()) {
++            *out_aborted = true;
++        }
+         return false;
+     }
+     disk_part_header hdr;
+@@ -335,6 +363,7 @@ bool write_park_part_file(
+     hdr.payload_size = expected_tensor_bytes;
+ 
+     bool ok = writer.write(&hdr, sizeof(hdr));
++    bool was_aborted = writer.aborted();
+     if (ok) {
+         try {
+             meta_out.assign(expected_meta_size, 0);
+@@ -344,20 +373,24 @@ bool write_park_part_file(
+     }
+     if (ok) {
+         park_tensor_write_ctx<WriterT> wctx;
+-        wctx.writer = &writer;
++        wctx.writer       = &writer;
++        wctx.should_abort = should_abort ? &should_abort : nullptr;
+         const size_t n_meta = llama_state_seq_park_get(
+                 ctx_tgt, id_slot, part, base_pos,
+                 meta_out.data(), meta_out.size(),
+                 park_tensor_write_cb<WriterT>, &wctx, nullptr);
+-        ok = wctx.ok && n_meta == expected_meta_size && wctx.bytes_fed == expected_tensor_bytes;
++        was_aborted = was_aborted || wctx.aborted || writer.aborted();
++        ok = wctx.ok && !was_aborted && n_meta == expected_meta_size && wctx.bytes_fed == expected_tensor_bytes;
+     }
+     if (ok && expected_meta_size > 0) {
+         ok = writer.write(meta_out.data(), meta_out.size());
++        was_aborted = was_aborted || writer.aborted();
+     }
+     uint64_t payload_hash = 0;
+     if (ok) {
+         payload_hash = writer.checksum();
+         ok = writer.write(&payload_hash, sizeof(payload_hash));
++        was_aborted = was_aborted || writer.aborted();
+     }
+     if (ok) {
+         if constexpr (std::is_same_v<WriterT, async_disk_stream_writer>) {
+@@ -366,10 +399,14 @@ bool write_park_part_file(
+             (void) async_finish;
+             ok = writer.finish();
+         }
++        was_aborted = was_aborted || writer.aborted();
+     }
+     if (!ok) {
+         writer.abort();
+         meta_out.clear();
++        if (out_aborted) {
++            *out_aborted = was_aborted || (should_abort && should_abort());
++        }
+         return false;
+     }
+     if (out_hash) {
+@@ -387,10 +424,21 @@ bool write_recr_ckpt_part_file(
+         int channel,
+         size_t * out_bytes,
+         uint64_t * out_file_hash,
+-        uint64_t * out_raw_hash) {
++        uint64_t * out_raw_hash,
++        const std::function<bool()> & should_abort = {},
++        bool * out_aborted = nullptr) {
++    if (out_aborted) {
++        *out_aborted = false;
++    }
+     const size_t est = sizeof(disk_part_header) + ckpt.data_tgt.size() + sizeof(uint64_t);
+     disk_stream_writer writer(std::max<size_t>(4096, std::min<size_t>(kDiskWriterBufSize, est)), channel);
++    if (should_abort) {
++        writer.set_abort_check(should_abort);
++    }
+     if (!writer.open(path)) {
++        if (out_aborted && writer.aborted()) {
++            *out_aborted = true;
++        }
+         return false;
+     }
+     disk_part_header hdr;
+@@ -405,6 +453,9 @@ bool write_recr_ckpt_part_file(
+     const uint64_t payload_hash = ok ? writer.checksum() : 0;
+     ok = ok && writer.write(&payload_hash, sizeof(payload_hash)) && writer.finish();
+     if (!ok) {
++        if (out_aborted) {
++            *out_aborted = writer.aborted() || (should_abort && should_abort());
++        }
+         writer.abort();
+         return false;
+     }
+@@ -560,6 +611,7 @@ size_t estimate_checkpoints_bytes(const std::list<std::shared_ptr<const common_p
+ 
+ } // namespace
+ 
++
+ server_prompt_cache::server_prompt_cache(
+         int32_t limit_size_mib, size_t limit_tokens,
+         std::string disk_dir, int32_t limit_disk_mib) {
+@@ -678,6 +730,38 @@ size_t server_prompt_cache::n_tokens() const {
+     return res;
+ }
+ 
++bool server_prompt_cache::has_exact_entry(const server_prompt & prompt) const {
++    if (prompt.tokens.empty()) {
++        return false;
++    }
++    for (const auto & st : states) {
++        const int cur_lcp_len = st.prompt.tokens.get_common_prefix(prompt.tokens);
++        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(st.prompt.lora, prompt.lora)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool server_prompt_cache::has_other_disk_entry(const server_prompt & prompt) const {
++    if (disk_disabled || prompt.tokens.empty()) {
++        return false;
++    }
++    for (const auto & st : states) {
++        if (!st.on_disk()) {
++            continue;
++        }
++        if (!are_lora_equal(st.prompt.lora, prompt.lora)) {
++            return true;
++        }
++        const size_t lcp = st.prompt.tokens.get_common_prefix(prompt.tokens);
++        if (lcp < prompt.tokens.size() && lcp < st.prompt.tokens.size()) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ void server_prompt_cache::remove_disk_file(server_prompt_cache_state & state) {
+     if (!state.disk_path.empty()) {
+         std::remove(state.disk_path.c_str());
+@@ -856,9 +940,20 @@ bool server_prompt_cache::write_checkpoints_file(
+         const std::list<std::shared_ptr<const common_prompt_checkpoint>> & ckpts,
+         size_t * out_bytes,
+         uint64_t * out_hash,
+-        int channel) {
++        int channel,
++        const std::function<bool()> & should_abort,
++        bool * out_aborted) {
++    if (out_aborted) {
++        *out_aborted = false;
++    }
+     disk_stream_writer writer(kDiskWriterBufSize, channel);
++    if (should_abort) {
++        writer.set_abort_check(should_abort);
++    }
+     if (!writer.open(path)) {
++        if (out_aborted && writer.aborted()) {
++            *out_aborted = true;
++        }
+         return false;
+     }
+     uint32_t count = 0;
+@@ -895,9 +990,12 @@ bool server_prompt_cache::write_checkpoints_file(
+           && (sz_dft == 0 || writer.write(ckpt->data_dft.data(), sz_dft))
+           && (sz_spec == 0 || writer.write(ckpt->data_spec.data(), sz_spec));
+     }
+-    const uint64_t payload_hash = writer.checksum();
++    const uint64_t payload_hash = ok ? writer.checksum() : 0;
+     ok = ok && writer.write(&payload_hash, sizeof(payload_hash)) && writer.finish();
+     if (!ok) {
++        if (out_aborted) {
++            *out_aborted = writer.aborted() || (should_abort && should_abort());
++        }
+         writer.abort();
+         return false;
+     }
+@@ -1282,7 +1380,20 @@ bool server_prompt_cache::can_use_incremental_disk(
+ bool server_prompt_cache::save_incremental(
+         const server_prompt & prompt,
+         llama_context * ctx_tgt,
+-        int32_t id_slot) {
++        int32_t id_slot,
++        const std::function<bool()> & should_abort,
++        bool preserve_slot_lineage,
++        bool * out_aborted) {
++    if (out_aborted) {
++        *out_aborted = false;
++    }
++    if (should_abort && should_abort()) {
++        if (out_aborted) {
++            *out_aborted = true;
++        }
++        return false;
++    }
++    const bool defer_mutations = preserve_slot_lineage || static_cast<bool>(should_abort);
+     const auto t_save_start = std::chrono::steady_clock::now();
+ 
+     for (auto it = states.begin(); it != states.end(); ++it) {
+@@ -1383,9 +1494,12 @@ bool server_prompt_cache::save_incremental(
+         kept_segs.resize(kIncrMaxAttnSegs / 2);
+     }
+ 
+-    // Release active_slots[id_slot] now (kept_segs / cand_ckpts retain shared_ptrs to reused files;
+-    // any diverged suffix segments drop refcount to 0 immediately so disk budget is reclaimed).
+-    release_slot_lineage(id_slot, /*defer=*/false);
++    // Release active_slots[id_slot] now on normal saves (kept_segs / cand_ckpts retain shared_ptrs
++    // to reused files; any diverged suffix segments drop refcount to 0 immediately so disk budget is
++    // reclaimed). During abortable pre-save, defer mutation until the write commits.
++    if (!defer_mutations) {
++        release_slot_lineage(id_slot, /*defer=*/false);
++    }
+ 
+     const llama_pos base_pos = kept_segs.empty() ? 0 : kept_segs.back().kv_end;
+     const bool need_attn = has_attn && base_pos < n_kv;
+@@ -1519,23 +1633,54 @@ bool server_prompt_cache::save_incremental(
+         return false;
+     }
+ 
+-    // Remove superseded prefix entries in states (kept_segs / reused ckpts stay alive via shared_ptr).
+-    for (auto it = states.begin(); it != states.end();) {
+-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+-            remove_disk_file(*it);
+-            it = states.erase(it);
+-        } else {
+-            ++it;
++    if (!defer_mutations) {
++        // Remove superseded prefix entries in states (kept_segs / reused ckpts stay alive via shared_ptr).
++        for (auto it = states.begin(); it != states.end();) {
++            const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
++            if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++                remove_disk_file(*it);
++                it = states.erase(it);
++            } else {
++                ++it;
++            }
+         }
+-    }
+ 
+-    // Enforce --cache-disk-mib strictly (accounting for kept + newly written bytes).
+-    evict_disk_for(entry_total_est, /*protected_slot=*/id_slot);
+-    if (limit_disk_size > 0 && disk_size() + entry_total_est > limit_disk_size) {
+-        return false;
++        // Enforce --cache-disk-mib strictly (accounting for kept + newly written bytes).
++        evict_disk_for(entry_total_est, /*protected_slot=*/id_slot);
++        if (limit_disk_size > 0 && disk_size() + entry_total_est > limit_disk_size) {
++            return false;
++        }
++        if (!ensure_disk_free_space(new_total_est, /*protected_slot=*/id_slot)) {
++            return false;
++        }
++    } else {
++        // Non-destructive abortable pre-save: never evict or delete existing cache entries
++        // before the new files commit. Account for superseded recr_tail bytes that will be
++        // freed on commit, and skip cleanly if the new entry would still overflow budget.
++        size_t superseded_free = 0;
++        for (const auto & st : states) {
++            const int len = st.prompt.tokens.get_common_prefix(prompt.tokens);
++            if (len == (int) st.prompt.tokens.size() && are_lora_equal(st.prompt.lora, prompt.lora)) {
++                if (st.disk_is_incremental && st.disk_recr_tail.file) {
++                    superseded_free += st.disk_recr_tail.file->bytes;
++                } else if (!st.disk_is_incremental && st.on_disk()) {
++                    superseded_free += st.disk_size();
++                }
++            }
++        }
++        const size_t cur_disk = disk_size();
++        const size_t eff_disk = cur_disk > superseded_free ? cur_disk - superseded_free : 0;
++        if (limit_disk_size > 0 && eff_disk + new_total_est > limit_disk_size) {
++            return false;
++        }
++        if (!ensure_disk_free_space(new_total_est, /*protected_slot=*/id_slot)) {
++            return false;
++        }
+     }
+-    if (!ensure_disk_free_space(new_total_est, /*protected_slot=*/id_slot)) {
++    if (should_abort && should_abort()) {
++        if (out_aborted) {
++            *out_aborted = true;
++        }
+         return false;
+     }
+ 
+@@ -1576,24 +1721,38 @@ bool server_prompt_cache::save_incremental(
+     bool attn_ok = !need_attn;
+     bool recr_ok = !need_recr;
+     bool chk_ok  = true;
++    std::atomic<bool> any_aborted{ false };
+ 
+     if (!ckpt_jobs.empty()) {
+         // Branch A: ch1 writes new recr_ckpt(s) from RAM while ch0 streams GPU ATTN + RECR.
+         bool chk_sync_fallback = false;
+         std::thread chk_thread;
+         auto run_chk_jobs = [&]() {
+-            bool all_ok = true;
+-            for (size_t j = 0; j < ckpt_jobs.size(); ++j) {
+-                auto & r = ckpt_results[j];
+-                r.ok = write_recr_ckpt_part_file(
+-                        ckpt_jobs[j].path, *ckpt_jobs[j].ckpt, /*channel=*/1,
+-                        &r.bytes, &r.file_hash, &r.raw_hash);
+-                if (!r.ok) {
+-                    all_ok = false;
+-                    break;
++            try {
++                bool all_ok = true;
++                for (size_t j = 0; j < ckpt_jobs.size(); ++j) {
++                    if (should_abort && should_abort()) {
++                        any_aborted.store(true, std::memory_order_release);
++                        all_ok = false;
++                        break;
++                    }
++                    auto & r = ckpt_results[j];
++                    bool job_aborted = false;
++                    r.ok = write_recr_ckpt_part_file(
++                            ckpt_jobs[j].path, *ckpt_jobs[j].ckpt, /*channel=*/1,
++                            &r.bytes, &r.file_hash, &r.raw_hash, should_abort, &job_aborted);
++                    if (job_aborted) {
++                        any_aborted.store(true, std::memory_order_release);
++                    }
++                    if (!r.ok) {
++                        all_ok = false;
++                        break;
++                    }
+                 }
++                chk_ok = all_ok;
++            } catch (...) {
++                chk_ok = false;
+             }
+-            chk_ok = all_ok;
+         };
+         try {
+             chk_thread = std::thread(run_chk_jobs);
+@@ -1603,20 +1762,28 @@ bool server_prompt_cache::save_incremental(
+         {
+             thread_join_guard guard{ chk_thread };
+             if (need_attn) {
++                bool part_aborted = false;
+                 disk_stream_writer w(std::max<size_t>(4096, std::min<size_t>(kDiskWriterBufSize, new_attn_est)), /*channel=*/0);
+                 attn_ok = write_park_part_file(
+                         w, attn_path, ctx_tgt, id_slot, LLAMA_STATE_PARK_ATTN, base_pos,
+                         DISK_PART_ATTN, base_pos, n_kv - 1,
+                         kv_meta_size, kv_tensor_bytes,
+-                        attn_meta, &attn_hash, &attn_bytes, false);
++                        attn_meta, &attn_hash, &attn_bytes, false, should_abort, &part_aborted);
++                if (part_aborted) {
++                    any_aborted.store(true, std::memory_order_release);
++                }
+             }
+             if (attn_ok && need_recr) {
++                bool part_aborted = false;
+                 disk_stream_writer w(std::max<size_t>(4096, std::min<size_t>(kDiskWriterBufSize, new_recr_est)), /*channel=*/0);
+                 recr_ok = write_park_part_file(
+                         w, recr_path, ctx_tgt, id_slot, LLAMA_STATE_PARK_RECR, 0,
+                         DISK_PART_RECR_TAIL, rs_pos_min, rs_pos_max,
+                         rs_meta_size, rs_tensor_bytes,
+-                        recr_meta, &recr_hash, &recr_bytes, false);
++                        recr_meta, &recr_hash, &recr_bytes, false, should_abort, &part_aborted);
++                if (part_aborted) {
++                    any_aborted.store(true, std::memory_order_release);
++                }
+             }
+         }
+         if (attn_ok && recr_ok && chk_sync_fallback) {
+@@ -1626,19 +1793,36 @@ bool server_prompt_cache::save_incremental(
+         // Branch B: ch0 async writer flushes attn_delta while ch1 streams recr_tail in parallel.
+         const size_t aw_slot = std::max<size_t>(4096, std::min<size_t>(kIncrWriterSlotCap, new_attn_est));
+         async_disk_stream_writer aw(aw_slot, /*channel=*/0, /*writer_buf_cap=*/4096);
++        bool attn_aborted = false;
+         attn_ok = write_park_part_file(
+                 aw, attn_path, ctx_tgt, id_slot, LLAMA_STATE_PARK_ATTN, base_pos,
+                 DISK_PART_ATTN, base_pos, n_kv - 1,
+                 kv_meta_size, kv_tensor_bytes,
+-                attn_meta, &attn_hash, &attn_bytes, /*async_finish=*/true);
++                attn_meta, &attn_hash, &attn_bytes, /*async_finish=*/true, should_abort, &attn_aborted);
++        if (attn_aborted) {
++            any_aborted.store(true, std::memory_order_release);
++        }
+         if (attn_ok) {
++            bool recr_aborted = false;
+             disk_stream_writer rw(std::max<size_t>(4096, std::min<size_t>(kDiskWriterBufSize, new_recr_est)), /*channel=*/1);
+             recr_ok = write_park_part_file(
+                     rw, recr_path, ctx_tgt, id_slot, LLAMA_STATE_PARK_RECR, 0,
+                     DISK_PART_RECR_TAIL, rs_pos_min, rs_pos_max,
+                     rs_meta_size, rs_tensor_bytes,
+-                    recr_meta, &recr_hash, &recr_bytes, false);
+-            if (!aw.wait_finish()) {
++                    recr_meta, &recr_hash, &recr_bytes, false, should_abort, &recr_aborted);
++            if (recr_aborted) {
++                any_aborted.store(true, std::memory_order_release);
++            }
++            if (!recr_ok || (should_abort && should_abort())) {
++                if (should_abort && should_abort()) {
++                    any_aborted.store(true, std::memory_order_release);
++                }
++                aw.abort();
++                attn_ok = false;
++            } else if (!aw.wait_finish()) {
++                if (aw.aborted()) {
++                    any_aborted.store(true, std::memory_order_release);
++                }
+                 attn_ok = false;
+             }
+         } else {
+@@ -1647,35 +1831,57 @@ bool server_prompt_cache::save_incremental(
+     } else {
+         // Branch C: single file on ch0.
+         if (need_attn) {
++            bool part_aborted = false;
+             disk_stream_writer w(std::max<size_t>(4096, std::min<size_t>(kDiskWriterBufSize, new_attn_est)), /*channel=*/0);
+             attn_ok = write_park_part_file(
+                     w, attn_path, ctx_tgt, id_slot, LLAMA_STATE_PARK_ATTN, base_pos,
+                     DISK_PART_ATTN, base_pos, n_kv - 1,
+                     kv_meta_size, kv_tensor_bytes,
+-                    attn_meta, &attn_hash, &attn_bytes, false);
++                    attn_meta, &attn_hash, &attn_bytes, false, should_abort, &part_aborted);
++            if (part_aborted) {
++                any_aborted.store(true, std::memory_order_release);
++            }
+         }
+-        if (need_recr) {
++        if (need_recr && !(should_abort && should_abort())) {
++            bool part_aborted = false;
+             disk_stream_writer w(std::max<size_t>(4096, std::min<size_t>(kDiskWriterBufSize, new_recr_est)), /*channel=*/0);
+             recr_ok = write_park_part_file(
+                     w, recr_path, ctx_tgt, id_slot, LLAMA_STATE_PARK_RECR, 0,
+                     DISK_PART_RECR_TAIL, rs_pos_min, rs_pos_max,
+                     rs_meta_size, rs_tensor_bytes,
+-                    recr_meta, &recr_hash, &recr_bytes, false);
++                    recr_meta, &recr_hash, &recr_bytes, false, should_abort, &part_aborted);
++            if (part_aborted) {
++                any_aborted.store(true, std::memory_order_release);
++            }
++        } else if (need_recr) {
++            any_aborted.store(true, std::memory_order_release);
++            recr_ok = false;
+         }
+     }
+ 
+-    if (!attn_ok || !recr_ok || !chk_ok) {
++    const bool aborted_now = any_aborted.load(std::memory_order_acquire) || (should_abort && should_abort());
++    if (aborted_now || !attn_ok || !recr_ok || !chk_ok) {
+         if (!attn_path.empty()) {
+             std::remove(attn_path.c_str());
++            std::remove((attn_path + ".part").c_str());
+         }
+         if (!recr_path.empty()) {
+             std::remove(recr_path.c_str());
++            std::remove((recr_path + ".part").c_str());
+         }
+         for (const auto & job : ckpt_jobs) {
+             std::remove(job.path.c_str());
++            std::remove((job.path + ".part").c_str());
++        }
++        if (out_aborted) {
++            *out_aborted = aborted_now;
++        }
++        if (aborted_now) {
++            SRV_TRC("%s", "prompt-cache: incremental pre-save aborted cleanly\n");
++        } else {
++            SRV_WRN("prompt-cache: incremental disk save failed (attn=%d recr=%d chk=%d)\n",
++                    attn_ok ? 1 : 0, recr_ok ? 1 : 0, chk_ok ? 1 : 0);
+         }
+-        SRV_WRN("prompt-cache: incremental disk save failed (attn=%d recr=%d chk=%d)\n",
+-                attn_ok ? 1 : 0, recr_ok ? 1 : 0, chk_ok ? 1 : 0);
+         maybe_ps5lm_heap_trim();
+         return false;
+     }
+@@ -1710,6 +1916,19 @@ bool server_prompt_cache::save_incremental(
+         wrote_chk_bytes += ckpt_results[j].bytes;
+     }
+ 
++    if (defer_mutations) {
++        // Remove superseded prefix entries only after the new files committed cleanly.
++        for (auto it = states.begin(); it != states.end();) {
++            const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
++            if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++                remove_disk_file(*it);
++                it = states.erase(it);
++            } else {
++                ++it;
++            }
++        }
++    }
++
+     const size_t reused_segs = need_attn ? kept_segs.size() - 1 : kept_segs.size();
+     server_prompt_cache_state st;
+     st.prompt = {
+@@ -1723,7 +1942,23 @@ bool server_prompt_cache::save_incremental(
+     st.disk_attn_segs      = std::move(kept_segs);
+     st.disk_recr_tail      = std::move(recr_tail);
+     st.disk_recr_ckpts     = std::move(final_ckpts);
++    if (preserve_slot_lineage) {
++        // Keep slot lineage synchronized with the pre-saved segments (sharing disk_file_refs)
++        // so follow-up growth or rewinds on this live slot reuse the pre-saved segments.
++        slot_disk_lineage lin;
++        lin.tokens     = tokens;
++        lin.lora       = prompt.lora;
++        lin.attn_segs  = st.disk_attn_segs;
++        lin.recr_ckpts = st.disk_recr_ckpts;
++        release_slot_lineage(id_slot, /*defer=*/true);
++        active_slots[id_slot] = std::move(lin);
++    } else if (defer_mutations) {
++        release_slot_lineage(id_slot, /*defer=*/true);
++    }
+     states.push_back(std::move(st));
++    if (defer_mutations && limit_disk_size > 0) {
++        evict_disk_for(0, /*protected_slot=*/id_slot);
++    }
+ 
+     const double save_s      = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_save_start).count();
+     const size_t wrote_total = attn_bytes + recr_bytes + wrote_chk_bytes;
+@@ -1977,7 +2212,23 @@ bool server_prompt_cache::load_incremental(
+     return true;
+ }
+ 
+-bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
++bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
++                               const std::function<bool()> & should_abort, bool preserve_slot_lineage,
++                               bool * out_aborted) {
++    if (out_aborted) {
++        *out_aborted = false;
++    }
++    if (should_abort && should_abort()) {
++        if (out_aborted) {
++            *out_aborted = true;
++        }
++        return false;
++    }
++    if (has_exact_entry(prompt)) {
++        SRV_TRC("%s", " - prompt is already in the cache, skipping (0 ms)\n");
++        return false;
++    }
++
+     const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
+     const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+     const size_t cur_size     = cur_size_tgt + cur_size_dft;
+@@ -1999,7 +2250,7 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+     }
+ 
+     if (can_use_incremental_disk(prompt, ctx_tgt, ctx_dft, id_slot)) {
+-        return save_incremental(prompt, ctx_tgt, id_slot);
++        return save_incremental(prompt, ctx_tgt, id_slot, should_abort, preserve_slot_lineage, out_aborted);
+     }
+ 
+     const size_t ckpts_est = estimate_checkpoints_bytes(prompt.checkpoints);
+@@ -2008,26 +2259,43 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+         return false;
+     }
+ 
+-    for (auto it = states.begin(); it != states.end(); ++it) {
+-        const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+-            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+-            return false;
++    const bool defer_mutations = preserve_slot_lineage || static_cast<bool>(should_abort);
++    if (!defer_mutations) {
++        for (auto it = states.begin(); it != states.end();) {
++            const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
++            if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++                remove_disk_file(*it);
++                it = states.erase(it);
++            } else {
++                ++it;
++            }
+         }
+-    }
+ 
+-    for (auto it = states.begin(); it != states.end();) {
+-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+-            remove_disk_file(*it);
+-            it = states.erase(it);
+-        } else {
+-            ++it;
++        evict_disk_for(total_est);
++        if (!ensure_disk_free_space(total_est)) {
++            return false;
++        }
++    } else {
++        size_t superseded_free = 0;
++        for (const auto & st : states) {
++            const int len = st.prompt.tokens.get_common_prefix(prompt.tokens);
++            if (len == (int) st.prompt.tokens.size() && are_lora_equal(st.prompt.lora, prompt.lora) && st.on_disk()) {
++                superseded_free += st.disk_size();
++            }
++        }
++        const size_t cur_disk = disk_size();
++        const size_t eff_disk = cur_disk > superseded_free ? cur_disk - superseded_free : 0;
++        if (limit_disk_size > 0 && eff_disk + total_est > limit_disk_size) {
++            return false;
++        }
++        if (!ensure_disk_free_space(total_est, /*protected_slot=*/id_slot)) {
++            return false;
+         }
+     }
+-
+-    evict_disk_for(total_est);
+-    if (!ensure_disk_free_space(total_est)) {
++    if (should_abort && should_abort()) {
++        if (out_aborted) {
++            *out_aborted = true;
++        }
+         return false;
+     }
+ 
+@@ -2050,13 +2318,20 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+     uint64_t hash_chk = 0;
+     bool chk_ok = true;
+     bool chk_sync_fallback = false;
++    std::atomic<bool> any_aborted{ false };
+     std::thread chk_thread;
+     if (!prompt.checkpoints.empty()) {
+         path_chk = (std::filesystem::path(disk_dir) / ("ps5lm_ckpt_" + std::to_string(fid) + ".chk")).string();
+         try {
+             chk_thread = std::thread([&]() {
+                 try {
+-                    chk_ok = write_checkpoints_file(path_chk, prompt.checkpoints, &wrote_chk, &hash_chk, /*channel=*/1);
++                    bool chk_aborted = false;
++                    chk_ok = write_checkpoints_file(
++                            path_chk, prompt.checkpoints, &wrote_chk, &hash_chk, /*channel=*/1,
++                            should_abort, &chk_aborted);
++                    if (chk_aborted) {
++                        any_aborted.store(true, std::memory_order_release);
++                    }
+                 } catch (...) {
+                     chk_ok = false;
+                 }
+@@ -2076,16 +2351,28 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+         thread_join_guard chk_guard{ chk_thread };
+         {
+             disk_stream_writer writer(kDiskWriterBufSize, /*channel=*/0);
++            if (should_abort) {
++                writer.set_abort_check(should_abort);
++            }
+             if (!writer.open(path_tgt)) {
+-                SRV_WRN("failed to open disk prompt cache state %s\n", path_tgt.c_str());
++                if (writer.aborted()) {
++                    any_aborted.store(true, std::memory_order_release);
++                } else {
++                    SRV_WRN("failed to open disk prompt cache state %s\n", path_tgt.c_str());
++                }
+             } else {
+                 wrote_tgt = llama_state_seq_save_stream(ctx_tgt, id_slot, &dummy_tok, 0, stream_write_cb, &writer);
+                 if (wrote_tgt > 0 && wrote_tgt == writer.bytes_written() && writer.finish()) {
+                     hash_tgt = writer.checksum();
+                     seq_ok = true;
+                 } else {
++                    if (writer.aborted()) {
++                        any_aborted.store(true, std::memory_order_release);
++                    }
+                     writer.abort();
+-                    SRV_WRN("failed to stream disk prompt cache state to %s\n", path_tgt.c_str());
++                    if (!any_aborted.load(std::memory_order_acquire)) {
++                        SRV_WRN("failed to stream disk prompt cache state to %s\n", path_tgt.c_str());
++                    }
+                 }
+             }
+         }
+@@ -2093,41 +2380,82 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+         if (seq_ok && ctx_dft) {
+             dft_ok = false;
+             disk_stream_writer writer_dft(kDiskWriterBufSize, /*channel=*/0);
++            if (should_abort) {
++                writer_dft.set_abort_check(should_abort);
++            }
+             if (!writer_dft.open(path_dft)) {
+-                SRV_WRN("failed to open draft disk prompt cache state %s\n", path_dft.c_str());
++                if (writer_dft.aborted()) {
++                    any_aborted.store(true, std::memory_order_release);
++                } else {
++                    SRV_WRN("failed to open draft disk prompt cache state %s\n", path_dft.c_str());
++                }
+             } else {
+                 wrote_dft = llama_state_seq_save_stream(ctx_dft, id_slot, &dummy_tok, 0, stream_write_cb, &writer_dft);
+                 if (wrote_dft > 0 && wrote_dft == writer_dft.bytes_written() && writer_dft.finish()) {
+                     hash_dft = writer_dft.checksum();
+                     dft_ok = true;
+                 } else {
++                    if (writer_dft.aborted()) {
++                        any_aborted.store(true, std::memory_order_release);
++                    }
+                     writer_dft.abort();
+-                    SRV_WRN("failed to stream draft disk prompt cache state to %s\n", path_dft.c_str());
++                    if (!any_aborted.load(std::memory_order_acquire)) {
++                        SRV_WRN("failed to stream draft disk prompt cache state to %s\n", path_dft.c_str());
++                    }
+                 }
+             }
+         }
+     }
+ 
+     if (seq_ok && dft_ok && chk_sync_fallback) {
+-        chk_ok = write_checkpoints_file(path_chk, prompt.checkpoints, &wrote_chk, &hash_chk, /*channel=*/1);
++        bool chk_aborted = false;
++        chk_ok = write_checkpoints_file(
++                path_chk, prompt.checkpoints, &wrote_chk, &hash_chk, /*channel=*/1,
++                should_abort, &chk_aborted);
++        if (chk_aborted) {
++            any_aborted.store(true, std::memory_order_release);
++        }
+     }
+ 
+-    if (!seq_ok || !dft_ok || !chk_ok) {
++    const bool aborted_now = any_aborted.load(std::memory_order_acquire) || (should_abort && should_abort());
++    if (aborted_now || !seq_ok || !dft_ok || !chk_ok) {
+         std::remove(path_tgt.c_str());
++        std::remove((path_tgt + ".part").c_str());
+         if (!path_dft.empty()) {
+             std::remove(path_dft.c_str());
++            std::remove((path_dft + ".part").c_str());
+         }
+         if (!path_chk.empty()) {
+             std::remove(path_chk.c_str());
+-            if (seq_ok && dft_ok && !chk_ok) {
++            std::remove((path_chk + ".part").c_str());
++            if (!aborted_now && seq_ok && dft_ok && !chk_ok) {
+                 SRV_WRN("failed to write prompt checkpoints to %s\n", path_chk.c_str());
+             }
+         }
++        if (out_aborted) {
++            *out_aborted = aborted_now;
++        }
++        if (aborted_now) {
++            SRV_TRC("%s", "prompt-cache: disk pre-save aborted cleanly\n");
++        }
+         maybe_ps5lm_heap_trim();
+         return false;
+     }
+ 
+-    release_slot_lineage(id_slot, /*defer=*/true);
++    if (defer_mutations) {
++        for (auto it = states.begin(); it != states.end();) {
++            const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
++            if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++                remove_disk_file(*it);
++                it = states.erase(it);
++            } else {
++                ++it;
++            }
++        }
++    }
++    if (!preserve_slot_lineage) {
++        release_slot_lineage(id_slot, /*defer=*/true);
++    }
+     server_prompt_cache_state st;
+     st.prompt = {
+         /*.tokens      =*/ prompt.tokens.clone(),
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 83dd7bb12..336389020 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -216,7 +216,12 @@ struct server_prompt_cache {
+ 
+     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+ 
+-    bool save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
++    bool has_exact_entry(const server_prompt & prompt) const;
++    bool has_other_disk_entry(const server_prompt & prompt) const;
++
++    bool save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
++              const std::function<bool()> & should_abort = {}, bool preserve_slot_lineage = false,
++              bool * out_aborted = nullptr);
+ 
+     // lora_new: the lora config of the new prompt, the states made with another config are skipped
+     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+@@ -239,7 +244,9 @@ struct server_prompt_cache {
+                                        const std::list<std::shared_ptr<const common_prompt_checkpoint>> & ckpts,
+                                        size_t * out_bytes,
+                                        uint64_t * out_hash,
+-                                       int channel = 0);
++                                       int channel = 0,
++                                       const std::function<bool()> & should_abort = {},
++                                       bool * out_aborted = nullptr);
+     static bool read_checkpoints_file(const std::string & path,
+                                       uint64_t expected_hash,
+                                       std::vector<common_prompt_checkpoint> & out,
+@@ -250,7 +257,10 @@ struct server_prompt_cache {
+                                   int32_t id_slot) const;
+     bool save_incremental(const server_prompt & prompt,
+                           llama_context * ctx_tgt,
+-                          int32_t id_slot);
++                          int32_t id_slot,
++                          const std::function<bool()> & should_abort = {},
++                          bool preserve_slot_lineage = false,
++                          bool * out_aborted = nullptr);
+     bool load_incremental(server_prompt & prompt,
+                           std::list<server_prompt_cache_state>::iterator it_best,
+                           int lcp_best,
