@@ -8,6 +8,13 @@ v0.1.x are the upstream payload releases by cobanov.
 ## [Unreleased]
 
 ### Added
+- **USB keyboard, USB mouse, and HDMI-CEC TV remote input** on the native
+  dashboard: type prompts directly with a keyboard, navigate and click pages,
+  rows, hints, and dialogs with a mouse (with an auto-hiding cursor), or use a
+  TV remote over HDMI-CEC. DualSense behavior and hints stay unchanged unless
+  keyboard/mouse input is used.
+  - Limits: US ANSI keyboard layout only; NKRO gaming keyboards must be
+    switched to 6KRO/BIOS mode.
 - **Inkling 2 Mini** (Thinking Machines' looped MoE, 26B with 3.4B active) in Suggested, as
   Unsloth's `UD-Q2_K_XL` from `Mainline_Support` (upstream llama.cpp cannot read the files in
   the repository root, which use Unsloth's fork layout). The planner counts its cache slots:
