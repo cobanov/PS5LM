@@ -1,0 +1,24 @@
+PS5LM: Set sched_need_reserve = true when llama_context::set_causal_attn()
+flips causal_attn, fixing GGML_ASSERT(tensor->buffer == NULL) with
+0012-kq-mask-on-device.patch under non-causal drafters (DFlash/DFlash2).
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 1fb30a36c..9ff8c4dfd 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1733,9 +1733,12 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
+ void llama_context::set_causal_attn(bool value) {
+     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+ 
+-    // no scheduler reserve needed because graph shapes must not depend on causal_attn, a flip only rebuilds the graph
+-
+-    cparams.causal_attn = value;
++    // 0012-kq-mask-on-device builds a different mask graph for causal vs non-causal batches,
++    // so a flip must re-reserve before the next decode (e.g. DFlash/DFlash2).
++    if (cparams.causal_attn != value) {
++        cparams.causal_attn = value;
++        sched_need_reserve = true;
++    }
+ }
+ 
+ bool llama_context::get_causal_attn() const {
