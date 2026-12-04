@@ -1,24 +1,23 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 60cebe49..2a6d1bfb 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -6176,6 +6176,21 @@
-     ctx->prealloc_size_split_k = 0;
-     // Fixed size of 1KB, for deterministic behavior
-     ctx->prealloc_size_add_rms_partials = 1024;
-+    // PS5LM: with a quantized KV cache, flash attention copies K and V to f16
-+    // in prealloc_x for every prompt batch of 64 tokens or more, sized to the
-+    // context so far, so the buffer is replaced by a larger one as a chat
-+    // grows and the old one is freed only later. On a console with a fixed
-+    // pool that runs it out mid-chat. GGML_VK_PREALLOC_X (bytes) makes it
-+    // here, at its largest, so the model's memory at load is what it keeps.
-+    // Only the first context takes it, the model's: an image encoder (mtmd)
-+    // makes a second one later and has no cache to copy.
-+    static std::atomic<bool> prealloc_x_taken{ false };
-+    if (const char * prealloc_x = getenv("GGML_VK_PREALLOC_X"); prealloc_x && !prealloc_x_taken.exchange(true)) {
-+        ctx->prealloc_size_x = std::strtoull(prealloc_x, nullptr, 10);
-+        if (ctx->prealloc_size_x > 0) {
-+            ctx->prealloc_x = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_x);
-+        }
-+    }
- 
-     ctx->fence = ctx->device->device.createFence({});
-     ctx->almost_ready_fence = ctx->device->device.createFence({});
+@@ -9444,6 +9444,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+         const uint64_t v_sz = (uint64_t)ggml_nelements(v) * kv_scratch_ts;
+         if (ctx->prealloc_size_x < k_sz + v_sz) {
+             ctx->prealloc_size_x = k_sz + v_sz;
++            // PS5LM: these copies follow the context, so prealloc_x is replaced
++            // by a larger buffer as a chat grows, and each old one is freed only
++            // once the work using it is done. On a console with a fixed pool that
++            // ran it out mid-chat. GGML_VK_PREALLOC_X (bytes, the app's plan for
++            // the full context) makes it at its largest the first time it grows
++            // here, in the context that runs the model's attention: not in one a
++            // model load makes for its uploads, nor in an image encoder's.
++            static const uint64_t prealloc_x_max = [] {
++                const char * v = getenv("GGML_VK_PREALLOC_X");
++                return v ? (uint64_t) std::strtoull(v, nullptr, 10) : (uint64_t) 0;
++            }();
++            ctx->prealloc_size_x = std::max<uint64_t>(ctx->prealloc_size_x, prealloc_x_max);
+             ggml_vk_preallocate_buffers(ctx, subctx);
+         }
+         vk_subbuffer k_dst = vk_subbuffer{ ctx->prealloc_x, 0,    k_sz };
