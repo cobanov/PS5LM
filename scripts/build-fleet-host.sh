@@ -32,7 +32,7 @@ fi
 # ELF linkers leave them null, Apple's ld must be told they may stay undefined.
 link_flags=()
 if [ "$(uname -s)" = Darwin ]; then
-    link_flags=("-DCMAKE_EXE_LINKER_FLAGS=-Wl,-U,_ps5lm_activity_begin -Wl,-U,_ps5lm_activity_data -Wl,-U,_ps5lm_activity_end -Wl,-U,_ps5lm_rpc_cache_write -Wl,-U,_ps5lm_rpc_park_write")
+    link_flags=("-DCMAKE_EXE_LINKER_FLAGS=-Wl,-U,_ps5lm_activity_begin -Wl,-U,_ps5lm_activity_data -Wl,-U,_ps5lm_activity_end -Wl,-U,_ps5lm_rpc_cache_write -Wl,-U,_ps5lm_rpc_park_write -Wl,-U,_ps5lm_prompt_cache_write -Wl,-U,_ps5lm_prompt_cache_write_ex -Wl,-U,_ps5lm_heap_trim")
 fi
 "$cmake_bin" -S "$llama" -B "$out" -G Ninja "${link_flags[@]}" \
     -DCMAKE_MAKE_PROGRAM="$(command -v "$ninja_bin")" \
