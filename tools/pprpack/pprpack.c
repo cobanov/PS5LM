@@ -2514,7 +2514,456 @@ static int cmd_patch_eboot(int argc, char **argv) {
     return rc == 0 ? 0 : 1;
 }
 
+
+static int cmd_patch_param(int argc, char **argv) {
+    const char *pkg_path = NULL;
+    const char *param_path = NULL;
+    const char *mod_path = NULL;
+    int n_threads = 8;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--pkg") == 0 && i + 1 < argc) pkg_path = argv[++i];
+        else if (strcmp(argv[i], "--param") == 0 && i + 1 < argc) param_path = argv[++i];
+        else if (strcmp(argv[i], "--modulus") == 0 && i + 1 < argc) mod_path = argv[++i];
+        else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) n_threads = atoi(argv[++i]);
+        else { fprintf(stderr, "Unknown arg: %s\n", argv[i]); return 1; }
+    }
+    if (!pkg_path || !param_path || !mod_path) {
+        fprintf(stderr, "Usage: pprpack patch-param --pkg PKG --param NEW_PARAM.json --modulus MOD.hex [--threads N]\n");
+        return 1;
+    }
+
+    uint8_t modulus[384];
+    if (load_modulus_hex(mod_path, modulus) != 0) return 1;
+
+    size_t param_len = 0;
+    uint8_t *param_buf = read_entire_file(param_path, &param_len);
+    if (!param_buf) return 1;
+
+    int fd = open(pkg_path, O_RDWR);
+    if (fd < 0) { fprintf(stderr, "Open pkg %s failed: %s\n", pkg_path, strerror(errno)); free(param_buf); return 1; }
+    struct stat pst;
+    if (fstat(fd, &pst) != 0) { close(fd); free(param_buf); return 1; }
+
+    donor_t donor;
+    tlv_rec_t *recs = NULL; size_t rcnt = 0;
+    uint8_t *crc_buf = NULL; size_t crc_len = 0;
+    if (load_donor_from_fd(fd, (uint64_t)pst.st_size, &donor, &recs, &rcnt, &crc_buf, &crc_len) != 0) {
+        close(fd); free(param_buf); return 1;
+    }
+
+    const tlv_rec_t *r_file = tlv_find(recs, rcnt, "file", 0);
+    const tlv_rec_t *r_fstr = tlv_find(recs, rcnt, "fstr", 0);
+    const tlv_rec_t *r_i2ob = tlv_find(recs, rcnt, "i2ob", 0);
+    const tlv_rec_t *r_obdg = tlv_find(recs, rcnt, "obdg", 0);
+    const tlv_rec_t *r_obcc = tlv_find(recs, rcnt, "obcc", 0);
+    const tlv_rec_t *r_ihsh = tlv_find(recs, rcnt, "ihsh", 0);
+    const tlv_rec_t *r_rhsh = tlv_find(recs, rcnt, "rhsh", 0);
+    if (!r_file || !r_fstr || !r_i2ob || !r_obdg || !r_obcc || !r_ihsh || !r_rhsh || !crc_buf) {
+        fprintf(stderr, "Package missing required META18 records for patch-param\n");
+        close(fd); free(param_buf); return 1;
+    }
+
+    size_t n_entries = r_file->len / 24;
+    if (n_entries < 2) { fprintf(stderr, "Package has too few files\n"); close(fd); free(param_buf); return 1; }
+    size_t n_real = n_entries - 1;
+
+    const char **names = (const char **)xmalloc(n_entries * sizeof(char *));
+    const char *sp = (const char *)r_fstr->data;
+    const char *send = sp + r_fstr->len;
+    for (size_t i = 0; i < n_entries; i++) {
+        if (sp >= send) { fprintf(stderr, "Truncated fstr\n"); close(fd); free(param_buf); return 1; }
+        names[i] = sp;
+        sp += strlen(sp) + 1;
+    }
+
+    if (strcasecmp(names[n_real - 1], "eboot.bin") == 0) {
+        g_eboot_last = 1;
+    }
+    uint64_t last_sz        = rd_le64(r_file->data + (n_real - 1) * 24);
+    uint32_t last_first_row = rd_le32(r_file->data + (n_real - 1) * 24 + 8);
+    uint32_t last_n_rows    = rd_le32(r_file->data + (n_real - 1) * 24 + 12);
+    uint32_t last_first_blk = rd_le32(r_i2ob->data + (size_t)last_first_row * 40 + 24);
+    uint32_t last_n_blks    = last_sz ? (uint32_t)((last_sz + BLOCK_SZ - 1) / BLOCK_SZ) : 0;
+    uint32_t all_data_blks  = last_first_blk + last_n_blks;
+    uint32_t all_data_rows  = last_first_row + last_n_rows;
+
+    fprintf(stderr, "[patch-param] preserving all %zu AFID files (%u blocks, %u rows), updating cnt_2000 param.json (%zu bytes)\n",
+            n_real, all_data_blks, all_data_rows, param_len);
+
+    file_node_t **files = NULL; size_t n_files = 0, cap_files = 0;
+    for (size_t i = 0; i < n_real; i++) {
+        uint64_t sz = rd_le64(r_file->data + i * 24);
+        upsert_file(&files, &n_files, &cap_files, names[i], NULL, NULL, sz, 1);
+    }
+
+    existing_prefix_t pfx;
+    pfx.digests_prefix = r_obdg->data;
+    pfx.crcs_prefix    = (const uint32_t *)(crc_buf + 4);
+    pfx.obcc_prefix    = (const uint32_t *)r_obcc->data;
+    pfx.ihsh_prefix    = r_ihsh->data;
+    pfx.rhsh_prefix    = r_rhsh->data;
+    pfx.prefix_blks    = all_data_blks;
+    pfx.prefix_rows    = all_data_rows;
+
+    int rc = build_ppr_pkg(fd, &donor, modulus,
+                           param_buf, param_len,
+                           donor.cnt_1200, donor.sz_1200,
+                           files, n_files, &pfx, n_threads);
+    close(fd);
+    for (size_t i = 0; i < n_files; i++) {
+        free(files[i]->rel); free(files[i]->name); free(files[i]->src_path);
+        free(files[i]);
+    }
+    free(files); free(names); free(crc_buf); free(param_buf);
+    tlv_free_all(recs, rcnt);
+    donor_free(&donor);
+    return rc == 0 ? 0 : 1;
+}
+
+static int cmd_patch_installed_libc(int argc, char **argv) {
+    const char *pkg_path  = NULL;
+    const char *crc_path  = NULL;
+    const char *libc_path = NULL;
+    const char *mod_path  = NULL;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--pkg") == 0 && i + 1 < argc) pkg_path = argv[++i];
+        else if (strcmp(argv[i], "--crc") == 0 && i + 1 < argc) crc_path = argv[++i];
+        else if (strcmp(argv[i], "--libc") == 0 && i + 1 < argc) libc_path = argv[++i];
+        else if (strcmp(argv[i], "--modulus") == 0 && i + 1 < argc) mod_path = argv[++i];
+        else { fprintf(stderr, "Unknown arg: %s\n", argv[i]); return 1; }
+    }
+    if (!pkg_path || !crc_path || !libc_path || !mod_path) {
+        fprintf(stderr, "Usage: pprpack patch-installed-libc --pkg APP.pkg --crc APP.crc --libc SIGNED_LIBC.prx --modulus MOD.hex\n");
+        return 1;
+    }
+
+    double t0 = now_sec();
+    uint8_t modulus[384];
+    if (load_modulus_hex(mod_path, modulus) != 0) return 1;
+
+    size_t libc_len = 0;
+    uint8_t *libc_buf = read_entire_file(libc_path, &libc_len);
+    if (!libc_buf) { fprintf(stderr, "Cannot read %s\n", libc_path); return 1; }
+    uint32_t lmagic = rd_le32(libc_buf);
+    if (lmagic != 0xEEF51454u) {
+        fprintf(stderr, "ERROR: %s is NOT a signed fSELF (magic=0x%08x, expected 0xEEF51454)\n", libc_path, lmagic);
+        free(libc_buf);
+        return 1;
+    }
+    if (libc_len > 21u * BLOCK_SZ) {
+        fprintf(stderr, "ERROR: signed libc.prx (%zu bytes) exceeds 21 blocks\n", libc_len);
+        free(libc_buf);
+        return 1;
+    }
+    fprintf(stderr, "[patch-installed-libc] signed libc.prx: %zu bytes (magic=0x%08x)\n", libc_len, lmagic);
+
+    int pkg_fd = open(pkg_path, O_RDWR);
+    if (pkg_fd < 0) { fprintf(stderr, "open %s O_RDWR failed: %s\n", pkg_path, strerror(errno)); free(libc_buf); return 1; }
+    struct stat pst;
+    if (fstat(pkg_fd, &pst) != 0) { close(pkg_fd); free(libc_buf); return 1; }
+    uint64_t pkg_sz = (uint64_t)pst.st_size;
+
+    uint8_t fih[BLOCK_SZ];
+    if (pread_all(pkg_fd, fih, BLOCK_SZ, 0) != 0) { close(pkg_fd); free(libc_buf); return 1; }
+    if (memcmp(fih, "\x7f""FIH", 4) != 0) { fprintf(stderr, "Bad FIH magic\n"); close(pkg_fd); free(libc_buf); return 1; }
+
+    uint64_t pfs_off  = rd_le64(fih + 0x10);
+    uint64_t pfs_size = rd_le64(fih + 0x18);
+    uint64_t sb_off   = rd_le64(fih + 0x20);
+    uint64_t cnt_off  = rd_le64(fih + 0x58);
+    uint32_t N        = rd_le32(fih + 0x90);
+    uint32_t T        = (uint32_t)(pfs_size / BLOCK_SZ);
+    uint32_t sb_blk   = (uint32_t)((sb_off - pfs_off) / BLOCK_SZ);
+    uint32_t ino_blk  = sb_blk + 1u;
+    uint32_t next_meta = sb_blk + 4u;
+
+    uint64_t cnt_size = pkg_sz - cnt_off;
+    uint32_t cnt_blks = (uint32_t)(cnt_size / BLOCK_SZ);
+    fprintf(stderr, "[patch-installed-libc] T=%u N=%u sb_blk=%u cnt_off=0x%" PRIx64 " cnt_blks=%u\n",
+            T, N, sb_blk, cnt_off, cnt_blks);
+
+    uint8_t *cnt = (uint8_t *)xmalloc(cnt_size);
+    if (pread_all(pkg_fd, cnt, cnt_size, cnt_off) != 0) { fprintf(stderr, "read CNT failed\n"); return 1; }
+    if (memcmp(cnt, "\x7f""CNT", 4) != 0) { fprintf(stderr, "Bad CNT magic\n"); return 1; }
+
+    /* Parse CNT item table (14 items at e0100) */
+    uint32_t e0100_off = rd_be32(cnt + 0x18);
+    uint32_t item_off[14], item_len[14], item_eid[14];
+    for (int i = 0; i < 14; i++) {
+        const uint8_t *row = cnt + e0100_off + i * 32;
+        item_eid[i] = rd_be32(row + 0);
+        item_off[i] = rd_be32(row + 16);
+        item_len[i] = rd_be32(row + 20);
+    }
+    if (item_eid[6] != 0x040Au || item_len[6] != (uint32_t)((size_t)T * 32)) {
+        fprintf(stderr, "Unexpected CNT item 6: eid=0x%x len=%u (expected %zu)\n", item_eid[6], item_len[6], (size_t)T * 32);
+        return 1;
+    }
+
+    /* Extract digests[0..T-1] by reversing imagedigs */
+    uint8_t *digests = (uint8_t *)xmalloc((size_t)T * 32);
+    const uint8_t *imagedigs = cnt + item_off[6];
+    for (uint32_t b = 0; b < T; b++) {
+        const uint8_t *src = imagedigs + (size_t)b * 32;
+        uint8_t *dst = digests + (size_t)b * 32;
+        for (int k = 0; k < 32; k++) dst[k] = src[31 - k];
+    }
+
+    /* Read app.crc */
+    size_t crc_len = 0;
+    uint8_t *crc_buf = read_entire_file(crc_path, &crc_len);
+    size_t expected_crc_len = (size_t)(1u + T + cnt_blks) * 4;
+    if (!crc_buf || crc_len != expected_crc_len) {
+        fprintf(stderr, "app.crc size mismatch: got %zu expected %zu\n", crc_len, expected_crc_len);
+        return 1;
+    }
+    uint32_t *crcs_outer = (uint32_t *)(crc_buf + 4);
+
+    /* 1. Overwrite pfs blk 3..23 (21 blocks) with signed libc.prx + zero padding */
+    uint8_t *libc_padded = (uint8_t *)xcalloc(21u, BLOCK_SZ);
+    memcpy(libc_padded, libc_buf, libc_len);
+    if (pwrite_all(pkg_fd, libc_padded, 21u * BLOCK_SZ, pfs_off + 3ULL * BLOCK_SZ) != 0) {
+#ifdef __FreeBSD__
+        fprintf(stderr, "pwrite libc.prx failed errno=%d (%s) st_flags=0x%x\n", errno, strerror(errno), (unsigned)pst.st_flags); return 1;
+#else
+        (void)pst;
+        fprintf(stderr, "pwrite libc.prx failed errno=%d (%s)\n", errno, strerror(errno)); return 1;
+#endif
+    }
+    for (uint32_t i = 0; i < 21u; i++) {
+        uint32_t b = 3u + i;
+        const uint8_t *blk = libc_padded + (size_t)i * BLOCK_SZ;
+        ppr_sha3_256(blk, BLOCK_SZ, digests + (size_t)b * 32);
+        crcs_outer[b] = ppr_crc32c(blk, BLOCK_SZ);
+    }
+    free(libc_padded);
+    free(libc_buf);
+
+    /* 2. Locate inner PFS superblock in pfs blk [N-64 .. N-1] */
+    uint8_t tmp_blk[BLOCK_SZ];
+    uint32_t meta_phys_first_blk = 0;
+    uint32_t inode_blocks = 0;
+    for (uint32_t b = (N > 64u ? N - 64u : 0); b < N; b++) {
+        if (pread_all(pkg_fd, tmp_blk, BLOCK_SZ, pfs_off + (uint64_t)b * BLOCK_SZ) != 0) return 1;
+        if (rd_le64(tmp_blk + 0) == 2ULL && rd_le64(tmp_blk + 8) == 0x01332A0BULL && rd_le32(tmp_blk + 0x1C) == 24u) {
+            meta_phys_first_blk = b;
+            inode_blocks = (uint32_t)rd_le64(tmp_blk + 0x40);
+            break;
+        }
+    }
+    if (!meta_phys_first_blk) {
+        fprintf(stderr, "Could not locate inner PFS superblock!\n");
+        return 1;
+    }
+    fprintf(stderr, "[patch-installed-libc] inner PFS sb at pfs blk %u (inode_blocks=%u)\n", meta_phys_first_blk, inode_blocks);
+
+    /* 2a. Patch sce_module/libc.prx dinode (afid == 3) in inner_ino */
+    uint64_t old_libc_sz = 0;
+    int patched_ino = 0;
+    for (uint32_t ib = 0; ib < inode_blocks && !patched_ino; ib++) {
+        uint32_t b = meta_phys_first_blk + 1u + ib;
+        if (pread_all(pkg_fd, tmp_blk, BLOCK_SZ, pfs_off + (uint64_t)b * BLOCK_SZ) != 0) return 1;
+        for (uint32_t off = 0; off + DINODE_INNER <= BLOCK_SZ; off += DINODE_INNER) {
+            uint8_t *di = tmp_blk + off;
+            uint32_t afid = rd_le32(di + 0x68);
+            uint64_t sz   = rd_le64(di + 0x08);
+            if (afid == 3u && sz > 1000000ULL && sz <= 21ULL * BLOCK_SZ) {
+                old_libc_sz = sz;
+                wr_le64(di + 0x08, (uint64_t)libc_len);
+                wr_le64(di + 0x10, (uint64_t)libc_len);
+                if (pwrite_all(pkg_fd, tmp_blk, BLOCK_SZ, pfs_off + (uint64_t)b * BLOCK_SZ) != 0) return 1;
+                ppr_sha3_256(tmp_blk, BLOCK_SZ, digests + (size_t)b * 32);
+                crcs_outer[b] = ppr_crc32c(tmp_blk, BLOCK_SZ);
+                patched_ino = 1;
+                fprintf(stderr, "[patch-installed-libc] patched inner dinode (pfs blk %u, afid=3): %" PRIu64 " -> %zu\n", b, old_libc_sz, libc_len);
+                break;
+            }
+        }
+    }
+    if (!patched_ino) { fprintf(stderr, "Failed to find afid=3 dinode!\n"); return 1; }
+
+    /* 2b. Patch apr_flt entry for sce_module/libc.prx */
+    uint64_t target_hash = ppr_flt_hash_path("sce_module/libc.prx");
+    uint64_t expected_val = (3ULL << 40) | old_libc_sz;
+    uint64_t new_val      = (3ULL << 40) | (uint64_t)libc_len;
+    int patched_flt = 0;
+    for (uint32_t b = meta_phys_first_blk + 1u + inode_blocks; b < N && !patched_flt; b++) {
+        if (pread_all(pkg_fd, tmp_blk, BLOCK_SZ, pfs_off + (uint64_t)b * BLOCK_SZ) != 0) return 1;
+        if (memcmp(tmp_blk + 32, "\x7f""FLT", 4) == 0) {
+            uint32_t nf = rd_le32(tmp_blk + 44);
+            for (uint32_t i = 0; i < nf && 64u + (i + 1u) * 16u <= BLOCK_SZ; i++) {
+                uint8_t *row = tmp_blk + 64u + i * 16u;
+                if (rd_le64(row + 0) == target_hash && rd_le64(row + 8) == expected_val) {
+                    wr_le64(row + 8, new_val);
+                    if (pwrite_all(pkg_fd, tmp_blk, BLOCK_SZ, pfs_off + (uint64_t)b * BLOCK_SZ) != 0) return 1;
+                    ppr_sha3_256(tmp_blk, BLOCK_SZ, digests + (size_t)b * 32);
+                    crcs_outer[b] = ppr_crc32c(tmp_blk, BLOCK_SZ);
+                    patched_flt = 1;
+                    fprintf(stderr, "[patch-installed-libc] patched apr_flt (pfs blk %u): 0x%" PRIx64 " -> 0x%" PRIx64 "\n", b, expected_val, new_val);
+                    break;
+                }
+            }
+        }
+    }
+    if (!patched_flt) { fprintf(stderr, "Failed to find sce_module/libc.prx in apr_flt!\n"); return 1; }
+
+    /* 3. Rebuild outer PFS indirect blocks for pfs_image.dat */
+    ind_plan_t pfs_ind;
+    plan_indirect(N, next_meta, &pfs_ind);
+    if (emit_indirect_blocks(pkg_fd, pfs_off, 0, &pfs_ind, digests, crcs_outer) != 0) {
+        fprintf(stderr, "emit_indirect_blocks failed\n"); return 1;
+    }
+
+    /* 4. Update outer inode table (dinode 3 = pfs_image.dat) */
+    uint8_t out_ino[BLOCK_SZ];
+    if (pread_all(pkg_fd, out_ino, BLOCK_SZ, pfs_off + (uint64_t)ino_blk * BLOCK_SZ) != 0) return 1;
+    {
+        uint8_t *di = out_ino + 3u * DINODE_OUTER;
+        for (uint32_t j = 0; j < 12u; j++) {
+            memcpy(di + 0x64 + j * SLOT_SZ, digests + (size_t)j * 32, 32);
+            wr_le32(di + 0x64 + j * SLOT_SZ + 32, j);
+        }
+        for (int j = 0; j < 5; j++) {
+            if (pfs_ind.ib[j]) {
+                memcpy(di + 0x214 + j * SLOT_SZ, digests + (size_t)pfs_ind.ib[j] * 32, 32);
+                wr_le32(di + 0x214 + j * SLOT_SZ + 32, pfs_ind.ib[j]);
+            }
+        }
+    }
+    ppr_sha3_256(out_ino, BLOCK_SZ, digests + (size_t)ino_blk * 32);
+    crcs_outer[ino_blk] = ppr_crc32c(out_ino, BLOCK_SZ);
+    if (pwrite_all(pkg_fd, out_ino, BLOCK_SZ, pfs_off + (uint64_t)ino_blk * BLOCK_SZ) != 0) return 1;
+
+    /* 5. Update outer superblock + game_digest */
+    uint8_t out_sb[BLOCK_SZ];
+    if (pread_all(pkg_fd, out_sb, BLOCK_SZ, pfs_off + (uint64_t)sb_blk * BLOCK_SZ) != 0) return 1;
+    memcpy(out_sb + 0xB8, digests + (size_t)ino_blk * 32, 32);
+    memset(out_sb + 0x380, 0, 32);
+    uint8_t sb_icv[32];
+    ppr_sha3_256(out_sb, 0x5A0, sb_icv);
+    memcpy(out_sb + 0x380, sb_icv, 32);
+    uint8_t game_digest[32];
+    ppr_sha3_256(out_sb, BLOCK_SZ, game_digest);
+    memcpy(digests + (size_t)sb_blk * 32, game_digest, 32);
+    crcs_outer[sb_blk] = ppr_crc32c(out_sb, BLOCK_SZ);
+    if (pwrite_all(pkg_fd, out_sb, BLOCK_SZ, pfs_off + (uint64_t)sb_blk * BLOCK_SZ) != 0) return 1;
+
+    /* 6. Update FIH */
+    memcpy(fih + 0x30, game_digest, 32);
+    memcpy(fih + 0x70, game_digest, 32);
+    memcpy(fih + 0xD0, game_digest, 32);
+    uint8_t fih_sha3[32];
+    ppr_sha3_256(fih, BLOCK_SZ, fih_sha3);
+    uint32_t fih_crc = ppr_crc32c(fih, BLOCK_SZ);
+    wr_le32(crc_buf, fih_crc);
+    if (pwrite_all(pkg_fd, fih, BLOCK_SZ, 0) != 0) return 1;
+
+    /* 7. Update CNT in RAM and write back */
+    uint8_t *imagedigs_mut = cnt + item_off[6];
+    for (uint32_t b = 0; b < T; b++) {
+        const uint8_t *src = digests + (size_t)b * 32;
+        uint8_t *dst = imagedigs_mut + (size_t)b * 32;
+        for (int k = 0; k < 32; k++) dst[k] = src[31 - k];
+    }
+    memcpy(cnt + 0x440, game_digest, 32);
+    memcpy(cnt + 0x460, fih_sha3, 32);
+    ppr_sha3_256(cnt + item_off[2], item_len[2], cnt + 0x520);
+    ppr_sha3_256(cnt + item_off[6], item_len[6], cnt + 0x540);
+
+    /* Update general digests e0080 (item 3) */
+    uint8_t *e0080 = cnt + item_off[3];
+    {
+        ppr_sha3_ctx sc;
+        uint8_t z32[32]; memset(z32, 0, sizeof(z32));
+        ppr_sha3_init(&sc);
+        ppr_sha3_update(&sc, cnt + 0x40, 0x38);
+        ppr_sha3_update(&sc, game_digest, 32);
+        ppr_sha3_update(&sc, z32, 32);
+        ppr_sha3_final(&sc, e0080 + 0x20);
+
+        memcpy(e0080 + 0x40, game_digest, 32);
+
+        ppr_sha3_init(&sc);
+        ppr_sha3_update(&sc, cnt + 0x00, 0x40);
+        ppr_sha3_update(&sc, cnt + 0x400, 0x80);
+        ppr_sha3_final(&sc, e0080 + 0x60);
+
+        memcpy(e0080 + 0x20 + 11 * 32, game_digest, 32);
+    }
+
+    /* Update digest table e0001 (item 0) */
+    uint8_t *e0001 = cnt + item_off[0];
+    for (int i = 1; i < 14; i++) {
+        ppr_sha3_256(cnt + item_off[i], item_len[i], e0001 + i * 32);
+    }
+
+    /* Header digests & RSA-3072 wrap */
+    uint32_t body_off  = (uint32_t)rd_be64(cnt + 0x20);
+    uint32_t body_size = (uint32_t)rd_be64(cnt + 0x28);
+    ppr_sha3_256(cnt + 0x2000, item_off[5] - 0x2000, cnt + 0x100);
+    {
+        ppr_sha3_ctx sc;
+        ppr_sha3_init(&sc);
+        ppr_sha3_update(&sc, cnt + item_off[1], item_len[1]);
+        ppr_sha3_update(&sc, cnt + item_off[2], item_len[2]);
+        ppr_sha3_update(&sc, cnt + item_off[3], item_len[3]);
+        ppr_sha3_update(&sc, cnt + item_off[4], 6 * 32);
+        ppr_sha3_final(&sc, cnt + 0x120);
+    }
+    ppr_sha3_256(cnt + item_off[0], item_len[0], cnt + 0x140);
+    ppr_sha3_256(cnt + body_off, body_size, cnt + 0x160);
+    ppr_sha3_256(cnt, 0xFE0, cnt + 0xFE0);
+    {
+        uint8_t h_hdr[32];
+        ppr_sha3_256(cnt, 0x1000, h_hdr);
+        if (ppr_rsa3072_wrap(modulus, h_hdr, 32, cnt + 0x1000) != 0) {
+            fprintf(stderr, "RSA-3072 wrap failed\n"); return 1;
+        }
+    }
+
+    if (pwrite_all(pkg_fd, cnt, cnt_size, cnt_off) != 0) { fprintf(stderr, "pwrite CNT failed\n"); return 1; }
+    fsync(pkg_fd);
+    close(pkg_fd);
+
+    /* 8. Update CNT CRCs in crc_buf and write app.crc */
+    for (uint32_t b = 0; b < cnt_blks; b++) {
+        wr_le32(crc_buf + (size_t)(1u + T + b) * 4, ppr_crc32c(cnt + (size_t)b * BLOCK_SZ, BLOCK_SZ));
+    }
+    int crc_fd = open(crc_path, O_WRONLY | O_TRUNC);
+    if (crc_fd < 0 || pwrite_all(crc_fd, crc_buf, crc_len, 0) != 0) {
+        fprintf(stderr, "write %s failed\n", crc_path); return 1;
+    }
+    fsync(crc_fd);
+    close(crc_fd);
+
+    fprintf(stderr, "[patch-installed-libc] packageDigest=");
+    for (int k = 0; k < 32; k++) fprintf(stderr, "%02X", cnt[0xFE0 + k]);
+    fprintf(stderr, "\n[patch-installed-libc] DONE in %.2f s\n", now_sec() - t0);
+
+    free(crc_buf);
+    free(digests);
+    free(cnt);
+    return 0;
+}
+
+static int cmd_copy_file(int argc, char **argv) {
+    if (argc < 2) return 1;
+    size_t len = 0;
+    uint8_t *buf = read_entire_file(argv[0], &len);
+    if (!buf) { fprintf(stderr, "copy-file: read %s failed: %s\n", argv[0], strerror(errno)); return 1; }
+    int fd = open(argv[1], O_WRONLY | O_CREAT | O_TRUNC, 0777);
+    if (fd < 0) { fprintf(stderr, "copy-file: open %s failed: %s\n", argv[1], strerror(errno)); free(buf); return 1; }
+    int rc = pwrite_all(fd, buf, len, 0);
+    close(fd);
+    fprintf(stderr, "[copy-file] %s -> %s (%zu bytes, magic=0x%08x, rc=%d)\n", argv[0], argv[1], len, len>=4?rd_le32(buf):0u, rc);
+    free(buf);
+    return rc == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+    freopen("/data/pprpack/log.txt", "w", stderr); setvbuf(stderr, NULL, _IONBF, 0);
     char *file_argv[128];
     int file_argc = 0;
     if (argc < 2) {
@@ -2543,6 +2992,9 @@ int main(int argc, char **argv) {
     int rc;
     if (strcmp(argv[1], "pack") == 0)        rc = cmd_pack(argc - 2, argv + 2);
     else if (strcmp(argv[1], "patch-eboot") == 0) rc = cmd_patch_eboot(argc - 2, argv + 2);
+    else if (strcmp(argv[1], "patch-param") == 0) rc = cmd_patch_param(argc - 2, argv + 2);
+    else if (strcmp(argv[1], "patch-installed-libc") == 0) rc = cmd_patch_installed_libc(argc - 2, argv + 2);
+    else if (strcmp(argv[1], "copy-file") == 0) rc = cmd_copy_file(argc - 2, argv + 2);
     else {
         fprintf(stderr, "Unknown subcommand: %s\n", argv[1]);
         rc = 1;
