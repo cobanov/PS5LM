@@ -282,6 +282,18 @@ v0.1.x are the upstream payload releases by cobanov.
   build against one CPU RPC worker, with and without flash attention.
 
 ### Fixed
+- **Free memory no longer shrinks as a chat grows with a quantized cache** (#98). With a `q8_0` or
+  `q4_0` cache, ggml-vulkan's flash attention copies a layer's K and V to f16 in a scratch buffer
+  (`prealloc_x`) for every prompt batch of 64 tokens or more, sized to the context so far: as a
+  chat grew the buffer was replaced by a larger one, the old one freed only later, and a plan that
+  fit at load could run the pool out mid-chat. `patches/0029` makes the buffer once, at the size
+  `GGML_VK_PREALLOC_X` gives, the first time flash attention needs it: in the context that runs
+  the model's attention, not in the one a model load makes for its uploads (which is created
+  first) nor in an image encoder's. The app sets the size from the plan (256 MiB for a 9B at 64k),
+  and the planner counts it, so a quantized cache's plan is about that much larger and what a
+  model holds after its first prompt is what it keeps; `env.txt` can set the variable itself.
+  From @MCsumz's fork, [PS5LM-memfix](https://github.com/MCsumz/PS5LM-memfix), where the pool
+  stayed within 0.02 GiB from 6k to 26k tokens (Qwen 3.5 9B, 64k, `q8_0`, an older llama.cpp).
 - **The planner counts only a hybrid model's attention layers as KV cache** (#107). Files that
   list `attention.head_count_kv` per layer (Nemotron-H, Granite 4 hybrid, LFM2, Jamba) give a
   cache only to the layers where it is not zero, and the recurrent state to the layers llama.cpp
