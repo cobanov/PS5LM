@@ -64,8 +64,9 @@ double kv_bytes_per_token(const ModelInfo & m, const std::string & type);
 
 // The Vulkan scratch flash attention takes for an f16 copy of one layer's K and
 // V when the cache is quantized (ggml-vulkan's prealloc_x), at that many cache
-// tokens. ggml-vulkan grows it with the context during a chat; the app makes it
-// at this size at load (GGML_VK_PREALLOC_X, patches/0029), so plans count it.
+// tokens. ggml-vulkan grows it with the context during a chat; the app has it
+// made at this size the first time it is needed (GGML_VK_PREALLOC_X,
+// patches/0043), so plans count it, at whatever -ub they step up to.
 // 0 for an f16 cache, read in place, and for a ubatch under 64, never copied.
 uint64_t fa_scratch_bytes(const ModelInfo & m, const std::string & type, uint32_t tokens, uint32_t ubatch);
 

@@ -1226,7 +1226,7 @@ int main(int, char **) {
             setenv("LLAMA_INTROSPECT", models.settings.introspect ? "1" : "0", 1);
             // Flash attention's f16 copy of a quantized cache at the planned
             // context, made whole the first time it is needed instead of
-            // growing during a chat (patches/0029). env.txt, read earlier,
+            // growing during a chat (patches/0043). env.txt, read earlier,
             // keeps its own value.
             if (models.prealloc_x != 0) {
                 setenv("GGML_VK_PREALLOC_X", std::to_string(models.prealloc_x).c_str(), 0);

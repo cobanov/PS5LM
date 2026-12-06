@@ -484,12 +484,19 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
         // console (Qwen 3.8 27B, -ub 256).
         return 0.75 + p.state_gib + (m.mmproj.empty() ? 0.0 : 0.25) + (wide || causal_vision ? 0.5 : 0.0) + ub_extra;
     };
+    // Window layers hold the window and one ubatch, padded to 256, whatever
+    // the context (llama.cpp's iSWA cache without --swa-full).
+    auto swa_tokens_for = [&](uint32_t ctx, uint32_t ub) -> uint32_t {
+        return std::min(ctx, (m.swa_window + ub + 255) / 256 * 256);
+    };
     auto kv_for = [&](uint32_t ctx, const char * t, uint32_t ub) -> double {
-        // Window layers hold the window and one ubatch, padded to 256,
-        // whatever the context (llama.cpp's iSWA cache without --swa-full).
-        const uint32_t swa_tokens = std::min(ctx, (m.swa_window + ub + 255) / 256 * 256);
         return (kv_bytes_per_token(m, t) * ctx +
-                m.n_swa_layers * kv_bytes_per_layer_token(m, t) * swa_tokens) / kGiB;
+                m.n_swa_layers * kv_bytes_per_layer_token(m, t) * swa_tokens_for(ctx, ub)) / kGiB;
+    };
+    // Flash attention copies the largest layer: a full-attention one holds the
+    // whole context, a window layer only its window.
+    auto scratch_for = [&](uint32_t ctx, const std::string & t, uint32_t ub) -> uint64_t {
+        return fa_scratch_bytes(m, t, m.n_kv_layers() > m.n_swa_layers ? ctx : swa_tokens_for(ctx, ub), ub);
     };
     p.reserve_gib = reserve_for(p.ubatch, false);
 
@@ -510,9 +517,7 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
             }
             const double kv    = kv_for(ctx, t, p.ubatch);
             const double bias  = m.bias_bytes * ctx * p.ubatch / kGiB;
-            // Flash attention copies the largest layer: a full-attention one
-            // holds the whole context, a window layer only its window.
-            const uint64_t scratch = fa_scratch_bytes(m, t, m.n_kv_layers() > m.n_swa_layers ? ctx : swa_tokens, p.ubatch);
+            const uint64_t scratch = scratch_for(ctx, t, p.ubatch);
             const double total = p.weights_gib + kv + bias + scratch / kGiB + p.state_gib + p.reserve_gib;
             if (total <= budget_gib) {
                 p.fits = true;
@@ -536,12 +541,14 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
             const double res   = reserve_for(ub, true);
             const double kv    = kv_for(p.ctx, p.kv_type.c_str(), ub);
             const double bias  = m.bias_bytes * p.ctx * ub / kGiB;
-            const double total = p.weights_gib + kv + bias + p.state_gib + res;
+            const uint64_t scratch = scratch_for(p.ctx, p.kv_type, ub);
+            const double total = p.weights_gib + kv + bias + scratch / kGiB + p.state_gib + res;
             if (total <= budget_gib) {
-                p.ubatch      = ub;
-                p.reserve_gib = res;
-                p.kv_gib      = kv;
-                p.total_gib   = total;
+                p.ubatch        = ub;
+                p.reserve_gib   = res;
+                p.kv_gib        = kv;
+                p.scratch_bytes = scratch;
+                p.total_gib     = total;
                 break;
             }
         }
