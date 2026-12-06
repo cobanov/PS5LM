@@ -8,6 +8,11 @@ v0.1.x are the upstream payload releases by cobanov.
 ## [Unreleased]
 
 ### Added
+- **A PS5 Pro gives PS5LM 1.19 GiB more.** `param.json` sets `attribute3` bit 23 (`0x400000`),
+  the one a game's PS5 Pro patch sets. On a Pro the title's direct memory pool grows from
+  12.1875 to 13.375 GiB, and the planner uses it by itself: Qwen 3.8 27B UD-Q2_K_XL at 64k gets
+  a `q8_0` cache instead of `q4_0`, at the same speed (177.0 / 29.5 tok/s, was 174.0 / 29.1).
+  A PS5 Fat keeps 12.1875 GiB and runs as before. Checked on both consoles side by side.
 - **Inkling 2 Mini** (Thinking Machines' looped MoE, 26B with 3.4B active) in Suggested, as
   Unsloth's `UD-Q2_K_XL` from `Mainline_Support` (upstream llama.cpp cannot read the files in
   the repository root, which use Unsloth's fork layout). The planner counts its cache slots:
