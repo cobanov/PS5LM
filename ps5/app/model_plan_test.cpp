@@ -19,14 +19,21 @@
 
 namespace {
 
-// A GGUF header with string and uint32 metadata, no tensors.
+// A GGUF header with string and uint32 metadata, and optional tensor directory entries.
 struct Gguf {
     std::string kvs;
-    uint64_t    n = 0;
+    std::string tensors;
+    uint64_t    n   = 0;
+    uint64_t    n_t = 0;
     template <class T> static std::string raw(T v) { return std::string((const char *) &v, sizeof(v)); }
     static std::string str(const std::string & v) { return raw<uint64_t>(v.size()) + v; }
     Gguf & kv(const std::string & k, const std::string & v) { kvs += str(k) + raw<uint32_t>(8) + str(v); n++; return *this; }
     Gguf & kv(const std::string & k, uint32_t v) { kvs += str(k) + raw<uint32_t>(4) + raw(v); n++; return *this; }
+    Gguf & tensor(const std::string & name) {
+        tensors += str(name) + raw<uint32_t>(1) + raw<uint64_t>(1) + raw<uint32_t>(0) + raw<uint64_t>(0);
+        n_t++;
+        return *this;
+    }
     Gguf & kv(const std::string & k, const std::vector<bool> & v) {  // a bool array
         kvs += str(k) + raw<uint32_t>(9) + raw<uint32_t>(7) + raw<uint64_t>(v.size());
         for (bool b : v) {
@@ -43,8 +50,8 @@ struct Gguf {
         n++;
         return *this;
     }
-    // magic, version 3, tensor count, metadata count, metadata
-    std::string bytes() const { return "GGUF" + raw<uint32_t>(3) + raw<uint64_t>(0) + raw(n) + kvs; }
+    // magic, version 3, tensor count, metadata count, metadata, tensor directory
+    std::string bytes() const { return "GGUF" + raw<uint32_t>(3) + raw<uint64_t>(n_t) + raw(n) + kvs + tensors; }
 };
 
 bool has_args(const ps5lm::Plan & p, const char * flag, const char * value) {
@@ -245,6 +252,51 @@ int main(int argc, char ** argv) {
         unlink((at + "/Qwen3.8-27B-UD-IQ2_S.gguf").c_str());
         unlink((at + "/mmproj-Qwen3.8-27B-F16.gguf").c_str());
         rmdir(dir);
+    }
+
+    // Built-in MTP speculative decoding: auto-enabled when the GGUF declares
+    // nextn_predict_layers > 0 on a supported architecture, actually contains
+    // a NextN tensor, and fits within remaining headroom without shrinking ctx/KV.
+    {
+        Gguf mtp_ok;
+        mtp_ok.kv("general.architecture", "qwen35").kv("general.name", "Qwen3.8-27B")
+            .kv("qwen35.block_count", 65u).kv("qwen35.nextn_predict_layers", 1u)
+            .kv("qwen35.attention.head_count", 24u).kv("qwen35.attention.head_count_kv", 4u)
+            .kv("qwen35.embedding_length", 5120u).kv("qwen35.attention.key_length", 256u)
+            .kv("qwen35.attention.value_length", 256u).kv("qwen35.full_attention_interval", 4u)
+            .kv("qwen35.context_length", 262144u)
+            .tensor("blk.0.attn_q.weight").tensor("blk.64.nextn.eh_proj.weight");
+        const ps5lm::ModelInfo mm = ps5lm::read_model_header("Qwen3.8-27B-UD-Q2_K_XL.gguf", mtp_ok.bytes(), 9828981664ull);
+        assert(mm.ok && mm.n_layer == 64 && mm.n_nextn == 1 && mm.has_mtp);
+        const ps5lm::Plan mp = ps5lm::plan_model(mm, budget, 65536);
+        assert(mp.fits && mp.ctx == 65536 && mp.mtp);
+        assert(has_args(mp, "--spec-type", "draft-mtp") && has_args(mp, "--spec-draft-n-max", "2"));
+        assert(std::find(mp.args.begin(), mp.args.end(), "--spec-draft-backend-sampling") != mp.args.end());
+        assert(mp.why.find(", MTP") != std::string::npos);
+
+        // Tight budget: never shrink ctx/KV to fit MTP; drop MTP cleanly instead.
+        ps5lm::ModelInfo no_mtp = mm;
+        no_mtp.n_nextn = 0; no_mtp.has_mtp = false;
+        const ps5lm::Plan base_p = ps5lm::plan_model(no_mtp, budget, 65536, nullptr, ps5lm::kPromptUbatch);
+        const ps5lm::Plan tight  = ps5lm::plan_model(mm, base_p.total_gib + 0.05, 65536, base_p.kv_type.c_str());
+        assert(tight.fits && tight.ctx == base_p.ctx && tight.kv_type == base_p.kv_type && !tight.mtp);
+
+        // Trunk-only GGUF with stray nextn_predict_layers=1 and no NextN tensor: must stay off.
+        Gguf trunk_only;
+        trunk_only.kv("general.architecture", "qwen35").kv("qwen35.block_count", 65u)
+            .kv("qwen35.nextn_predict_layers", 1u).kv("qwen35.attention.head_count", 24u)
+            .kv("qwen35.attention.head_count_kv", 4u).kv("qwen35.embedding_length", 5120u)
+            .kv("qwen35.full_attention_interval", 4u).kv("qwen35.context_length", 262144u)
+            .tensor("blk.0.attn_q.weight");
+        const ps5lm::ModelInfo tm = ps5lm::read_model_header("Qwen3.8-27B-trunk.gguf", trunk_only.bytes(), 9000000000ull);
+        assert(tm.ok && tm.n_nextn == 1 && !tm.has_mtp);
+        assert(!ps5lm::plan_model(tm, budget, 65536).mtp);
+
+        // Decision model or unknown arch: MTP must stay off.
+        ps5lm::ModelInfo dm = mm; dm.decision = "clef";
+        assert(!ps5lm::plan_model(dm, budget).mtp);
+        ps5lm::ModelInfo um = mm; um.arch = "custom_router";
+        assert(!ps5lm::plan_model(um, budget).mtp);
     }
 
     if (argc < 2) {
