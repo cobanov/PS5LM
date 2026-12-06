@@ -1,0 +1,19 @@
+PS5LM: Map tokenizer.ggml.pre == "qwen4" to LLAMA_VOCAB_PRE_TYPE_QWEN35
+(ignore_merges=true, clean_spaces=false).
+
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+index 20357e8ef..78bb703ec 100644
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -2574,6 +2574,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                     tokenizer_pre == "qwen35") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
+                 clean_spaces = false;
++            } else if (
++                    tokenizer_pre == "qwen4") {
++                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
++                ignore_merges = true;
++                clean_spaces = false;
+             } else if (
+                 tokenizer_pre == "stablelm2") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_STABLELM2;
