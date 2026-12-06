@@ -160,6 +160,23 @@ PS5 reserve) default to `-ub 256` (see `docs/FLEET.md`), with `replica_args(...,
 when a tighter context needs a smaller batch. `scripts/bench-ubatch.py` measures speed and memory on
 the console, size by size.
 
+### Built-in MTP speculative decoding (`--spec-type draft-mtp`)
+
+When a chat model's GGUF carries verified NextN/MTP tensors (checked in the tensor directory,
+including the final shard of split GGUFs) on a supported architecture, and the single-layer MTP
+draft context fits inside the remaining headroom without shrinking context length or KV precision,
+the planner automatically adds `--spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-backend-sampling`.
+With `#149` (`0029-server-seqrm-fallback.patch`) on `main`, multi-turn hybrid chats that cannot
+rewind recurrent state fall back cleanly instead of aborting.
+
+Measured on PS5 Slim (`Qwen3.8-27B UD-Q2_K_XL`, 64k `q4_0` KV, `-ub 256`, `--backend-sampling`):
+
+| Workload | No MTP | Auto `draft-mtp` (`n_max=2`) | Delta |
+|---|---|---|---|
+| Stochastic preset (`temp=0.6`, `top_p=0.95`, `top_k=20`) | 21.16 tok/s | 22.85 tok/s (`65/118` accept) | +8.0% |
+| Strict JSON schema grammar | 20.61 tok/s | 26.22 tok/s (`20/26` accept) | +27.2% |
+| Multi-turn chat (Turn 2, prefix cached) | 21.12 tok/s | 23.61 tok/s (`34/58` accept) | +11.8% |
+
 ### Probes
 
 Measurements the app makes only when the PC asks, each on a thread of its own, with the results in

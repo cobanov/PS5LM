@@ -174,8 +174,8 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
         return m;
     }
     r.get<uint32_t>();  // version
-    r.get<uint64_t>();  // tensor count
-    const uint64_t n_kv = r.get<uint64_t>();
+    const uint64_t n_tensors = r.get<uint64_t>();
+    const uint64_t n_kv      = r.get<uint64_t>();
 
     std::map<std::string, uint64_t> ints;  // every scalar, and the largest element of numeric arrays
     std::map<std::string, uint64_t> sums;  // numeric arrays: the sum of their elements
@@ -209,6 +209,32 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
             }
         } else {
             ints[key] = read_int(r, t);
+        }
+    }
+    // When the metadata declares NextN/MTP layers and the file has a tensor
+    // directory, verify at least one NextN tensor is actually present so a
+    // trunk-only file converted without MTP weights is never launched with draft-mtp.
+    bool scanned_mtp      = false;
+    bool found_mtp_tensor = false;
+    if (!r.bad && n_tensors > 0) {
+        const std::string arch_tmp = strs["general.architecture"];
+        const auto nxt_it = ints.find(arch_tmp + ".nextn_predict_layers");
+        if (nxt_it != ints.end() && nxt_it->second > 0) {
+            scanned_mtp = true;
+            Reader tr = r;
+            for (uint64_t ti = 0; ti < n_tensors && !tr.bad; ti++) {
+                const std::string tname = tr.str();
+                const uint32_t    ndims = tr.get<uint32_t>();
+                if (ndims > 8) {
+                    tr.bad = true;
+                    break;
+                }
+                tr.skip((uint64_t) ndims * sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t));
+                if (tname.find(".nextn.") != std::string::npos || tname.find("nextn_") != std::string::npos) {
+                    found_mtp_tensor = true;
+                    break;
+                }
+            }
         }
     }
     if (f) {
@@ -246,7 +272,9 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
     };
     // block_count includes the MTP blocks some files carry (Qwen 3.8's
     // UD-Q2_K_XL has 65); they are not part of the main stack.
-    m.n_layer         = (uint32_t) (num("block_count") - num("nextn_predict_layers"));
+    m.n_nextn         = (uint32_t) num("nextn_predict_layers");
+    m.has_mtp         = m.n_nextn > 0 && (scanned_mtp ? found_mtp_tensor : true);
+    m.n_layer         = (uint32_t) (num("block_count") - m.n_nextn);
     m.n_ff            = (uint32_t) num("feed_forward_length");
     const uint64_t n_head = num("attention.head_count");
     m.n_head_kv       = (uint32_t) num("attention.head_count_kv", n_head);
@@ -341,6 +369,89 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
     return m;
 }
 
+// Architectures where llama.cpp implements --spec-type draft-mtp cleanly
+// (excluding architectures that repurpose nextn_predict_layers as a router layer).
+bool mtp_supported_arch(const std::string & arch) {
+    return arch == "qwen35" || arch == "qwen35moe" || arch == "qwen3next" || arch == "qwen4exp" ||
+           arch == "deepseek32" || arch == "deepseek4" || arch == "deepseek41" || arch == "glm_dsa" ||
+           arch == "bailingmoe3" || arch == "nemotron_h_moe";
+}
+
+// For split GGUFs ("Foo-00001-of-NNNNN.gguf"), trailing NextN/MTP tensors often
+// live in the last shard; return that shard's path if `path` is shard 1.
+std::string split_last_shard(const std::string & path) {
+    const size_t dot = path.rfind('.');
+    if (dot == std::string::npos || lower(path.substr(dot)) != ".gguf" || dot < 15) {
+        return {};
+    }
+    const std::string stem = path.substr(0, dot);
+    const size_t pos = stem.size() - 15;
+    if (stem.compare(pos, 10, "-00001-of-") != 0) {
+        return {};
+    }
+    const std::string total_str = stem.substr(pos + 10, 5);
+    uint32_t total = 0;
+    for (char c : total_str) {
+        if (!std::isdigit((unsigned char) c)) {
+            return {};
+        }
+        total = total * 10 + (uint32_t) (c - '0');
+    }
+    if (total < 2) {
+        return {};
+    }
+    return stem.substr(0, pos) + "-" + total_str + "-of-" + total_str + path.substr(dot);
+}
+
+// Check whether a shard file's GGUF tensor directory contains any NextN tensor.
+bool shard_has_mtp_tensor(const std::string & path) {
+    Reader r;
+    r.f = std::fopen(path.c_str(), "rb");
+    if (!r.f) {
+        return false;
+    }
+    std::setvbuf(r.f, nullptr, _IOFBF, 1 << 20);
+    bool found = false;
+    if (r.get<uint32_t>() == 0x46554747u) {
+        r.get<uint32_t>();  // version
+        const uint64_t n_tensors = r.get<uint64_t>();
+        const uint64_t n_kv      = r.get<uint64_t>();
+        for (uint64_t i = 0; i < n_kv && !r.bad; i++) {
+            r.skip(r.get<uint64_t>());  // key
+            const uint32_t t = r.get<uint32_t>();
+            if (t == STRING) {
+                r.skip(r.get<uint64_t>());
+            } else if (t == ARRAY) {
+                const uint32_t et = r.get<uint32_t>();
+                const uint64_t n  = r.get<uint64_t>();
+                if (et == STRING) {
+                    for (uint64_t j = 0; j < n && !r.bad; j++) {
+                        r.skip(r.get<uint64_t>());
+                    }
+                } else {
+                    r.skip(n * scalar_size(et));
+                }
+            } else {
+                r.skip(scalar_size(t));
+            }
+        }
+        for (uint64_t ti = 0; ti < n_tensors && !r.bad; ti++) {
+            const std::string tname = r.str();
+            const uint32_t    ndims = r.get<uint32_t>();
+            if (ndims > 8) {
+                break;
+            }
+            r.skip((uint64_t) ndims * sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t));
+            if (tname.find(".nextn.") != std::string::npos || tname.find("nextn_") != std::string::npos) {
+                found = true;
+                break;
+            }
+        }
+    }
+    std::fclose(r.f);
+    return found;
+}
+
 }  // namespace
 
 ModelInfo read_model_info(const std::string & path) {
@@ -352,6 +463,12 @@ ModelInfo read_model_info(const std::string & path) {
         std::setvbuf(r.f, nullptr, _IOFBF, 1 << 20);
     }
     ModelInfo m = parse_model_info(r, path, 0);
+    if (m.ok && m.n_nextn > 0 && !m.has_mtp) {
+        const std::string last = split_last_shard(path);
+        if (!last.empty()) {
+            m.has_mtp = shard_has_mtp_tensor(last);
+        }
+    }
     m.mmproj = find_mmproj(path);
     if (!m.mmproj.empty()) {
         struct stat st = {};
@@ -518,12 +635,28 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
         }
     }
 
-    // Step -ub up when headroom allows without giving up context length or KV precision.
+    // Enable built-in MTP speculative decoding (--spec-type draft-mtp) before
+    // stepping -ub up: decode speedup (+8-27% on Qwen 3.8, +40-60% on MoE)
+    // beats a wider prompt batch, while never shrinking context or KV precision.
+    double mtp_kv_gib = 0.0;
+    if (p.fits && m.decision.empty() && m.n_nextn > 0 && m.has_mtp && m.n_layer > 0 && mtp_supported_arch(m.arch)) {
+        const double kv_extra  = m.n_nextn * kv_bytes_per_layer_token(m, p.kv_type) * p.ctx / kGiB;
+        const double mtp_extra = kv_extra + 0.15;  // 1-layer draft context KV + compute reserve
+        if (p.total_gib + mtp_extra <= budget_gib) {
+            p.mtp          = true;
+            mtp_kv_gib     = kv_extra;
+            p.kv_gib      += kv_extra;
+            p.reserve_gib += 0.15;
+            p.total_gib   += mtp_extra;
+        }
+    }
+
+    // Step -ub up when headroom allows without giving up context length, KV precision, or MTP.
     if (p.fits && auto_ubatch) {
         static const uint32_t candidates[] = { 512, 256, 128 };
         for (uint32_t ub : candidates) {
-            const double res   = reserve_for(ub, true);
-            const double kv    = kv_for(p.ctx, p.kv_type.c_str(), ub);
+            const double res   = reserve_for(ub, true) + (p.mtp ? 0.15 : 0.0);
+            const double kv    = kv_for(p.ctx, p.kv_type.c_str(), ub) + mtp_kv_gib;
             const double bias  = m.bias_bytes * p.ctx * ub / kGiB;
             const double total = p.weights_gib + kv + bias + p.state_gib + res;
             if (total <= budget_gib) {
@@ -543,9 +676,10 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
         p.why = why;
         return p;
     }
-    std::snprintf(why, sizeof(why), "%s%uk context, %s cache%s: %.1f of %.1f GiB",
+    std::snprintf(why, sizeof(why), "%s%uk context, %s cache%s%s: %.1f of %.1f GiB",
                   m.decision.empty() ? "" : ("decision model (" + m.decision + "), ").c_str(), p.ctx / 1024,
-                  p.kv_type.c_str(), m.mmproj.empty() ? "" : ", images", p.total_gib, budget_gib);
+                  p.kv_type.c_str(), m.mmproj.empty() ? "" : ", images", p.mtp ? ", MTP" : "",
+                  p.total_gib, budget_gib);
     p.why = why;
 
     p.args = { "-m", m.path, "-ngl", "999", "-fit", "off", "-lm", "none",
@@ -556,6 +690,10 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
                // (32 checkpoints, 8 GiB) are for a PC, and the CPU shares this pool.
                "-ctxcp", "1", "-cram", "0",
                "--host", "0.0.0.0", "--port", "8081" };
+    if (p.mtp) {
+        p.args.insert(p.args.end(), { "--spec-type", "draft-mtp", "--spec-draft-n-max", "2",
+                                      "--spec-draft-backend-sampling" });
+    }
     if (!m.mmproj.empty()) {
         p.args.insert(p.args.end(), { "--mmproj", m.mmproj });
     }

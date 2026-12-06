@@ -34,6 +34,8 @@ struct ModelInfo {
     uint32_t    swa_window      = 0;   // that window, in tokens
     uint32_t    n_ctx_train     = 0;
     uint32_t    n_expert        = 0;   // 0: dense
+    uint32_t    n_nextn         = 0;   // <arch>.nextn_predict_layers (MTP heads)
+    bool        has_mtp         = false;  // true when MTP tensors are present (verified in GGUF tensor dir)
     uint64_t    state_bytes     = 0;   // recurrent state, all layers (f32)
     double      bias_bytes      = 0;   // attention bias buffers, per context token and ubatch token
     std::string mmproj;                // a vision projector beside the model, or empty
@@ -98,6 +100,7 @@ bool causal_projector(const std::string & projector_type);
 
 struct Plan {
     bool        fits = false;
+    bool        mtp  = false;  // built-in NextN/MTP speculative decoding (--spec-type draft-mtp)
     uint32_t    ctx  = 0;
     uint32_t    ubatch = 0;
     std::string kv_type;      // cache type for K and V
