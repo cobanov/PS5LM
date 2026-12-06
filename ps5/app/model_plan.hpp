@@ -98,8 +98,11 @@ bool causal_projector(const std::string & projector_type);
 
 struct Plan {
     bool        fits = false;
+    bool        moe_stream  = false;  // oversized sparse MoE: stream cold experts via --moe-stream
+    bool        stream_rows = false;  // stream large row-indexed PLE/embedding tables (LLAMA_STREAM_ROWS)
     uint32_t    ctx  = 0;
     uint32_t    ubatch = 0;
+    uint32_t    moe_cache_mib = 0;    // GPU MoE LRU cache budget when moe_stream is true
     std::string kv_type;      // cache type for K and V
     double      weights_gib  = 0;
     double      kv_gib       = 0;
