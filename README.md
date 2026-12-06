@@ -65,6 +65,7 @@ no PC while it runs, no cloud and no account.
 | Qwen 3.5 0.8B, Q4_K_M | 0.5 GB | 207 tokens a second |
 | Qwen 3.5 9B, Q4_K_M | 5.3 GB | 55 tokens a second |
 | Qwen 3.8 27B, UD-Q2_K_XL | 9.2 GB | about 20 tokens a second, 64k context |
+| Qwen 4 35B-A3B, UD-IQ2_XXS | 23.4 GB (streamed PLE) | 83–86 tokens a second (MTP2), up to 200–216 on code edits; 34–37 tokens a second at 262k context via [APR streaming](docs/APR-TURBO.md) |
 | d1 Omni 600M, a decision model | 1.1 GB | 3 questions in 0.3 s; a 720p image and 7 questions in 2.9 s |
 
 ### Ternary Bonsai 2
@@ -184,7 +185,7 @@ names, and the cost of each option.
 C++ on [ps5-homebrew-ui](https://github.com/blackbearreloaded/ps5-homebrew-ui), llama.cpp with
 ggml-vulkan on [PS5_Vulkan](https://github.com/mihawk-99/PS5_Vulkan)'s RADV, built on Linux.
 
-[Building](docs/BUILDING.md) · [Console notes](docs/CONSOLE.md) · [Porting](docs/PORTING.md) ·
+[Building](docs/BUILDING.md) · [Console notes](docs/CONSOLE.md) · [APR Turbo](docs/APR-TURBO.md) · [Porting](docs/PORTING.md) ·
 [Research](docs/RESEARCH.md) · [Models that fit](docs/MODELS.md) · [Roadmap](docs/ROADMAP.md) ·
 [Changelog](CHANGELOG.md) · [The original payload](docs/PAYLOAD.md)
 
