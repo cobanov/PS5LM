@@ -389,8 +389,9 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(stored['/data/PS5LM/app-args.txt'].splitlines(), args)
         self.assertIn('/data/PS5LM/unload', stored)
         line = ' '.join(args)
-        for part in ('-c 16384', '-np 2', '-fa on', '-ctk q8_0 -ctv q8_0', '--host 0.0.0.0 --port 8081'):
+        for part in ('-c 16384', '-np 2', '-fa on', '-ctk q8_0 -ctv q8_0', '-b 256 -ub 256', '--host 0.0.0.0 --port 8081'):
             self.assertIn(part, line)
+        self.assertIn('-b 512 -ub 512', ' '.join(devices.replica_args('/m.gguf', 8192, 1, 'q8_0', True, ubatch=512)))
         self.assertIn('-kvu', devices.replica_args('/m.gguf', 8192, 2, 'q8_0', True, unified=True))
         self.assertIn('-c 8192', ' '.join(devices.replica_args('/m.gguf', 8192, 2, 'q8_0', True, unified=True)))
 

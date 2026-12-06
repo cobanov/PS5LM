@@ -459,18 +459,32 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     // kVisionUbatch and is not wide.
     const bool causal_vision = !m.mmproj.empty() && m.decision.empty() && causal_projector(m.projector_type);
     const bool wide = !m.decision.empty() || (!m.mmproj.empty() && !causal_vision);
-    p.ubatch = wide ? 2048 : causal_vision ? kVisionUbatch : std::max<uint32_t>(ubatch, 1);
+    const bool auto_ubatch = !wide && !causal_vision && ubatch == kPromptUbatchAuto;
+    p.ubatch = wide ? 2048 : causal_vision ? kVisionUbatch : auto_ubatch ? kPromptUbatch : ubatch;
     // Compute buffers grow with the ubatch, by about 38 bytes a token for each
     // unit of feed-forward width: on Qwen 3.8 27B (17,408 wide), at 64k with a
     // q4_0 cache, ggml-vulkan's device and host compute buffers took 41 MiB
-    // at -ub 64 and 321 MiB at 512, measured on a PC with the console's shader
-    // paths. The 0.75 GiB above holds the 64 the console was calibrated at.
-    const double ub_extra = !wide && p.ubatch > 64 ? (p.ubatch - 64) * (double) m.n_ff * 38.0 / kGiB : 0.0;
-    // shortcut: 0.5 GiB more compute buffer for the 2048 ubatch is a guess; measure on the console.
-    // A causal vision model keeps the 0.5 as headroom: each photo needs working
-    // memory, and free memory shrank by about 0.5 GiB over 100 photos on the
-    // console (Qwen 3.8 27B, -ub 256).
-    p.reserve_gib = 0.75 + p.state_gib + (m.mmproj.empty() ? 0.0 : 0.25) + (wide || causal_vision ? 0.5 : 0.0) + ub_extra;
+    // at -ub 64 and 321 MiB at 512 (confirmed on console: 1.26 vs 0.98 GiB free).
+    // The 0.75 GiB base holds the 64 the console was calibrated at. If a header
+    // omits feed_forward_length during auto sizing, fall back to 16384 so auto
+    // step-up never assumes larger ubatches are free.
+    auto reserve_for = [&](uint32_t ub, bool conservative_ff) -> double {
+        const double ff = (conservative_ff && m.n_ff == 0) ? 16384.0 : (double) m.n_ff;
+        const double ub_extra = !wide && ub > 64 ? (ub - 64) * ff * 38.0 / kGiB : 0.0;
+        // shortcut: 0.5 GiB more compute buffer for the 2048 ubatch is a guess; measure on the console.
+        // A causal vision model keeps the 0.5 as headroom: each photo needs working
+        // memory, and free memory shrank by about 0.5 GiB over 100 photos on the
+        // console (Qwen 3.8 27B, -ub 256).
+        return 0.75 + p.state_gib + (m.mmproj.empty() ? 0.0 : 0.25) + (wide || causal_vision ? 0.5 : 0.0) + ub_extra;
+    };
+    auto kv_for = [&](uint32_t ctx, const char * t, uint32_t ub) -> double {
+        // Window layers hold the window and one ubatch, padded to 256,
+        // whatever the context (llama.cpp's iSWA cache without --swa-full).
+        const uint32_t swa_tokens = std::min(ctx, (m.swa_window + ub + 255) / 256 * 256);
+        return (kv_bytes_per_token(m, t) * ctx +
+                m.n_swa_layers * kv_bytes_per_layer_token(m, t) * swa_tokens) / kGiB;
+    };
+    p.reserve_gib = reserve_for(p.ubatch, false);
 
     // The longest context first, and at each length the best cache that fits.
     static const uint32_t ctxs[]  = { 262144, 196608, 131072, 65536, 32768, 16384, 8192, 4096 };
@@ -487,11 +501,7 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
             if (!kv_force && std::strcmp(t, "f16") == 0 && ctx > 8192) {
                 continue;
             }
-            // Window layers hold the window and one ubatch, padded to 256,
-            // whatever the context (llama.cpp's iSWA cache without --swa-full).
-            const uint32_t swa_tokens = std::min(ctx, (m.swa_window + p.ubatch + 255) / 256 * 256);
-            const double   kv         = (kv_bytes_per_token(m, t) * ctx +
-                                 m.n_swa_layers * kv_bytes_per_layer_token(m, t) * swa_tokens) / kGiB;
+            const double kv    = kv_for(ctx, t, p.ubatch);
             const double bias  = m.bias_bytes * ctx * p.ubatch / kGiB;
             const double total = p.weights_gib + kv + bias + p.state_gib + p.reserve_gib;
             if (total <= budget_gib) {
@@ -505,6 +515,24 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
         }
         if (p.fits) {
             break;
+        }
+    }
+
+    // Step -ub up when headroom allows without giving up context length or KV precision.
+    if (p.fits && auto_ubatch) {
+        static const uint32_t candidates[] = { 512, 256, 128 };
+        for (uint32_t ub : candidates) {
+            const double res   = reserve_for(ub, true);
+            const double kv    = kv_for(p.ctx, p.kv_type.c_str(), ub);
+            const double bias  = m.bias_bytes * p.ctx * ub / kGiB;
+            const double total = p.weights_gib + kv + bias + p.state_gib + res;
+            if (total <= budget_gib) {
+                p.ubatch      = ub;
+                p.reserve_gib = res;
+                p.kv_gib      = kv;
+                p.total_gib   = total;
+                break;
+            }
         }
     }
 

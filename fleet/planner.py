@@ -12,9 +12,11 @@ import re
 
 MIB = 1024**2
 PRIVATE = tuple(ipaddress.ip_network(c) for c in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8'))
-# llama-server's --ubatch-size as the controller runs it. Sliding-window layers
-# keep the window plus one ubatch, padded to 256 (llama-kv-cache-iswa.cpp).
-UBATCH = 128
+# llama-server's --ubatch-size as the controller runs it. 256 is the PS5 RPC
+# prefill knee (+11% over 128 on 9B and 27B for ~140 MiB compute buffer; 512
+# adds <1% for 2x compute). Sliding-window layers keep the window plus one
+# ubatch, padded to 256 (llama-kv-cache-iswa.cpp).
+UBATCH = 256
 # Cache types llama-server takes for -ctk/-ctv: (values per block, bytes per block).
 CACHE_TYPES = {'f32': (1, 4), 'f16': (1, 2), 'bf16': (1, 2), 'q8_0': (32, 34), 'q5_1': (32, 24),
                'q5_0': (32, 22), 'q4_1': (32, 20), 'q4_0': (32, 18), 'iq4_nl': (32, 18)}

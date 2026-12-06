@@ -106,7 +106,7 @@ it keeps for each block, for any architecture:
   but llama-server loads neither their weights (`load_mtp` is off) nor a cache.
 - **Attention cache:** per-block K, and V rows as wide as the model's widest V,
   since without flash attention llama.cpp pads them (`n_embd_v_gqa_max()`).
-  Sliding-window blocks keep `min(context, window + 128)` tokens padded to 256, from
+  Sliding-window blocks keep `min(context, window + 256)` tokens padded to 256, from
   the file's per-block list or llama.cpp's own pattern for the architecture
   (gpt-oss, Gemma 2/3, Cohere 2, ...). Gemma's shared-KV blocks keep none.
 - **Recurrent state:** Qwen 3.5/3.6/3.8 keep attention every fourth block and a
@@ -594,7 +594,19 @@ at a time:
   about 4 s.
 - MTP doesn't help this load. The drafts were accepted about 90% of the time,
   and it was still slower.
-- `-ub` 256 to 1024 are within 2% of each other.
+- `-ub` 256 to 1024 are within 2% of each other, whereas 128 -> 256 adds ~11%
+  prefill over PS5 RPC for ~140 MiB of compute buffer (4,609-token prompt,
+  1-node PS5 RPC, flash attention on; 2026-12-02), so `fleet/planner.py` sets
+  `UBATCH = 256` and single-PS5 replicas default to `-ub 256`. When a split or
+  local GPU is tight on headroom, `llama_check` / `direct_check` automatically
+  step `--ubatch-size` down (`256 -> 128 -> 64 -> 32` for RPC, `512 -> 256 ->
+  128 -> 64` for local GPU) using `llama-fit-params` so compute buffers never
+  force a context shrink or OOM:
+
+  | Model (1-node PS5 RPC) | `-ub 128` | `-ub 256` | `-ub 512` |
+  |---|---|---|---|
+  | Ornith 1.5 9B Q4_K_M (`64K q8_0`) | 393.1 t/s (`145 MiB`) | 436.2 t/s (+11.0%, `290 MiB`) | 440.1 t/s (+0.9% over 256, `581 MiB`) |
+  | Qwen3.8 27B IQ3_XXS (`32K q4_0`) | 121.1 t/s (`139 MiB`) | 134.7 t/s (+11.2%, `278 MiB`) | 134.7 t/s (0.0% over 256, `557 MiB`) |
 
 ### A reply sent back
 

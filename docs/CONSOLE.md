@@ -131,25 +131,34 @@ What a title has to do differently from a payload, each found by a crash:
 
 ### Prompt batch
 
-llama-server's `-ub` is how many prompt tokens go through the GPU at once. The planner gives language
-models 64 (`kPromptUbatch` in `ps5/app/model_plan.hpp`), what the console has run since the first
-release; decision models and image encoders get 2048. A larger batch needs larger compute buffers.
-Measured on a PC (RTX 3090, ggml-vulkan with cooperative matrices, integer dot products and bf16 off,
-so it takes the console's shader paths): Qwen3.8-27B UD-Q2_K_XL at 64k with a q4_0 cache, flash
-attention on, a 2,048-token prompt and 128 tokens generated, the faster of two runs.
+llama-server's `-ub` is how many prompt tokens go through the GPU at once. The planner first picks the
+longest context and best KV cache at `kPromptUbatch` (64), then steps `-ub` up through `512`, `256`,
+and `128` while the total still fits the device budget (`kPromptUbatchAuto` in `ps5/app/model_plan.hpp`).
+That keeps context length and KV precision intact while giving roomy models faster prompt processing;
+decision models and non-causal image encoders still get 2048. A larger batch needs larger compute
+buffers, about 38 bytes a token per unit of feed-forward width (`0.28 GiB` extra at `-ub 512` on 27B,
+`0.20 GiB` on 9B).
 
-| `-ub` | Device compute buffer | Host compute buffer | Prompt, PC | Generation, PC |
-|---|---|---|---|---|
-| 64 | 27 MiB | 13 MiB | 270 tok/s | 35.1 tok/s |
-| 128 | 54 MiB | 26 MiB | 307 tok/s | 34.9 tok/s |
-| 256 | 108 MiB | 52 MiB | 332 tok/s | 34.4 tok/s |
-| 512 | 216 MiB | 104 MiB | 355 tok/s | 34.2 tok/s |
+Measured on the console (12 GiB pool, flash attention on, 6,830-token prompt, 256 tokens generated):
 
-The speeds are the PC's, not the console's. The buffers carry over: on the console both come from the
-pool, about 38 bytes a token for each unit of feed-forward width, which the planner now counts. With
-the 11.04 GiB a v0.9.1 console had free before a model (#23), the 27B gets 32k at any of these sizes;
-with the 12 GiB pool it keeps 64k at 64 to 256 (11.4 of 11.6 GiB expected) and only just fits at 512.
-`scripts/bench-ubatch.py` measures speed and memory on the console, size by size.
+| Model | Context / KV | `-ub` | Pool free when ready | Prompt | Generation |
+|---|---|---|---|---|---|
+| Qwen3.8-27B UD-Q2_K_XL | 64k / `q4_0` | 64 | 1.26 GiB | 118.1 tok/s | 19.9 tok/s |
+| Qwen3.8-27B UD-Q2_K_XL | 64k / `q4_0` | 128 | 1.22 GiB | 130.4 tok/s | 19.8 tok/s |
+| Qwen3.8-27B UD-Q2_K_XL | 64k / `q4_0` | 256 | 1.14 GiB | 140.2 tok/s | 19.8 tok/s |
+| Qwen3.8-27B UD-Q2_K_XL | 64k / `q4_0` | 512 | 0.98 GiB | 144.5 tok/s | 19.8 tok/s |
+| Qwen3.8-27B UD-Q2_K_XL | 131k / `q4_0` | 128 | 0.06 GiB | 130.4 tok/s | 19.8 tok/s |
+| Ornith-1.5-9B Q4_K_M | 64k / `q8_0` | 64 | 5.27 GiB | 402.8 tok/s | 50.4 tok/s |
+| Ornith-1.5-9B Q4_K_M | 64k / `q8_0` | 256 | — | 484.3 tok/s | 50.4 tok/s |
+| Ornith-1.5-9B Q4_K_M | 64k / `q8_0` | 512 | 5.04 GiB | 499.7 tok/s | 50.3 tok/s |
+| Ornith-1.5-9B Q4_K_M | 262k / `q8_0` | 512 | 1.47 GiB | 497.3 tok/s | 50.3 tok/s |
+
+At 131k on Qwen3.8-27B, `-ub 256` fails to allocate the context while `-ub 128` fits and runs at full
+speed, which is why the console planner steps `-ub` down before touching context length. Fleet-managed
+splits (`fleet/planner.py`) and single-console replicas (`fleet/devices.py`, which keep Fleet's 512 MiB
+PS5 reserve) default to `-ub 256` (see `docs/FLEET.md`), with `replica_args(..., ubatch=...)` available
+when a tighter context needs a smaller batch. `scripts/bench-ubatch.py` measures speed and memory on
+the console, size by size.
 
 ### Probes
 

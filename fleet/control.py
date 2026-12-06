@@ -1148,7 +1148,8 @@ class Fleet:
             self._checkpoint(replica)
             port = self._take_port()
             argv = controller.direct_command(binary, path, gpu['device'], cache_tokens(pool), port, pool['slots'],
-                                             pool['shared_context'], pool['cache_type'], pool['flash_attn'])
+                                             pool['shared_context'], pool['cache_type'], pool['flash_attn'],
+                                             ubatch=replica.check[gpu['id']].get('ubatch', controller.DIRECT_UBATCH))
             return self._run(replica, argv, port, f"loading the model onto {gpu['device']}")
         for device in members:
             self._ensure_worker(device, replica)

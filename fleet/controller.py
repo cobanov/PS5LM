@@ -56,6 +56,7 @@ def command(binary, model_path, placement, port=8081, host='127.0.0.1', api_key=
     if host not in ('127.0.0.1', '0.0.0.0'):
         raise FleetError('The API listens on 127.0.0.1, or on 0.0.0.0 when shared on purpose')
     nodes = placement['nodes']
+    ubatch = placement.get('ubatch', UBATCH)
     return [str(Path(binary).resolve()), '--model', str(Path(model_path).resolve()),
             '--rpc', ','.join(n['endpoint'] for n in nodes),
             '--device', ','.join(n['device'] for n in nodes),
@@ -63,7 +64,7 @@ def command(binary, model_path, placement, port=8081, host='127.0.0.1', api_key=
             '--tensor-split', ','.join(str(v) for v in placement['tensor_split']),
             '--fit', 'off', *cache_args(placement),
             '--load-mode', 'mmap', '--lazy-mode', 'off', '--no-op-offload',
-            '--batch-size', str(UBATCH), '--ubatch-size', str(UBATCH), '--no-warmup',
+            '--batch-size', str(ubatch), '--ubatch-size', str(ubatch), '--no-warmup',
             # Sampling where the logits are, on the worker with the output layer:
             # one token id comes back instead of the logits (about 1 MB a token
             # for a 248k vocabulary). On a PS5 alone, 16.0 -> 18.4 tok/s for
@@ -117,6 +118,11 @@ def check_margin(budget_mib):
     return min(CHECK_MARGIN_MIB, max(1, budget_mib // 8))
 
 
+# Ubatch sizes tried by llama_check(), largest first. Starts at UBATCH (256)
+# and steps down only when compute buffers would eat into check_margin().
+UBATCH_CANDIDATES = (UBATCH, 128, 64, 32)
+
+
 def llama_check(binary, model_path, placement, timeout=300):
     """llama.cpp's own projection of every worker's memory for this placement.
 
@@ -124,35 +130,49 @@ def llama_check(binary, model_path, placement, timeout=300):
     allocating, against the live workers and with the same split and cache
     settings, and prints each device's weights, cache and compute buffers. It
     counts what the estimator leaves to the reserve (compute buffers) and checks
-    the estimator's layout. Returns {worker id: MiB figures}; raises FleetError
-    when a worker would not keep check_margin() of its budget free.
+    the estimator's layout. Starts at UBATCH and automatically steps down
+    through UBATCH_CANDIDATES when compute buffers exceed headroom on any
+    worker, recording the chosen ubatch on placement['ubatch']. Returns
+    {worker id: MiB figures}; raises FleetError when no ubatch keeps
+    check_margin() free on every worker.
     """
     fit = Path(binary).resolve().parent / 'llama-fit-params'
     if not fit.is_file():
         raise FleetError(f'No {fit}; rebuild the host with scripts/build-fleet-host.sh')
     nodes = placement['nodes']
-    args = [str(fit), '--model', str(Path(model_path).resolve()),
+    base = [str(fit), '--model', str(Path(model_path).resolve()),
             '--rpc', ','.join(n['endpoint'] for n in nodes),
             '--device', ','.join(n['device'] for n in nodes),
             '--gpu-layers', 'all', '--split-mode', 'layer',
-            '--tensor-split', ','.join(str(v) for v in placement['tensor_split']), *cache_args(placement),
-            '--batch-size', str(UBATCH), '--ubatch-size', str(UBATCH), '--fit-print', 'on']
-    rows = fit_rows(args, timeout)
-    report, over = {}, []
-    for node in nodes:
-        if node['device'] not in rows:
-            raise FleetError(f"llama-fit-params reported no figures for {node['device']}")
-        weights, cache, compute = rows[node['device']]
-        total = weights + cache + compute
-        report[node['id']] = dict(weights_mib=weights, cache_mib=cache, compute_mib=compute, total_mib=total,
-                                  budget_mib=node['memory_mib'])
-        margin = check_margin(node['memory_mib'])
-        if total + margin > node['memory_mib']:
-            over.append(f"{node['id']} needs {total} MiB (weights {weights}, cache {cache}, compute {compute}) "
-                        f"and {margin} MiB to spare, of {node['memory_mib']} MiB")
-    if over:
-        raise FleetError('llama.cpp projects more memory than the workers have: ' + '; '.join(over))
-    return report
+            '--tensor-split', ','.join(str(v) for v in placement['tensor_split']), *cache_args(placement)]
+    has_window = bool(placement.get('window_tokens'))
+    last_over = []
+    for ubatch in UBATCH_CANDIDATES:
+        rows = fit_rows([*base, '--batch-size', str(ubatch), '--ubatch-size', str(ubatch), '--fit-print', 'on'],
+                        timeout)
+        report, over, can_step = {}, [], True
+        for node in nodes:
+            if node['device'] not in rows:
+                raise FleetError(f"llama-fit-params reported no figures for {node['device']}")
+            weights, cache, compute = rows[node['device']]
+            total = weights + cache + compute
+            report[node['id']] = dict(weights_mib=weights, cache_mib=cache, compute_mib=compute, total_mib=total,
+                                      budget_mib=node['memory_mib'], ubatch=ubatch)
+            margin = check_margin(node['memory_mib'])
+            if total + margin > node['memory_mib']:
+                over.append(f"{node['id']} needs {total} MiB (weights {weights}, cache {cache}, compute {compute}) "
+                            f"and {margin} MiB to spare, of {node['memory_mib']} MiB (ubatch {ubatch})")
+                # Stepping ubatch down cannot help if weights+cache alone already
+                # exceed budget-margin (unless a sliding-window cache can shrink).
+                if weights + (0 if has_window else cache) + margin >= node['memory_mib']:
+                    can_step = False
+        if not over:
+            placement['ubatch'] = ubatch
+            return report
+        last_over = over
+        if not can_step:
+            break
+    raise FleetError('llama.cpp projects more memory than the workers have: ' + '; '.join(last_over))
 
 
 def fit_rows(args, timeout):
@@ -174,45 +194,56 @@ def fit_rows(args, timeout):
 # A model on one of this computer's GPUs, with no RPC: llama.cpp's own batch
 # sizes, which a local GPU handles (the fleet's small ubatch is for consoles).
 DIRECT_BATCH, DIRECT_UBATCH = 2048, 512
+DIRECT_UBATCH_CANDIDATES = (DIRECT_UBATCH, 256, 128, 64)
 
 
-def direct_args(model_path, device, context, slots=1, unified=False, cache_type='f16', flash_attn=False):
+def direct_args(model_path, device, context, slots=1, unified=False, cache_type='f16', flash_attn=False,
+                ubatch=DIRECT_UBATCH):
     placement = dict(context_tokens=context, parallel_sequences=slots, kv_unified=unified,
                      cache_dtype=cache_type, flash_attn=flash_attn)
     return ['--model', str(Path(model_path).resolve()), '--device', device, '--gpu-layers', 'all',
-            *cache_args(placement), '--batch-size', str(DIRECT_BATCH), '--ubatch-size', str(DIRECT_UBATCH)]
+            *cache_args(placement), '--batch-size', str(DIRECT_BATCH), '--ubatch-size', str(ubatch)]
 
 
 def direct_command(binary, model_path, device, context, port, slots=1, unified=False, cache_type='f16',
-                   flash_attn=False):
+                   flash_attn=False, ubatch=DIRECT_UBATCH):
     """llama-server on one local GPU, on loopback (the control server's router is the way in)."""
     # llama-server's prompt cache in RAM, 8 GiB by default, shares the
     # controller with the splits' host processes: a smaller one.
-    return [str(Path(binary).resolve()), *direct_args(model_path, device, context, slots, unified, cache_type, flash_attn),
+    return [str(Path(binary).resolve()),
+            *direct_args(model_path, device, context, slots, unified, cache_type, flash_attn, ubatch=ubatch),
             '--fit', 'off', '--cache-ram', '2048', '--host', '127.0.0.1', '--port', str(port)]
 
 
 def direct_check(binary, model_path, device, free_mib, context, slots=1, unified=False, cache_type='f16',
                  flash_attn=False, timeout=300):
-    """llama.cpp's projection for a model on one local GPU; raises when it would
-    not leave check_margin() of the free memory."""
+    """llama.cpp's projection for a model on one local GPU; steps ubatch down
+    through DIRECT_UBATCH_CANDIDATES when compute buffers exceed headroom, and
+    raises when no ubatch leaves check_margin() of the free memory."""
     if CACHE_TYPES.get(cache_type, (1,))[0] > 1 and not flash_attn:
         raise FleetError('A quantized cache needs flash attention: llama.cpp quantizes V only with it')
     fit = Path(binary).resolve().parent / 'llama-fit-params'
     if not fit.is_file():
         raise FleetError(f'No {fit}; rebuild the host with scripts/build-fleet-host.sh')
-    rows = fit_rows([str(fit), *direct_args(model_path, device, context, slots, unified, cache_type, flash_attn),
-                     '--fit-print', 'on'], timeout)
-    if device not in rows:
-        raise FleetError(f'llama-fit-params reported no figures for {device}')
-    weights, cache, compute = rows[device]
-    total = weights + cache + compute
-    report = dict(weights_mib=weights, cache_mib=cache, compute_mib=compute, total_mib=total, budget_mib=free_mib)
     margin = check_margin(free_mib)
-    if total + margin > free_mib:
-        raise FleetError(f'{device} needs {total} MiB (weights {weights}, cache {cache}, compute {compute}) '
-                         f'and {margin} MiB to spare, with {free_mib} MiB free')
-    return report
+    last_err = ''
+    for ubatch in DIRECT_UBATCH_CANDIDATES:
+        rows = fit_rows([str(fit), *direct_args(model_path, device, context, slots, unified, cache_type, flash_attn,
+                                                ubatch=ubatch),
+                         '--fit-print', 'on'], timeout)
+        if device not in rows:
+            raise FleetError(f'llama-fit-params reported no figures for {device}')
+        weights, cache, compute = rows[device]
+        total = weights + cache + compute
+        report = dict(weights_mib=weights, cache_mib=cache, compute_mib=compute, total_mib=total,
+                      budget_mib=free_mib, ubatch=ubatch)
+        if total + margin <= free_mib:
+            return report
+        last_err = (f'{device} needs {total} MiB (weights {weights}, cache {cache}, compute {compute}) '
+                    f'and {margin} MiB to spare, with {free_mib} MiB free (ubatch {ubatch})')
+        if weights + margin >= free_mib:
+            break
+    raise FleetError(last_err)
 
 
 def checksum(path):
