@@ -1,0 +1,57 @@
+diff --git a/common/common.h b/common/common.h
+--- a/common/common.h
++++ b/common/common.h
+@@ -1113,6 +1113,8 @@
+ 
+     // aborts execution on failure
+     void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
++    // returns false instead of aborting when the memory cannot be rewound to p0
++    bool try_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+     void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
+     void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
+ };
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1682,6 +1682,20 @@
+     }
+ }
+ 
++bool common_memory::try_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
++    auto * mem_tgt = llama_get_memory(ctx_tgt);
++    if (!llama_memory_seq_rm(mem_tgt, seq_id, p0, p1)) {
++        return false;
++    }
++    if (ctx_dft) {
++        auto * mem_dft = llama_get_memory(ctx_dft);
++        if (!llama_memory_seq_rm(mem_dft, seq_id, p0, p1)) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const {
+     common_context_seq_cp(ctx_tgt, seq_id_src, seq_id_dst, p0, p1);
+     if (ctx_dft) {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4793,7 +4793,16 @@
+ 
+                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
+ 
+-                    slot.mem.seq_rm(slot.id, p0, -1);
++                    if (!slot.mem.try_seq_rm(slot.id, p0, -1)) {
++                        // the recurrent state cannot be rewound to p0 (no checkpoint covers it)
++                        // fall back to a full prompt re-processing instead of aborting
++                        SLT_WRN(slot, "cannot rewind the context to p0 = %d, dropping the cache and re-processing the full prompt\n", p0);
++                        slot.mem.seq_rm(slot.id, -1, -1);
++                        slot.prompt.tokens.keep_first(0);
++                        slot.prompt.checkpoints.clear();
++                        slot.stats.n_prompt_cached    = 0;
++                        slot.stats.n_prompt_processed = 0;
++                    }
+ 
+                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
+                     bool wait_shared = false;
