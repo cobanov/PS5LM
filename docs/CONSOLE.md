@@ -160,6 +160,24 @@ PS5 reserve) default to `-ub 256` (see `docs/FLEET.md`), with `replica_args(...,
 when a tighter context needs a smaller batch. `scripts/bench-ubatch.py` measures speed and memory on
 the console, size by size.
 
+### On-device sampling (`--backend-sampling`)
+
+The model planner passes `--backend-sampling` by default for chat models (omitted for decision
+models, which read raw logits off a single forward pass). With patches `0018`, `0035`, and `0036`,
+sampling stays on the GPU across default stochastic presets, strict JSON grammars, lazy tool-call
+grammars, and reasoning budgets, while automatically falling back to host logits for `logprobs`,
+penalties, and `/v1/introspect` (`0009`).
+
+Measured on PS5 Slim (`Ornith-1.5-9B Q4_K_M`, 16k `q8_0` KV, `-ub 256`):
+
+| Workload | Host sampling | `--backend-sampling` | Delta |
+|---|---|---|---|
+| Stochastic preset (`temp=0.6`, `top_p=0.95`, `top_k=20`) | 53.35 tok/s | 54.24 tok/s | +1.7% |
+| Strict JSON schema grammar | 47.11 tok/s | 49.45 tok/s | +5.0% |
+| Tool call (lazy grammar) | 52.70 tok/s | 53.93 tok/s | +2.3% |
+| Reasoning budget (`48` tokens) | 53.24 tok/s | 54.21 tok/s | +1.8% |
+| `logprobs` + `repeat_penalty` (host fallback) | 41.91 tok/s | 41.85 tok/s | 0.0% |
+
 ### Probes
 
 Measurements the app makes only when the PC asks, each on a thread of its own, with the results in
