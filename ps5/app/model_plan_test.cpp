@@ -247,6 +247,67 @@ int main(int argc, char ** argv) {
         rmdir(dir);
     }
 
+    // Split GGUF sets sum all sibling shards, and oversized sparse MoE models
+    // fall back to --moe-stream (with PLE row streaming for qwen4exp) while
+    // oversized dense models are still rejected.
+    {
+        char dir[] = "/tmp/model_plan_split.XXXXXX";
+        assert(mkdtemp(dir));
+        const std::string at = dir;
+        Gguf q4;
+        q4.kv("general.architecture", "qwen4exp").kv("general.name", "Qwen4-35B-A3B")
+            .kv("qwen4exp.block_count", 41u).kv("qwen4exp.nextn_predict_layers", 1u)
+            .kv("qwen4exp.attention.head_count", 16u).kv("qwen4exp.attention.head_count_kv", 2u)
+            .kv("qwen4exp.embedding_length", 2048u).kv("qwen4exp.attention.key_length", 256u)
+            .kv("qwen4exp.attention.value_length", 256u).kv("qwen4exp.full_attention_interval", 4u)
+            .kv("qwen4exp.context_length", 1048576u).kv("qwen4exp.expert_count", 256u)
+            .kv("qwen4exp.ssm.inner_size", 4096u).kv("qwen4exp.ssm.state_size", 128u)
+            .kv("qwen4exp.ssm.group_count", 16u).kv("qwen4exp.ssm.conv_kernel", 4u);
+        const std::string s1 = at + "/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf";
+        const std::string s2 = at + "/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf";
+        {
+            std::ofstream(s1, std::ios::binary) << q4.bytes();
+            std::ofstream(s2, std::ios::binary) << std::string(4096, 'x');
+        }
+        const ps5lm::ModelInfo sm = ps5lm::read_model_info(s1);
+        assert(sm.ok && sm.file_bytes == q4.bytes().size() + 4096);
+        assert(ps5lm::find_preset(sm) && std::string(ps5lm::find_preset(sm)->label) == "Qwen 4");
+        unlink(s1.c_str());
+        unlink(s2.c_str());
+        rmdir(dir);
+
+        // Full 23.4 GB Qwen4-35B-A3B (with and without 857 MiB vision projector):
+        const ps5lm::ModelInfo q4_full =
+            ps5lm::read_model_header("Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf", q4.bytes(), 23385775616ull);
+        const ps5lm::Plan qp = ps5lm::plan_model(q4_full, budget, 65536);
+        assert(qp.fits && qp.moe_stream && qp.stream_rows && qp.moe_cache_mib >= 4096);
+        assert(qp.ctx == 65536 && has_args(qp, "--moe-cache-mib", std::to_string(qp.moe_cache_mib).c_str()));
+        assert(std::find(qp.args.begin(), qp.args.end(), "--moe-stream") != qp.args.end());
+        assert(has_args(qp, "-ctkd", qp.kv_type.c_str()) && has_args(qp, "-ctvd", qp.kv_type.c_str()));
+
+        ps5lm::ModelInfo q4_vis = q4_full;
+        q4_vis.mmproj = "/data/PS5LM/models/qwen4-35b/mmproj-F16.gguf";
+        q4_vis.mmproj_bytes = 899283200ull;
+        q4_vis.projector_type = "qwen3vl_merger";
+        const ps5lm::Plan qvp = ps5lm::plan_model(q4_vis, budget, 262144);
+        assert(qvp.fits && qvp.moe_stream && qvp.stream_rows && qvp.moe_cache_mib >= 4096);
+        assert(has_args(qvp, "--mmproj", q4_vis.mmproj.c_str()));
+
+        // Oversized generic sparse MoE (60 GB, 128 experts) also plans with --moe-stream.
+        ps5lm::ModelInfo big_moe;
+        big_moe.ok = true; big_moe.arch = "qwen3moe"; big_moe.file_bytes = 60ull << 30;
+        big_moe.n_layer = 48; big_moe.n_head_kv = 4; big_moe.key_length = big_moe.value_length = 128;
+        big_moe.n_expert = 128; big_moe.n_ctx_train = 131072;
+        const ps5lm::Plan bmp = ps5lm::plan_model(big_moe, budget, 65536);
+        assert(bmp.fits && bmp.moe_stream && !bmp.stream_rows && bmp.moe_cache_mib >= 4096);
+
+        // Oversized dense model (20 GB, 0 experts) must still be rejected.
+        ps5lm::ModelInfo big_dense;
+        big_dense.ok = true; big_dense.arch = "llama"; big_dense.file_bytes = 20ull << 30;
+        big_dense.n_layer = 32; big_dense.n_head_kv = 8; big_dense.key_length = big_dense.value_length = 128;
+        assert(!ps5lm::plan_model(big_dense, budget).fits);
+    }
+
     if (argc < 2) {
         std::puts("model_plan_test: ok (synthetic only)");
         return 0;

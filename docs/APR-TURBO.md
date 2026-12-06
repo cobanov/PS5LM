@@ -14,7 +14,11 @@ The stack is split into two opt-in layers:
   hybrid attention/MoE models, and speculative decoding (`draft-mtp` + `ngram-mod`).
 
 All streaming paths are **opt-in** (`--moe-stream` or explicit environment variables). Standard
-fully resident models run through the normal Vulkan path unchanged.
+fully resident models run through the normal Vulkan path unchanged. When the PS5LM app's model
+planner (`ps5/app/model_plan.cpp`) encounters a sparse MoE model (`expert_count >= 8`) whose full
+weights exceed available GPU memory, it automatically selects `--moe-stream --moe-cache-mib <auto>`
+(and enables `LLAMA_STREAM_ROWS=1` / `LLAMA_STREAM_TOK_EMBD=1` for `qwen4exp`, plus
+`GGML_VK_PRERECORD=1` without overriding `env.txt`) rather than rejecting the model.
 
 ## What APR Turbo adds
 

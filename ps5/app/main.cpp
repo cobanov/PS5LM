@@ -769,6 +769,14 @@ struct Models {
         model_part.ctx         = p.ctx;
         model_part.kv_type     = p.kv_type;
         model_part.kv_gib      = p.kv_gib;
+        if (p.fits && p.stream_rows) {
+            // Respect any explicit overrides in env.txt (overwrite = 0).
+            setenv("LLAMA_STREAM_ROWS", "1", 0);
+            setenv("LLAMA_STREAM_TOK_EMBD", "1", 0);
+        }
+        if (p.fits && p.moe_stream) {
+            setenv("GGML_VK_PRERECORD", "1", 0);
+        }
         return p.fits ? p.args : std::vector<std::string>{};
     }
 

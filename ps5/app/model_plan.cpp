@@ -341,6 +341,44 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
     return m;
 }
 
+// For split GGUF sets ("Foo-00001-of-00002.gguf"), sum sibling shard sizes so
+// planning sees the whole model rather than shard 1 alone.
+uint64_t split_total_bytes(const std::string & path, uint64_t first_bytes) {
+    const size_t dot = path.rfind('.');
+    if (dot == std::string::npos || lower(path.substr(dot)) != ".gguf" || dot < 15) {
+        return first_bytes;
+    }
+    const std::string stem = path.substr(0, dot);
+    // Expect suffix "-00001-of-NNNNN" (15 chars).
+    const size_t pos = stem.size() - 15;
+    if (stem.compare(pos, 10, "-00001-of-") != 0) {
+        return first_bytes;
+    }
+    uint32_t total_shards = 0;
+    for (size_t i = pos + 10; i < stem.size(); i++) {
+        if (!std::isdigit((unsigned char) stem[i])) {
+            return first_bytes;
+        }
+        total_shards = total_shards * 10 + (uint32_t) (stem[i] - '0');
+    }
+    if (total_shards < 2 || total_shards > 9999) {
+        return first_bytes;
+    }
+    const std::string prefix = stem.substr(0, pos);
+    const std::string tail   = stem.substr(pos + 6) + path.substr(dot);  // "-of-NNNNN.gguf"
+    uint64_t sum = first_bytes;
+    for (uint32_t idx = 2; idx <= total_shards; idx++) {
+        char num[16];
+        std::snprintf(num, sizeof(num), "-%05u", idx);
+        const std::string shard = prefix + num + tail;
+        struct stat st = {};
+        if (stat(shard.c_str(), &st) == 0 && st.st_size > 0) {
+            sum += (uint64_t) st.st_size;
+        }
+    }
+    return sum;
+}
+
 }  // namespace
 
 ModelInfo read_model_info(const std::string & path) {
@@ -352,6 +390,7 @@ ModelInfo read_model_info(const std::string & path) {
         std::setvbuf(r.f, nullptr, _IOFBF, 1 << 20);
     }
     ModelInfo m = parse_model_info(r, path, 0);
+    m.file_bytes = split_total_bytes(path, m.file_bytes);
     m.mmproj = find_mmproj(path);
     if (!m.mmproj.empty()) {
         struct stat st = {};
@@ -396,6 +435,8 @@ const std::vector<Preset> & presets() {
         // Thinking Machines' model card; the GGUF carries the same in general.sampling.*.
         { "inkling", "Inkling 2", "26B MoE, 3.4B active, looped; UD-Q2_K_XL leaves room for a long context",
           { "--temp", "1.0", "--top-p", "1.0", "--top-k", "0", "--min-p", "0" } },
+        { "qwen4", "Qwen 4", "MoE 35B-A3B hybrid with PLE; streams smoothly via APR or --moe-stream",
+          { "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0" } },
         { "qwen3.8", "Qwen 3.8", "27B hybrid Gated DeltaNet; UD-Q2_K_XL holds 64k context on the GPU",
           { "--temp", "0.6", "--top-p", "0.95", "--top-k", "20", "--min-p", "0" } },
         { "qwen3.6", "Qwen 3.6", "MoE 35B-A3B or dense 27B; the MoE decodes fastest",
@@ -536,6 +577,61 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
         }
     }
 
+    // Oversized sparse MoE fallback: when full weights exceed the GPU budget,
+    // stream cold experts on demand via --moe-stream (0040/0042) instead of
+    // rejecting the model. Models that already fit whole above stay untouched.
+    if (!p.fits && m.decision.empty() && m.n_expert >= 8) {
+        const bool qwen4_ple = m.arch == "qwen4exp";
+        const double mmproj_gib = m.mmproj_bytes / kGiB;
+        // Conservative resident non-expert footprint (attention, recurrent, norms,
+        // router, shared experts; qwen4exp also streams PLE + token_embd rows).
+        const double non_expert_gib =
+            (qwen4_ple ? 1.6 : std::min(m.file_bytes / kGiB * 0.25, 2.5)) + mmproj_gib;
+        // Keep an extra 0.5 GiB headroom plus a healthy GPU MoE LRU cache (>= 1.5 GiB).
+        constexpr double kMinCacheGib = 1.5;
+        constexpr double kStreamMarginGib = 0.5;
+        // Prefer keeping >= 4 GiB for the MoE cache before expanding context past 64k,
+        // since cache hit rate dominates streamed decode speed.
+        const auto try_stream = [&](double min_cache_gib) {
+            for (uint32_t ctx : ctxs) {
+                if (ctx > ctx_cap) {
+                    continue;
+                }
+                for (const char * t : types) {
+                    if (kv_force && std::strcmp(t, kv_force) != 0) {
+                        continue;
+                    }
+                    if (!kv_force && std::strcmp(t, "f16") == 0 && ctx > 8192) {
+                        continue;
+                    }
+                    const double kv   = kv_for(ctx, t, p.ubatch);
+                    const double bias = m.bias_bytes * ctx * p.ubatch / kGiB;
+                    const double base = non_expert_gib + kv + bias + p.state_gib + p.reserve_gib + kStreamMarginGib;
+                    const double free_for_cache = budget_gib - base;
+                    if (free_for_cache >= min_cache_gib) {
+                        const uint32_t raw_mib = (uint32_t) (free_for_cache * 1024.0);
+                        const uint32_t cache_mib = (raw_mib / 256u) * 256u;
+                        if (cache_mib >= 1536u) {
+                            p.fits          = true;
+                            p.moe_stream    = true;
+                            p.stream_rows   = qwen4_ple;
+                            p.moe_cache_mib = cache_mib;
+                            p.ctx           = ctx;
+                            p.kv_type       = t;
+                            p.kv_gib        = kv;
+                            p.total_gib     = base - kStreamMarginGib + cache_mib / 1024.0;
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        try_stream(4.0);
+        if (!p.fits) {
+            try_stream(kMinCacheGib);
+        }
+    }
+
     char why[160];
     if (!p.fits) {
         p.total_gib = p.weights_gib + p.state_gib + p.reserve_gib;
@@ -543,9 +639,15 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
         p.why = why;
         return p;
     }
-    std::snprintf(why, sizeof(why), "%s%uk context, %s cache%s: %.1f of %.1f GiB",
-                  m.decision.empty() ? "" : ("decision model (" + m.decision + "), ").c_str(), p.ctx / 1024,
-                  p.kv_type.c_str(), m.mmproj.empty() ? "" : ", images", p.total_gib, budget_gib);
+    if (p.moe_stream) {
+        std::snprintf(why, sizeof(why), "%uk context, %s cache, %u MiB MoE stream%s: %.1f of %.1f GiB",
+                      p.ctx / 1024, p.kv_type.c_str(), p.moe_cache_mib, m.mmproj.empty() ? "" : ", images",
+                      p.total_gib, budget_gib);
+    } else {
+        std::snprintf(why, sizeof(why), "%s%uk context, %s cache%s: %.1f of %.1f GiB",
+                      m.decision.empty() ? "" : ("decision model (" + m.decision + "), ").c_str(), p.ctx / 1024,
+                      p.kv_type.c_str(), m.mmproj.empty() ? "" : ", images", p.total_gib, budget_gib);
+    }
     p.why = why;
 
     p.args = { "-m", m.path, "-ngl", "999", "-fit", "off", "-lm", "none",
@@ -556,6 +658,12 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
                // (32 checkpoints, 8 GiB) are for a PC, and the CPU shares this pool.
                "-ctxcp", "1", "-cram", "0",
                "--host", "0.0.0.0", "--port", "8081" };
+    if (p.moe_stream) {
+        p.args.insert(p.args.end(), { "--moe-stream", "--moe-cache-mib", std::to_string(p.moe_cache_mib) });
+        if (m.arch == "qwen4exp") {
+            p.args.insert(p.args.end(), { "-ctkd", p.kv_type, "-ctvd", p.kv_type });
+        }
+    }
     if (!m.mmproj.empty()) {
         p.args.insert(p.args.end(), { "--mmproj", m.mmproj });
     }
