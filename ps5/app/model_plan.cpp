@@ -556,6 +556,14 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
                // (32 checkpoints, 8 GiB) are for a PC, and the CPU shares this pool.
                "-ctxcp", "1", "-cram", "0",
                "--host", "0.0.0.0", "--port", "8081" };
+    // Sample on the GPU for chat models: avoids full-vocab host logit copies and
+    // saves 100-250 MiB of host output buffers (0035/0036). Patch 0018 keeps
+    // grammars and reasoning budgets on-device with exact host fallback, and
+    // 0009 disables it per-task for /v1/introspect. Decision models read raw
+    // logits directly off one forward pass and do not sample.
+    if (m.decision.empty()) {
+        p.args.push_back("--backend-sampling");
+    }
     if (!m.mmproj.empty()) {
         p.args.insert(p.args.end(), { "--mmproj", m.mmproj });
     }
