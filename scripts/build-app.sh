@@ -42,13 +42,14 @@ export PS5_PAYLOAD_SDK="$sdk" PS5_VULKAN_ROOT="$vk"
 # radv-link.sh takes Clang's builtins from <resource dir>/lib/linux/, where
 # Debian and Arch put them; Fedora keeps them under the target triple. A clang
 # that reports a resource dir with that layout covers both.
-builtins=$(clang --print-file-name=libclang_rt.builtins.a)
-[ -f "$builtins" ] || builtins="$(clang --print-resource-dir)/lib/linux/libclang_rt.builtins-x86_64.a"
+host_clang=${PS5_CLANG:-clang}
+builtins=$("$host_clang" --print-file-name=libclang_rt.builtins.a)
+[ -f "$builtins" ] || builtins="$("$host_clang" --print-resource-dir)/lib/linux/libclang_rt.builtins-x86_64.a"
 shim="$root/.deps/clang-shim"
 mkdir -p "$shim/resource/lib/linux"
 ln -sf "$builtins" "$shim/resource/lib/linux/libclang_rt.builtins-x86_64.a"
-printf '#!/bin/sh\n[ "$1" = --print-resource-dir ] && { echo "%s"; exit 0; }\nexec clang "$@"\n' \
-    "$shim/resource" > "$shim/clang"
+printf '#!/bin/sh\n[ "$1" = --print-resource-dir ] && { echo "%s"; exit 0; }\nexec "%s" "$@"\n' \
+    "$shim/resource" "$host_clang" > "$shim/clang"
 chmod +x "$shim/clang"
 
 # The Vulkan and SPIR-V headers, copied out of the host's /usr/include so the
@@ -73,9 +74,7 @@ fi
 # elfldr when no ftpsrv answers (connect_ftp_writer in ps5/app/ftp_writer.hpp).
 # Payloads write to /data at full speed, the title does not after 2.2 GB.
 # patches/ftpsrv puts it on 127.0.0.1:2123 only, as ps5lm-ftpsrv.
-for p in "$root"/patches/ftpsrv/*.patch; do
-    git -C "$ftpsrv" apply --reverse --check "$p" 2>/dev/null || git -C "$ftpsrv" apply "$p"
-done
+"$root/scripts/apply-patches.sh" "$ftpsrv" "$root"/patches/ftpsrv/*.patch
 mkdir -p "$out/ftpsrv"
 make -C "$ftpsrv" -f Makefile.ps5 PS5_PAYLOAD_SDK="$sdk" ELF="$out/ftpsrv/ps5lm-ftpsrv.elf" > "$out/ftpsrv.build.log" 2>&1 ||
     { tail -30 "$out/ftpsrv.build.log" >&2; exit 1; }
@@ -91,7 +90,7 @@ cmake -S "$llama" -B "$out/llama" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$cxxflags" \
     -DBUILD_SHARED_LIBS=OFF -DGGML_BACKEND_DL=OFF -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=OFF \
-    -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DGGML_AVX512=OFF \
+    -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DGGML_AVX512=OFF \
     -DGGML_OPENMP=OFF -DGGML_CCACHE=OFF -DGGML_VULKAN=ON -DGGML_RPC=ON -DGGML_RPC_RDMA=OFF \
     -DVulkan_INCLUDE_DIR="$headers/include" -DVulkan_LIBRARY="$archive" \
     -DVulkan_GLSLC_EXECUTABLE="$(command -v glslc)" -DSPIRV-Headers_DIR="$headers/cmake" \
@@ -137,7 +136,8 @@ if [ -e "${sdk_patches[0]}" ]; then
     heap_lib=("$heap/libps5lm_heap.a")
     heap_link=(--why-extract="$out/why-extract.txt")
 fi
-cxx() { "$root/ps5/app/ps5cxx" -std=c++17 -O2 -ffunction-sections -fdata-sections "${heap_cflags[@]}" "$@"; }
+# -target x86_64-sie-ps5 already enables -target-cpu znver2 (AVX2/SSE4.2/CRC32/PCLMUL/BMI2).
+cxx() { "$root/ps5/app/ps5cxx" -std=c++17 -O3 -ffunction-sections -fdata-sections "${heap_cflags[@]}" "$@"; }
 cxx -std=c++20 -fexceptions -fcxx-exceptions -frtti -I "$headers/include" -I "$llama/ggml/include" -I "$root/third_party/ps5-homebrew-ui/src" \
     -I "$glsdk/include" -DGL_GLEXT_PROTOTYPES=1 \
     -c "$root/ps5/app/main.cpp" -o "$obj/main.o"
@@ -157,7 +157,7 @@ cxx -std=c++20 -fexceptions -fcxx-exceptions -c "$root/ps5/app/rpc_park_writer.c
 cxx -std=c++20 -fexceptions -fcxx-exceptions -c "$root/ps5/app/heap_info.cpp" -o "$obj/heap_info.o"
 cxx -std=c++20 -fexceptions -fcxx-exceptions -c "$root/ps5/app/prompt_cache_writer.cpp" -o "$obj/prompt_cache_writer.o"
 cxx -std=c++20 -fexceptions -fcxx-exceptions -I "$llama/vendor" -I "$root/ps5/app" -I "$root/third_party/ps5-homebrew-ui/src" -c "$root/ps5/app/activity.cpp" -o "$obj/activity.o"
-"$root/ps5/app/ps5cc" -O2 -I "$llama/vendor/hash" -c "$llama/vendor/hash/sha256/sha256.c" -o "$obj/sha256.o"
+"$root/ps5/app/ps5cc" -O3 -I "$llama/vendor/hash" -c "$llama/vendor/hash/sha256/sha256.c" -o "$obj/sha256.o"
 "$root/ps5/app/ps5cc" -O2 -c "$root/ps5/app/compat_app.c" -o "$obj/compat_app.o"
 # In an archive, so --exclude-libs keeps them local: a stub module defines some
 # of the same names, and lld would otherwise export ours to interpose them,
@@ -281,6 +281,11 @@ done
 log_wraps=()
 for f in printf fprintf vprintf vfprintf puts fputs fputc putc putchar fwrite abort; do log_wraps+=("--wrap=$f"); done
 radv_link_flags=("${flags[@]}" --wrap=sceAgcInit "${log_wraps[@]}")
+# llama.cpp moved the embedded UI from tools/ui to ui/apps/chat; drop any stale
+# build archive from an older tree so it cannot shadow ui/apps/chat/libllama-ui.a.
+[ -d "$llama/tools/ui" ] || rm -rf -- "$out/llama/tools/ui"
+# Note: --gc-sections is omitted on prospero-lld so RADV's weak dispatch table
+# (--whole-archive libvulkan_radeon.ps5.a) and ps5-pie.ld's unKEEPed tables stay intact.
 mapfile -t libs < <(find "$out/llama" -name '*.a' | sort)
 "$sdk/bin/prospero-lld" "${radv_linker_script[@]}" --eh-frame-hdr "${radv_link_flags[@]}" \
     --version-script "$vk/tooling/native/app-symbols.map" --exclude-libs=ALL "${heap_link[@]}" \

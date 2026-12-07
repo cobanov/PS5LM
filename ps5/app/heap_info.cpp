@@ -98,3 +98,10 @@ int heap_requests_in_flight() {
 }
 
 }  // namespace ps5lm
+
+// Weak-hook bridge for llama-server prompt cache operations (patches/0043):
+// release empty 2 MiB title-heap segments back to PS5's DirectMemory pool
+// immediately after disk cache save, load, or RAM-to-disk spillover.
+extern "C" void ps5lm_heap_trim(void) {
+    (void) ps5lm::heap_trim();
+}

@@ -21,16 +21,10 @@ fi
 # Incremental: rebuilds mbedTLS only when its version or configuration changed.
 "$root/scripts/build-mbedtls.sh"
 
-# The PS5 changes to llama.cpp live in patches/ and go onto the submodule's
-# working tree; a patch that is already applied is skipped.
-for p in "$root"/patches/*.patch; do
-    [ -e "$p" ] || continue
-    if git -C "$llama" apply --reverse --check "$p" 2>/dev/null; then
-        continue
-    fi
-    git -C "$llama" apply "$p"
-    echo "build-llama: applied $(basename "$p")"
-done
+# The PS5 changes to llama.cpp live in patches/; apply-patches.sh tracks the
+# exact applied set so overlapping patches (0020/0043/0044/0045) and prior
+# build-app.sh fleet patches remain idempotent across re-runs.
+"$root/scripts/apply-patches.sh" "$llama" "$root"/patches/*.patch
 
 # The build tree used to be configured from llama.cpp directly; ps5/ is the
 # top-level project now, and CMake refuses a tree from another source dir.
@@ -71,7 +65,7 @@ std_libs="$std_libs $mbedtls/lib/libmbedcrypto.a $mbedtls/lib/libeverest.a $mbed
     -DGGML_NATIVE=OFF \
     -DGGML_BACKEND_DL=OFF \
     -DGGML_CPU_ALL_VARIANTS=OFF \
-    -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
+    -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
     -DGGML_AVX512=OFF \
     -DGGML_OPENMP=OFF \
     -DGGML_CCACHE=OFF \
