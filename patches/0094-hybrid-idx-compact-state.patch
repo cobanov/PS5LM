@@ -188,7 +188,7 @@
 +namespace {
 +
 +constexpr uint32_t COMPACT_STATE_MAGIC   = 0x43504B31; // "CPK1"
-+constexpr uint32_t COMPACT_STATE_VERSION = 1;
++constexpr uint32_t COMPACT_STATE_VERSION = 2;
 +
 +struct compact_seq_state {
 +    llama_seq_id seq_id  = -1;
@@ -199,18 +199,44 @@
 +    std::vector<uint32_t> tail_rows;
 +};
 +
-+void compact_write_row(llama_io_write_i & io, const ggml_tensor * t, uint32_t row) {
-+    const size_t row_size = ggml_row_size(t->type, t->ne[0]);
-+    std::vector<uint8_t> buf(row_size);
-+    ggml_backend_tensor_get(t, buf.data(), (size_t) row * t->nb[1], row_size);
-+    io.write(buf.data(), row_size);
++template <typename SlotT>
++void compact_write_rows(llama_io_write_i & io, ggml_tensor * t, const std::vector<SlotT> & slots, size_t row_size) {
++    const int64_t n_rows = t->ne[1];
++    size_t i = 0;
++    while (i < slots.size()) {
++        const int64_t sl = (int64_t) slots[i];
++        if (sl < 0 || sl >= n_rows) {
++            throw std::runtime_error("compact kpool row out of range");
++        }
++        size_t j = i + 1;
++        if ((size_t) t->nb[1] == row_size) {
++            while (j < slots.size() && (int64_t) slots[j] == sl + (int64_t) (j - i)) {
++                ++j;
++            }
++        }
++        io.write_tensor(t, (size_t) sl * t->nb[1], (j - i) * row_size);
++        i = j;
++    }
 +}
 +
-+void compact_read_row(llama_io_read_i & io, ggml_tensor * t, uint32_t row) {
-+    const size_t row_size = ggml_row_size(t->type, t->ne[0]);
-+    std::vector<uint8_t> buf(row_size);
-+    io.read(buf.data(), row_size);
-+    ggml_backend_tensor_set(t, buf.data(), (size_t) row * t->nb[1], row_size);
++template <typename SlotT>
++void compact_read_rows(llama_io_read_i & io, ggml_tensor * t, const std::vector<SlotT> & slots, size_t row_size) {
++    const int64_t n_rows = t->ne[1];
++    size_t i = 0;
++    while (i < slots.size()) {
++        const int64_t sl = (int64_t) slots[i];
++        if (sl < 0 || sl >= n_rows) {
++            throw std::runtime_error("compact kpool row out of range");
++        }
++        size_t j = i + 1;
++        if ((size_t) t->nb[1] == row_size) {
++            while (j < slots.size() && (int64_t) slots[j] == sl + (int64_t) (j - i)) {
++                ++j;
++            }
++        }
++        io.read_tensor(t, (size_t) sl * t->nb[1], (j - i) * row_size);
++        i = j;
++    }
 +}
 +
 +uint32_t compact_tail_count(const llama_memory_hybrid_idx::kpool_layout::seq & sq, uint32_t kpool) {
@@ -232,20 +258,15 @@
 +        return;
 +    }
 +
-+    // a partial (SWA-only) state is empty for a cache without SWA: the indexer metadata and the compact
-+    // pool section must be skipped together, or the checkpoint would be read back out of alignment
 +    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && mem_idx->get_swa_type() == LLAMA_SWA_TYPE_NONE) {
 +        mem_idx->state_write(io, seq_id, flags);
 +        return;
 +    }
 +
-+    // the compact indexer cache owns no KV tensors: write its cells and pool mapping, not the data of mem_idx
 +    mem_idx->state_write(io, seq_id, flags | LLAMA_STATE_SEQ_FLAGS_META_ONLY);
 +
-+    if (!kpool_lay) {
-+        const_cast<llama_memory_hybrid_idx *>(this)->kpool_layout_update();
-+    }
-+    const auto & lay = *kpool_lay;
++    // refresh even when a layout exists: seq_rm/clear/state_drop mutate mem_idx and only mark it stale
++    const auto & lay = const_cast<llama_memory_hybrid_idx *>(this)->kpool_layout_update();
 +
 +    const uint32_t kpool   = get_kpool();
 +    const uint32_t kv_size = mem_idx->get_size();
@@ -301,44 +322,26 @@
 +        io.write(&e.strm,    sizeof(e.strm));
 +        io.write(&e.n_pools, sizeof(e.n_pools));
 +        io.write(&e.n_tail,  sizeof(e.n_tail));
-+        for (const int32_t sl : e.pool_slots) {
-+            io.write(&sl, sizeof(sl));
-+        }
-+        for (const uint32_t r : e.tail_rows) {
-+            io.write(&r, sizeof(r));
-+        }
 +    }
 +
 +    for (const auto & e : entries) {
 +        for (size_t il = 0; il < compact_pool_k.size(); ++il) {
-+            const auto * pk = compact_pool_k[il];
-+            const auto * rk = compact_raw_k[il];
++            auto * pk = compact_pool_k[il];
++            auto * rk = compact_raw_k[il];
 +            if (!pk || !rk) {
 +                continue;
 +            }
-+            for (const int32_t sl : e.pool_slots) {
-+                compact_write_row(io, pk, (uint32_t) sl);
-+            }
-+            for (const uint32_t r : e.tail_rows) {
-+                compact_write_row(io, rk, r);
-+            }
++            compact_write_rows(io, pk, e.pool_slots, row_size);
++            compact_write_rows(io, rk, e.tail_rows, row_size);
 +        }
 +    }
 +}
 +
 +void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-+    // note: repeats llama_memory_hybrid::state_read
-+    // the indexer needs the attention cache's cells, and a half-failed restore must leave all three caches alike
-+
-+    // [TAG_HYBRID_IDX_SINFO]
-+    // the indexer restore adopts the attention cache's layout instead of searching for cells of its own
-+    // two find_slot calls agree only while both caches see the same occupancy, which a restore cannot promise
 +    llama_kv_cache::slot_info_vec_t sinfos_attn;
 +
 +    try {
-+        // the indexer cache has the SWA type of the attention cache, so both read the same partial state
 +        get_mem_attn()->state_read_sinfo(io, seq_id, flags, mem_idx ? &sinfos_attn : nullptr, nullptr);
-+
 +        get_mem_recr()->state_read(io, seq_id, flags);
 +
 +        if (!mem_idx) {
@@ -347,7 +350,6 @@
 +
 +        if (!compact_kpool) {
 +            mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
-+            // a restore that rewrites cells does it behind the pool layout's back
 +            if (!sinfos_attn.empty()) {
 +                mem_idx_stale_set(seq_id, 0);
 +            }
@@ -402,6 +404,9 @@
 +        if (n_seq > (uint32_t) LLAMA_MAX_SEQ) {
 +            throw std::runtime_error("compact kpool state sequence count out of range");
 +        }
++        if (seq_id >= 0 && n_seq > 1) {
++            throw std::runtime_error("compact kpool state has more than one sequence for a single-slot restore");
++        }
 +
 +        std::vector<compact_seq_state> entries(n_seq);
 +        for (auto & e : entries) {
@@ -412,31 +417,25 @@
 +            if (e.n_pools > compact_pool_live_cap + COMPACT_POOL_DUMP || e.n_tail > COMPACT_RAW_RING) {
 +                throw std::runtime_error("compact kpool state pool or tail count out of range");
 +            }
-+            e.pool_slots.resize(e.n_pools);
-+            e.tail_rows.resize(e.n_tail);
-+            for (auto & sl : e.pool_slots) {
-+                io.read(&sl, sizeof(sl));
-+            }
-+            for (auto & r : e.tail_rows) {
-+                io.read(&r, sizeof(r));
-+            }
 +        }
 +
 +        // rebuild the pool layout from the restored cells; the fresh slots are where the saved keys go
 +        const auto & lay = kpool_layout_update();
 +
 +        for (const auto & e : entries) {
-+            if (e.seq_id < 0 || e.seq_id >= (llama_seq_id) LLAMA_MAX_SEQ) {
++            const llama_seq_id dst = (seq_id >= 0) ? seq_id : e.seq_id;
++            if (dst < 0 || dst >= (llama_seq_id) LLAMA_MAX_SEQ) {
 +                throw std::runtime_error("compact kpool state sequence out of range");
 +            }
-+            const auto & sq = lay.seqs[e.seq_id];
-+            if (e.strm != sq.strm || e.n_pools != sq.pool_slots.size() || e.n_tail != compact_tail_count(sq, kpool)) {
++            const auto & sq = lay.seqs[dst];
++            if (e.n_pools != sq.pool_slots.size() || e.n_tail != compact_tail_count(sq, kpool)) {
 +                throw std::runtime_error("compact kpool state does not match the restored layout");
 +            }
 +        }
 +
 +        for (const auto & e : entries) {
-+            const auto & sq = lay.seqs[e.seq_id];
++            const llama_seq_id dst = (seq_id >= 0) ? seq_id : e.seq_id;
++            const auto & sq = lay.seqs[dst];
 +            const size_t pool_end = sq.pools.empty() ? 0 : (size_t) sq.pools.back() + kpool;
 +            std::vector<uint32_t> tail_rows;
 +            for (size_t j = pool_end; j < sq.cells.size(); ++j) {
@@ -449,12 +448,8 @@
 +                if (!pk || !rk) {
 +                    continue;
 +                }
-+                for (const int32_t sl : sq.pool_slots) {
-+                    compact_read_row(io, pk, (uint32_t) sl);
-+                }
-+                for (const uint32_t r : tail_rows) {
-+                    compact_read_row(io, rk, r);
-+                }
++                compact_read_rows(io, pk, sq.pool_slots, row_size);
++                compact_read_rows(io, rk, tail_rows, row_size);
 +            }
 +        }
 +
@@ -464,12 +459,17 @@
 +        } else {
 +            mem_idx_stale.fill(POS_CLEAN);
 +        }
++        // a restored layout invalidates set_input_kpool()'s cached incremental pointers
++        kpool_lay->inc_pcell_ptr = nullptr;
++        ++kpool_lay->epoch;
 +
-+    } catch (...) {
-+        // a half-restored context is the one state the indexer cannot fix by itself: attention holds new cells, the indexer old ones
-+        // drop what was being restored from all of them, which is a state they do agree on.
++    } catch (const std::exception & err) {
++        LLAMA_LOG_ERROR("%s: compact state read failed: %s\n", __func__, err.what());
 +        state_drop(seq_id);
-+
++        throw;
++    } catch (...) {
++        LLAMA_LOG_ERROR("%s: compact state read failed (unknown exception)\n", __func__);
++        state_drop(seq_id);
 +        throw;
 +    }
 +}
