@@ -118,7 +118,8 @@ struct Plan {
 // kv_force: one cache type ("f16", "q8_0", "q4_0") instead of the best that fits.
 // ubatch: prompt batch for a language model (0 = auto step-up 512/256/128/64 within budget).
 Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap = 65536, const char * kv_force = nullptr,
-                uint32_t ubatch = kPromptUbatchAuto);
+                uint32_t ubatch = kPromptUbatchAuto, const char * disk_cache_mode = "off",
+                uint32_t disk_cache_mib = 4096, const char * disk_cache_dir = "/data/PS5LM/cache/prompts");
 
 // Every .gguf in the given folders (not recursive), sorted by name. Split
 // files are listed by their first part only.
