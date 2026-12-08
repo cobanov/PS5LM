@@ -82,18 +82,18 @@
              ggml_context * ctx = ggml_init(params);
              if (!ctx) {
                  throw std::runtime_error("failed to create compact kpool ggml context");
-@@ -104,8 +104,8 @@
+@@ -104,7 +104,9 @@
          };
  
          uint32_t n_qsa_layers = 0;
 -        for (uint32_t il = 0; il < n_layer; ++il) {
--            if (!filter_idx((int32_t) il)) {
 +        for (uint32_t il = 0; il < n_layer_all; ++il) {
-+            if (!filter_idx((int32_t) il) && il + 1 != n_layer_all) {
++            // filter_idx is context-specific: the trunk excludes the MTP layer (il >= n_layer()),
++            // the draft context keeps only it, so this loop allocates exactly the right layers
+             if (!filter_idx((int32_t) il)) {
                  continue;
              }
-             ggml_backend_dev_t dev = offload ? model.dev_layer((int) il) : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-@@ -345,85 +345,6 @@
+@@ -345,85 +347,6 @@
  ggml_tensor * llama_memory_hybrid_idx::get_compact_pool_k(int32_t il) const {
      GGML_ASSERT(il >= 0 && (size_t) il < compact_pool_k.size() && compact_pool_k[il] != nullptr);
      return compact_pool_k[il];
@@ -179,7 +179,7 @@
  }
  
  // Which cells of a sequence make up which pool, for the whole cache.
-@@ -459,6 +380,333 @@
+@@ -459,6 +382,333 @@
      mutable uint32_t     inc_n_kv      = 0;
      mutable uint64_t     inc_epoch     = 0;
  };
