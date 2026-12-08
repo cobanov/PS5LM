@@ -8,6 +8,13 @@ v0.1.x are the upstream payload releases by cobanov.
 ## [Unreleased]
 
 ### Added
+- **USB keyboard, USB mouse, and HDMI-CEC TV remote input** on the native
+  dashboard: type prompts directly with a keyboard, navigate and click pages,
+  rows, hints, and dialogs with a mouse (with an auto-hiding cursor), or use a
+  TV remote over HDMI-CEC. DualSense behavior and hints stay unchanged unless
+  keyboard/mouse input is used.
+  - Limits: US ANSI keyboard layout only; NKRO gaming keyboards must be
+    switched to 6KRO/BIOS mode.
 - **A PS5 Pro gives PS5LM 1.19 GiB more.** `param.json` sets `attribute3` bit 23 (`0x400000`),
   the one a game's PS5 Pro patch sets. On a Pro the title's direct memory pool grows from
   12.1875 to 13.375 GiB, and the planner uses it by itself: Qwen 3.8 27B UD-Q2_K_XL at 64k gets
