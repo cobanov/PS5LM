@@ -54,10 +54,51 @@
          if (!res) {
 --- a/src/llama-memory-hybrid-idx.cpp
 +++ b/src/llama-memory-hybrid-idx.cpp
-@@ -347,85 +347,6 @@
-     return compact_pool_k[il];
- }
+@@ -78,15 +78,15 @@
+     }()),
+     compact_bufs(no_alloc) {
+     if (compact_kpool && mem_idx) {
+-        const uint32_t n_layer     = model.hparams.n_layer();
++        const uint32_t n_layer_all = model.hparams.n_layer_all;
+         const uint32_t kpool       = model.hparams.indexer_kpool;
+         const uint32_t n_stream_kv = mem_idx->get_n_stream();
+         const uint32_t idx_dim     = model.hparams.indexer_head_size;
+         compact_pool_live_cap = (kv_size / kpool + 1) * n_stream_kv;
+         const uint32_t pool_rows = compact_pool_live_cap + COMPACT_POOL_DUMP;
  
+-        compact_raw_k.assign(n_layer, nullptr);
+-        compact_pool_k.assign(n_layer, nullptr);
++        compact_raw_k.assign(n_layer_all, nullptr);
++        compact_pool_k.assign(n_layer_all, nullptr);
+ 
+         std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+         auto get_ctx = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+@@ -94,7 +94,7 @@
+             if (it != ctx_map.end()) {
+                 return it->second;
+             }
+-            ggml_init_params params = { ggml_tensor_overhead() * 2 * (n_layer + 2), nullptr, true };
++            ggml_init_params params = { ggml_tensor_overhead() * 2 * (n_layer_all + 2), nullptr, true };
+             ggml_context * ctx = ggml_init(params);
+             if (!ctx) {
+                 throw std::runtime_error("failed to create compact kpool ggml context");
+@@ -104,8 +104,8 @@
+         };
+ 
+         uint32_t n_qsa_layers = 0;
+-        for (uint32_t il = 0; il < n_layer; ++il) {
+-            if (!filter_idx((int32_t) il)) {
++        for (uint32_t il = 0; il < n_layer_all; ++il) {
++            if (!filter_idx((int32_t) il) && il + 1 != n_layer_all) {
+                 continue;
+             }
+             ggml_backend_dev_t dev = offload ? model.dev_layer((int) il) : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+@@ -345,85 +345,6 @@
+ ggml_tensor * llama_memory_hybrid_idx::get_compact_pool_k(int32_t il) const {
+     GGML_ASSERT(il >= 0 && (size_t) il < compact_pool_k.size() && compact_pool_k[il] != nullptr);
+     return compact_pool_k[il];
+-}
+-
 -void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
 -    llama_memory_hybrid::state_write(io, seq_id, flags);
 -
@@ -135,11 +176,9 @@
 -    }
 -
 -    return res;
--}
--
+ }
+ 
  // Which cells of a sequence make up which pool, for the whole cache.
- struct llama_memory_hybrid_idx::kpool_layout {
-     struct seq {
 @@ -459,6 +380,333 @@
      mutable uint32_t     inc_n_kv      = 0;
      mutable uint64_t     inc_epoch     = 0;
