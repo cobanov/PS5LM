@@ -1224,10 +1224,10 @@ int main(int, char **) {
             // server reads LLAMA_INTROSPECT when its thread starts, below. The
             // setting wins over env.txt, so the row always says what the server does.
             setenv("LLAMA_INTROSPECT", models.settings.introspect ? "1" : "0", 1);
-            // Flash attention's f16 copy of a quantized cache at the planned
-            // context, made whole the first time it is needed instead of
-            // growing during a chat (patches/0043). env.txt, read earlier,
-            // keeps its own value.
+            // Flash attention's f16 copy of the cache (a quantized one, or an
+            // f16 one from -ub 256) at the planned context, made whole the
+            // first time it is needed instead of growing during a chat
+            // (patches/0046). env.txt, read earlier, keeps its own value.
             if (models.prealloc_x != 0) {
                 setenv("GGML_VK_PREALLOC_X", std::to_string(models.prealloc_x).c_str(), 0);
                 ps5lm::log_line("attention scratch %s bytes, whole at the first prompt\n", getenv("GGML_VK_PREALLOC_X"));

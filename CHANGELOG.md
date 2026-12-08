@@ -287,15 +287,16 @@ v0.1.x are the upstream payload releases by cobanov.
   build against one CPU RPC worker, with and without flash attention.
 
 ### Fixed
-- **Free memory no longer shrinks as a chat grows with a quantized cache** (#98). With a `q8_0` or
-  `q4_0` cache, ggml-vulkan's flash attention copies a layer's K and V to f16 in a scratch buffer
-  (`prealloc_x`) for every prompt batch of 64 tokens or more, sized to the context so far: as a
-  chat grew the buffer was replaced by a larger one, the old one freed only later, and a plan that
-  fit at load could run the pool out mid-chat. `patches/0043` makes the buffer once, at the size
+- **Free memory no longer shrinks as a chat grows** (#98). With a `q8_0` or `q4_0` cache,
+  ggml-vulkan's flash attention copies a layer's K and V to f16 in a scratch buffer (`prealloc_x`)
+  for every prompt batch of 64 tokens or more, and on the PS5's AMD GPU an `f16` cache too (its
+  rows are strided) for batches of 256 or more, the `-ub` the planner now steps up to. The copy is
+  sized to the context so far: as a chat grew the buffer was replaced by a larger one, the old one
+  freed only later, and a plan that fit at load could run the pool out mid-chat. `patches/0046` makes the buffer once, at the size
   `GGML_VK_PREALLOC_X` gives, the first time flash attention needs it: in the context that runs
   the model's attention, not in the one a model load makes for its uploads (which is created
   first) nor in an image encoder's. The app sets the size from the plan (256 MiB for a 9B at 64k),
-  and the planner counts it, at the `-ub` it steps up to too, so a quantized cache's plan is about
+  and the planner counts it, at the `-ub` it steps up to too, so such a plan is about
   that much larger and what a model holds after its first prompt is what it keeps; `env.txt` can
   set the variable itself. On a PS5 Fat (Qwen 3.5 9B, 64k, `q8_0`, a text chat) the pool lost
   0.05 GiB over 48k tokens, against 0.36 without it. From @MCsumz's fork,

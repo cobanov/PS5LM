@@ -85,12 +85,14 @@ int main(int argc, char ** argv) {
     assert(cp.fits && cp.ctx > 4096 && has_args(cp, "-ub", "512") && has_args(cp, "-b", "512"));
 
     // A quantized cache takes flash attention's f16 copy of one layer, made at
-    // its largest the first time it is needed (patches/0043): 4 heads x
-    // (256 + 256) x 64k x 2 bytes. An f16 cache is read in place and a ubatch
-    // under 64 is never copied.
+    // its largest the first time it is needed (patches/0046): 4 heads x
+    // (256 + 256) x 64k x 2 bytes. An f16 cache's strided rows are copied the
+    // same way from -ub 256 and read in place below it; a ubatch under 64 is
+    // never copied.
     assert(ps5lm::fa_scratch_bytes(c, "q8_0", 65536, 64) == 256ull << 20);
     assert(ps5lm::fa_scratch_bytes(c, "q4_0", 65536, 64) == 256ull << 20);
-    assert(ps5lm::fa_scratch_bytes(c, "f16", 65536, 64) == 0);
+    assert(ps5lm::fa_scratch_bytes(c, "f16", 65536, 256) == 256ull << 20);
+    assert(ps5lm::fa_scratch_bytes(c, "f16", 65536, 128) == 0);
     assert(ps5lm::fa_scratch_bytes(c, "q8_0", 65536, 32) == 0);
     assert(cp.kv_type != "f16" && cp.scratch_bytes == ps5lm::fa_scratch_bytes(c, cp.kv_type, cp.ctx, cp.ubatch));
     // The plan counts it: at -ub 64, a budget 1 MiB short of the plan no longer
@@ -106,6 +108,10 @@ int main(int argc, char ** argv) {
     assert(c.bias_bytes == 0 && std::fabs(cp.total_gib - (parts + cp.scratch_bytes / gib)) < 1e-9);
     const ps5lm::Plan step_short = ps5lm::plan_model(c, cp.total_gib - 1.0 / 1024);
     assert(step_short.ctx == cp.ctx && step_short.kv_type == cp.kv_type && step_short.ubatch < cp.ubatch);
+    // An f16 plan stepped up to -ub 256 or more counts it too.
+    const ps5lm::Plan f16p = ps5lm::plan_model(c, budget, 65536, "f16");
+    assert(f16p.fits && f16p.kv_type == "f16" && f16p.ubatch >= 256);
+    assert(f16p.scratch_bytes > 0 && f16p.scratch_bytes == ps5lm::fa_scratch_bytes(c, "f16", f16p.ctx, f16p.ubatch));
 
     // Inkling 2 Mini (inkling2_loop): layers 6 to 17 run three times, each pass
     // with its own cache slot, so 48 slots: the full-attention layers 5 and 23

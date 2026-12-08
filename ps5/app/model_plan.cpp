@@ -387,7 +387,9 @@ double kv_bytes_per_token(const ModelInfo & m, const std::string & type) {
 }
 
 uint64_t fa_scratch_bytes(const ModelInfo & m, const std::string & type, uint32_t tokens, uint32_t ubatch) {
-    if (type == "f16" || ubatch < 64) {
+    // A quantized cache is copied from 64 queries a batch, an f16 one (its
+    // rows strided, as every KV head of a token is kept together) from 256.
+    if (ubatch < (type == "f16" ? 256u : 64u)) {
         return 0;
     }
     return (uint64_t) m.n_head_kv * (m.key_length + m.value_length) * tokens * 2;
