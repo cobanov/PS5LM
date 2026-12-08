@@ -1,0 +1,556 @@
+--- a/common/common.h
++++ b/common/common.h
+@@ -675,6 +675,10 @@
+     std::string cache_disk_dir  = "";    // optional SSD directory for overflowing / low-VRAM prompt cache
+     int32_t cache_disk_mib      = 4096;  // 0 = no limit, -1 = disable, >0 = MiB budget on disk
+ 
++    // optional directory that keeps the system/tools prefix state across restarts
++    std::string sys_cache_dir   = "";
++    int32_t sys_cache_mib       = 1024;  // 0 = no limit, -1 = disable, >0 = MiB budget on disk
++
+     // llama-connect params
+     bool        server_connect      = false;
+     std::string server_connect_code = "";
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1729,6 +1729,20 @@
+         }
+     ).set_env("LLAMA_ARG_CACHE_DISK_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
++        {"--sys-cache-dir"}, "DIR",
++        "directory that keeps the system/tools prefix state across restarts (default: disabled)",
++        [](common_params & params, const std::string & value) {
++            params.sys_cache_dir = value;
++        }
++    ).set_env("LLAMA_ARG_SYS_CACHE_DIR").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sys-cache-mib"}, "N",
++        string_format("set the maximum system prefix cache size in MiB (default: %d, 0 - no limit, -1 - disable)", params.sys_cache_mib),
++        [](common_params & params, int value) {
++            params.sys_cache_mib = value;
++        }
++    ).set_env("LLAMA_ARG_SYS_CACHE_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
+         {"-kvu", "--kv-unified"},
+         {"-no-kvu", "--no-kv-unified"},
+         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -161,6 +161,48 @@
+     bool ensure_disk_free_space(size_t incoming_bytes);
+ };
+ 
++// the system/tools prefix state, kept on disk so a restart does not lose it
++struct server_sys_cache_entry {
++    llama_tokens tokens;
++
++    std::string path_seq;
++    std::string path_dft;
++
++    size_t   size_seq = 0;
++    size_t   size_dft = 0;
++    uint64_t hash_seq = 0;
++    uint64_t hash_dft = 0;
++};
++
++struct server_sys_cache {
++    server_sys_cache(std::string dir, uint64_t fp, int32_t limit_mib);
++
++    // reads the headers in dir, keeping the entries made for this model/context
++    void scan();
++
++    // the stored prefix is already the one to keep
++    bool has(const llama_tokens & tokens) const;
++
++    // the longest stored prefix that is a prefix of tokens, or nullptr
++    const server_sys_cache_entry * find(const server_tokens & tokens) const;
++
++    // snapshot the slot state, which covers exactly the tokens
++    bool save(const llama_tokens & tokens, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
++
++    // restore a snapshot into the slot
++    bool load(const server_sys_cache_entry & entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
++
++    std::string dir;
++    uint64_t    fp          = 0;
++    size_t      limit_bytes = 0; // 0 = no limit
++    size_t      limit_count = 4;
++
++    std::vector<server_sys_cache_entry> entries;
++
++  private:
++    void enforce_limits();
++};
++
+ // what the scheduler needs to know about a slot
+ struct server_slot_info {
+     int id = -1;
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1572,3 +1572,342 @@
+ 
+     return { ret->id, update_cache };
+ }
++
++
++//
++// server_sys_cache: the system/tools prefix state, kept across restarts
++//
++
++namespace {
++
++constexpr uint32_t kSysMagic   = 0x4B535953u; // "SYSK"
++constexpr uint32_t kSysVersion = 1;
++
++struct sys_hdr {
++    uint32_t magic;
++    uint32_t version;
++    uint64_t fp;
++    uint64_t tok_hash;
++    uint32_t n_tokens;
++    uint32_t flags;      // 1 = the draft context state is present
++    uint64_t size_tgt;
++    uint64_t size_dft;
++    uint64_t hash_tgt;
++    uint64_t hash_dft;
++};
++
++uint64_t sys_hash_tokens(const llama_tokens & tokens) {
++    uint64_t h = kFnv1aOffset;
++    for (const auto t : tokens) {
++        const uint32_t v = (uint32_t) t;
++        h = fnv1a_update(h, &v, sizeof(v));
++    }
++    return h;
++}
++
++std::string sys_hex64(uint64_t v) {
++    char buf[17];
++    std::snprintf(buf, sizeof(buf), "%016" PRIx64, v);
++    return buf;
++}
++
++} // namespace
++
++server_sys_cache::server_sys_cache(std::string dir_, uint64_t fp_, int32_t limit_mib) :
++    dir(std::move(dir_)), fp(fp_) {
++    if (limit_mib < 0 || dir.empty()) {
++        dir.clear();
++        return;
++    }
++    limit_bytes = limit_mib > 0 ? (size_t) limit_mib * 1024 * 1024 : 0;
++
++    std::error_code ec;
++    std::filesystem::create_directories(dir, ec);
++    if (ec) {
++        SRV_WRN("failed to create system cache directory %s: %s\n", dir.c_str(), ec.message().c_str());
++        dir.clear();
++        return;
++    }
++    scan();
++    SRV_INF("system cache: %zu prefix state(s) in %s for fp %s\n", entries.size(), dir.c_str(), sys_hex64(fp).c_str());
++}
++
++void server_sys_cache::scan() {
++    std::error_code ec;
++    for (const auto & it : std::filesystem::directory_iterator(dir, ec)) {
++        if (ec) {
++            break;
++        }
++        const std::string path = it.path().string();
++        if (path.size() < 5 || path.compare(path.size() - 4, 4, ".hdr") != 0) {
++            continue;
++        }
++
++        sys_hdr hdr {};
++        disk_stream_reader reader(64 * 1024);
++        if (!reader.open(path) || !reader.read(&hdr, sizeof(hdr))) {
++            continue;
++        }
++        if (hdr.magic != kSysMagic || hdr.version != kSysVersion) {
++            continue;
++        }
++        if (hdr.fp != fp) {
++            // made for another model or context, it can never be restored here
++            continue;
++        }
++        if (hdr.n_tokens == 0 || hdr.n_tokens > (1u << 20)) {
++            continue;
++        }
++
++        llama_tokens tokens(hdr.n_tokens);
++        if (!reader.read(tokens.data(), tokens.size() * sizeof(llama_token))) {
++            continue;
++        }
++        if (sys_hash_tokens(tokens) != hdr.tok_hash) {
++            SRV_WRN("system cache: %s has a bad token hash, ignoring\n", path.c_str());
++            continue;
++        }
++
++        const std::string base = path.substr(0, path.size() - 4);
++        server_sys_cache_entry e;
++        e.tokens   = std::move(tokens);
++        e.path_seq = base + ".seq";
++        e.path_dft = (hdr.flags & 1) ? base + ".dft.seq" : std::string();
++        e.size_seq = (size_t) hdr.size_tgt;
++        e.size_dft = (size_t) hdr.size_dft;
++        e.hash_seq = hdr.hash_tgt;
++        e.hash_dft = hdr.hash_dft;
++        entries.push_back(std::move(e));
++    }
++
++    // oldest first, the limits drop from the front
++    std::sort(entries.begin(), entries.end(), [](const auto & a, const auto & b) {
++        std::error_code ec0, ec1;
++        return std::filesystem::last_write_time(a.path_seq, ec0) < std::filesystem::last_write_time(b.path_seq, ec1);
++    });
++}
++
++bool server_sys_cache::has(const llama_tokens & tokens) const {
++    for (const auto & e : entries) {
++        if (e.tokens.size() == tokens.size() &&
++                (tokens.empty() || std::memcmp(e.tokens.data(), tokens.data(), tokens.size() * sizeof(llama_token)) == 0)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++const server_sys_cache_entry * server_sys_cache::find(const server_tokens & tokens) const {
++    const server_sys_cache_entry * best = nullptr;
++    for (const auto & e : entries) {
++        if (e.tokens.size() > tokens.size()) {
++            continue;
++        }
++        if (best != nullptr && e.tokens.size() <= best->tokens.size()) {
++            continue;
++        }
++        bool match = true;
++        for (size_t i = 0; i < e.tokens.size(); ++i) {
++            if (e.tokens[i] != tokens[i]) {
++                match = false;
++                break;
++            }
++        }
++        if (match) {
++            best = &e;
++        }
++    }
++    return best;
++}
++
++bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
++    if (dir.empty() || tokens.empty()) {
++        return false;
++    }
++    if (has(tokens)) {
++        return true;
++    }
++
++    const std::string base = (std::filesystem::path(dir) / ("sys_" + sys_hex64(fp) + "_" + sys_hex64(sys_hash_tokens(tokens)))).string();
++    const std::string path_seq = base + ".seq";
++    const std::string path_dft = ctx_dft ? base + ".dft.seq" : std::string();
++    const std::string path_hdr = base + ".hdr";
++    const llama_token dummy_tok = 0;
++
++    auto stream_write_cb = [](const void * data, size_t size, void * ud) -> bool {
++        return static_cast<disk_stream_writer *>(ud)->write(data, size);
++    };
++
++    const auto remove_files = [&]() {
++        std::error_code ec;
++        std::filesystem::remove(path_hdr, ec);
++        std::filesystem::remove(path_seq, ec);
++        if (!path_dft.empty()) {
++            std::filesystem::remove(path_dft, ec);
++        }
++    };
++
++    const auto t_start = std::chrono::steady_clock::now();
++
++    size_t   size_tgt = 0;
++    uint64_t hash_tgt = 0;
++    {
++        disk_stream_writer writer(2u << 20);
++        if (!writer.open(path_seq)) {
++            SRV_WRN("system cache: cannot open %s\n", path_seq.c_str());
++            return false;
++        }
++        const size_t n = llama_state_seq_save_stream(ctx_tgt, id_slot, &dummy_tok, 0, stream_write_cb, &writer);
++        if (n == 0 || n != writer.bytes_written() || !writer.finish()) {
++            writer.abort();
++            remove_files();
++            SRV_WRN("system cache: failed to write %s\n", path_seq.c_str());
++            return false;
++        }
++        size_tgt = n;
++        hash_tgt = writer.checksum();
++    }
++
++    size_t   size_dft = 0;
++    uint64_t hash_dft = 0;
++    if (ctx_dft) {
++        disk_stream_writer writer(2u << 20);
++        if (!writer.open(path_dft)) {
++            remove_files();
++            SRV_WRN("system cache: cannot open %s\n", path_dft.c_str());
++            return false;
++        }
++        const size_t n = llama_state_seq_save_stream(ctx_dft, id_slot, &dummy_tok, 0, stream_write_cb, &writer);
++        if (n == 0 || n != writer.bytes_written() || !writer.finish()) {
++            writer.abort();
++            remove_files();
++            SRV_WRN("system cache: failed to write %s\n", path_dft.c_str());
++            return false;
++        }
++        size_dft = n;
++        hash_dft = writer.checksum();
++    }
++
++    const sys_hdr hdr = {
++        /*.magic    =*/ kSysMagic,
++        /*.version  =*/ kSysVersion,
++        /*.fp       =*/ fp,
++        /*.tok_hash =*/ sys_hash_tokens(tokens),
++        /*.n_tokens =*/ (uint32_t) tokens.size(),
++        /*.flags    =*/ (uint32_t) (ctx_dft ? 1 : 0),
++        /*.size_tgt =*/ size_tgt,
++        /*.size_dft =*/ size_dft,
++        /*.hash_tgt =*/ hash_tgt,
++        /*.hash_dft =*/ hash_dft,
++    };
++    {
++        // the header goes last: a half-written state never looks complete
++        disk_stream_writer writer(64 * 1024);
++        if (!writer.open(path_hdr) ||
++            !writer.write(&hdr, sizeof(hdr)) ||
++            !writer.write(tokens.data(), tokens.size() * sizeof(llama_token)) ||
++            !writer.finish()) {
++            writer.abort();
++            remove_files();
++            SRV_WRN("system cache: failed to write %s\n", path_hdr.c_str());
++            return false;
++        }
++    }
++
++    server_sys_cache_entry e;
++    e.tokens   = tokens;
++    e.path_seq = path_seq;
++    e.path_dft = path_dft;
++    e.size_seq = size_tgt;
++    e.size_dft = size_dft;
++    e.hash_seq = hash_tgt;
++    e.hash_dft = hash_dft;
++    entries.push_back(std::move(e));
++    enforce_limits();
++
++    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
++    SRV_INF("system cache: saved %zu tokens (%.1f MiB) in %.2f s (%.0f MB/s)\n",
++            tokens.size(), (size_tgt + size_dft) / (1024.0 * 1024.0), s,
++            s > 0 ? (size_tgt + size_dft) / 1e6 / s : 0.0);
++    return true;
++}
++
++bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
++    llama_token dummy_tok = 0;
++
++    auto stream_read_cb = [](void * data, size_t size, void * ud) -> bool {
++        return static_cast<disk_stream_reader *>(ud)->read(data, size);
++    };
++
++    const auto t_start = std::chrono::steady_clock::now();
++
++    {
++        disk_stream_reader reader(2u << 20);
++        if (!reader.open(entry.path_seq)) {
++            SRV_WRN("system cache: cannot open %s\n", entry.path_seq.c_str());
++            return false;
++        }
++        size_t n_tok = 0;
++        const size_t n = llama_state_seq_load_stream(ctx_tgt, id_slot, &dummy_tok, 1, &n_tok, stream_read_cb, &reader);
++        if (n == 0 || n != entry.size_seq || reader.bytes_read() != entry.size_seq ||
++                reader.checksum() != entry.hash_seq || !reader.at_eof()) {
++            SRV_WRN("system cache: %s is corrupt (read=%zu/%zu), ignoring\n",
++                    entry.path_seq.c_str(), reader.bytes_read(), entry.size_seq);
++            return false;
++        }
++    }
++
++    if (ctx_dft && !entry.path_dft.empty()) {
++        disk_stream_reader reader(2u << 20);
++        if (!reader.open(entry.path_dft)) {
++            SRV_WRN("system cache: cannot open %s\n", entry.path_dft.c_str());
++            return false;
++        }
++        size_t n_tok = 0;
++        const size_t n = llama_state_seq_load_stream(ctx_dft, id_slot, &dummy_tok, 1, &n_tok, stream_read_cb, &reader);
++        if (n == 0 || n != entry.size_dft || reader.bytes_read() != entry.size_dft ||
++                reader.checksum() != entry.hash_dft || !reader.at_eof()) {
++            SRV_WRN("system cache: %s is corrupt (read=%zu/%zu), ignoring\n",
++                    entry.path_dft.c_str(), reader.bytes_read(), entry.size_dft);
++            return false;
++        }
++    }
++
++    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
++    SRV_INF("system cache: loaded %zu tokens (%.1f MiB) in %.2f s (%.0f MB/s)\n",
++            entry.tokens.size(), (entry.size_seq + entry.size_dft) / (1024.0 * 1024.0), s,
++            s > 0 ? (entry.size_seq + entry.size_dft) / 1e6 / s : 0.0);
++    return true;
++}
++
++void server_sys_cache::enforce_limits() {
++    while (entries.size() > limit_count) {
++        const auto & e = entries.front();
++        std::error_code ec;
++        std::filesystem::remove(e.path_seq, ec);
++        std::filesystem::remove(std::string(e.path_seq).replace(e.path_seq.size() - 4, 4, ".hdr"), ec);
++        if (!e.path_dft.empty()) {
++            std::filesystem::remove(e.path_dft, ec);
++        }
++        entries.erase(entries.begin());
++    }
++
++    if (limit_bytes == 0) {
++        return;
++    }
++    size_t total = 0;
++    for (const auto & e : entries) {
++        total += e.size_seq + e.size_dft;
++    }
++    while (total > limit_bytes && !entries.empty()) {
++        const auto & e = entries.front();
++        total -= std::min(total, e.size_seq + e.size_dft);
++        std::error_code ec;
++        std::filesystem::remove(e.path_seq, ec);
++        std::filesystem::remove(std::string(e.path_seq).replace(e.path_seq.size() - 4, 4, ".hdr"), ec);
++        if (!e.path_dft.empty()) {
++            std::filesystem::remove(e.path_dft, ec);
++        }
++        entries.erase(entries.begin());
++    }
++}
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1442,6 +1442,9 @@
+ 
+     std::unique_ptr<server_prompt_cache> prompt_cache;
+ 
++    // the system/tools prefix state kept on disk across restarts
++    std::unique_ptr<server_sys_cache> sys_cache;
++
+     server_metrics metrics;
+ 
+     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
+@@ -1989,6 +1992,12 @@
+         } else {
+             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` or `--cache-disk DIR` to enable it\n");
+         }
++
++        // the system/tools prefix cache, independent of the prompt cache: it survives restarts
++        if (!params_base.sys_cache_dir.empty() && params_base.sys_cache_mib >= 0) {
++            sys_cache = std::make_unique<server_sys_cache>(
++                    params_base.sys_cache_dir, sys_cache_fingerprint(), params_base.sys_cache_mib);
++        }
+         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+ 
+         if (params_base.n_ctx_checkpoints > 0) {
+@@ -2017,6 +2026,43 @@
+         return true;
+     }
+ 
++    // identity of the model and of the context layout: a prefix state made with another
++    // model, quantization, context size or KV type must never be restored
++    uint64_t sys_cache_fingerprint() const {
++        uint64_t h = 14695981039346656037ull;
++        auto mix = [&](const void * p, size_t n) {
++            const uint8_t * b = static_cast<const uint8_t *>(p);
++            for (size_t i = 0; i < n; ++i) {
++                h ^= b[i];
++                h *= 1099511628211ull;
++            }
++        };
++        auto mix_u64 = [&](uint64_t v) { mix(&v, sizeof(v)); };
++
++        mix("SYSK1", 5);
++        mix_u64(llama_model_n_params(model_tgt));
++        mix_u64(llama_model_size(model_tgt));
++        mix_u64(llama_model_n_embd(model_tgt));
++        mix_u64(llama_model_n_layer(model_tgt));
++        mix_u64(llama_model_n_head(model_tgt));
++        mix_u64(llama_model_n_head_kv(model_tgt));
++        mix_u64(llama_model_n_ctx_train(model_tgt));
++        mix_u64((uint64_t) llama_vocab_n_tokens(llama_model_get_vocab(model_tgt)));
++
++        for (const char * key : { "general.architecture", "general.name", "general.file_type", "tokenizer.ggml.model" }) {
++            char buf[512] = { 0 };
++            if (llama_model_meta_val_str(model_tgt, key, buf, sizeof(buf) - 1) >= 0) {
++                mix(buf, std::strlen(buf));
++            }
++        }
++
++        mix_u64((uint64_t) llama_n_ctx(ctx_tgt));
++        mix_u64((uint64_t) params_base.cache_type_k);
++        mix_u64((uint64_t) params_base.cache_type_v);
++        mix_u64(ctx_dft != nullptr ? 1 : 0);
++        return h;
++    }
++
+     // unlike load_model(), this is only called once during initialization
+     bool init() {
+         GGML_ASSERT(ctx_tgt   != nullptr);
+@@ -3096,7 +3142,7 @@
+     }
+ 
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false) {
++    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false, bool sys_boundary = false) {
+         const int id_task = slot.task->id;
+ 
+         // evict checkpoints within min-step of a previous checkpoint, unless they were
+@@ -3170,6 +3216,15 @@
+                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
+                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
++
++        // the state here covers exactly [0, n_tokens_start): keep it on disk so a restart
++        // can start a new conversation from the same system/tools prefix
++        if (sys_boundary && sys_cache) {
++            const auto & all = slot.prompt.tokens.get_tokens();
++            const size_t n = (size_t) std::min<int64_t>((int64_t) all.size(), (int64_t) cur.n_tokens);
++            const llama_tokens prefix(all.begin(), all.begin() + n);
++            sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id);
++        }
+     }
+ 
+     // checkpoints are appended to the slot save file, after the llama state payload
+@@ -4665,6 +4720,19 @@
+                                 n_past = 0;
+                             }
+ 
++                            // nothing to reuse from the live slot: start from the system/tools
++                            // prefix kept on disk, if it is one this prompt begins with
++                            if (n_past == 0 && sys_cache && slot.task->params.cache_prompt) {
++                                if (const auto * e = sys_cache->find(slot.task->tokens)) {
++                                    if (sys_cache->load(*e, ctx_tgt, ctx_dft, slot.id)) {
++                                        slot.prompt.tokens    = server_tokens(e->tokens, false);
++                                        slot.prompt.checkpoints.clear();
++                                        n_past = (int32_t) e->tokens.size();
++                                        SLT_INF(slot, "system cache: restored %d tokens of system/tools prefix\n", n_past);
++                                    }
++                                }
++                            }
++
+                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
+ 
+                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
+@@ -5096,7 +5164,8 @@
+                     if (do_checkpoint) {
+                         const bool sys_ckpt = sys_ckpt_min_tokens > 0 && first_user_pos >= sys_ckpt_min_tokens &&
+                             n_tokens_start <= first_user_pos && n_tokens_start + n_batch >= first_user_pos;
+-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, sys_ckpt);
++                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, sys_ckpt,
++                                first_user_pos >= 0 && n_tokens_start == first_user_pos);
+                     }
+                 }
+ 
