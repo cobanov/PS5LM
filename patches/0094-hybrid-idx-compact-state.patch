@@ -179,7 +179,7 @@
  }
  
  // Which cells of a sequence make up which pool, for the whole cache.
-@@ -459,6 +382,333 @@
+@@ -459,6 +382,335 @@
      mutable uint32_t     inc_n_kv      = 0;
      mutable uint64_t     inc_epoch     = 0;
  };
@@ -210,7 +210,8 @@
 +        }
 +        size_t j = i + 1;
 +        if ((size_t) t->nb[1] == row_size) {
-+            while (j < slots.size() && (int64_t) slots[j] == sl + (int64_t) (j - i)) {
++            while (j < slots.size() && (int64_t) slots[j] == sl + (int64_t) (j - i) &&
++                   sl + (int64_t) (j - i) < n_rows) {
 +                ++j;
 +            }
 +        }
@@ -230,7 +231,8 @@
 +        }
 +        size_t j = i + 1;
 +        if ((size_t) t->nb[1] == row_size) {
-+            while (j < slots.size() && (int64_t) slots[j] == sl + (int64_t) (j - i)) {
++            while (j < slots.size() && (int64_t) slots[j] == sl + (int64_t) (j - i) &&
++                   sl + (int64_t) (j - i) < n_rows) {
 +                ++j;
 +            }
 +        }
