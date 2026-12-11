@@ -14,6 +14,7 @@ extern "C" {
 #include "hash/sha256/sha256.h"
 }
 
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <algorithm>
@@ -61,10 +62,171 @@ std::string get_text(const std::string & url, const std::string & range, std::st
     return body;
 }
 
+bool ends_with_gguf_ci(const std::string & s) {
+    if (s.size() <= 5) {
+        return false;
+    }
+    const char * tail = s.c_str() + (s.size() - 5);
+    return (tail[0] == '.') &&
+           (std::tolower((unsigned char) tail[1]) == 'g') &&
+           (std::tolower((unsigned char) tail[2]) == 'g') &&
+           (std::tolower((unsigned char) tail[3]) == 'u') &&
+           (std::tolower((unsigned char) tail[4]) == 'f');
+}
+
+bool contains_ci(const std::string & s, const char * needle) {
+    std::string low;
+    low.reserve(s.size());
+    for (unsigned char c : s) {
+        low.push_back((char) std::tolower(c));
+    }
+    return low.find(needle) != std::string::npos;
+}
+
+// Identifies sibling split GGUF parts such as "...-00001-of-00004.gguf".
+// Returns true if `path` is a split shard; sets `group_key` and `is_first`.
+bool split_gguf_shard(const std::string & path, std::string * group_key, bool * is_first) {
+    const size_t of = path.rfind("-of-");
+    if (of == std::string::npos || of + 4 >= path.size() - 5) {
+        return false;
+    }
+    const size_t dash = path.rfind('-', of - 1);
+    if (dash == std::string::npos || dash + 1 >= of) {
+        return false;
+    }
+    for (size_t i = dash + 1; i < of; ++i) {
+        if (!std::isdigit((unsigned char) path[i])) {
+            return false;
+        }
+    }
+    for (size_t i = of + 4; i < path.size() - 5; ++i) {
+        if (!std::isdigit((unsigned char) path[i])) {
+            return false;
+        }
+    }
+    const std::string part = path.substr(dash + 1, of - (dash + 1));
+    uint64_t part_num = 0;
+    for (char c : part) {
+        part_num = part_num * 10 + (uint64_t) (c - '0');
+    }
+    *is_first  = (part_num == 1);
+    *group_key = path.substr(0, dash) + "-of-" + path.substr(of + 4);
+    return true;
+}
+
+Plan plan_with_settings(const ModelInfo & m, double budget_gib, const Settings & s, const std::string & cache_dir) {
+    const char * kv = (s.kv_type.empty() || s.kv_type == "auto") ? nullptr : s.kv_type.c_str();
+    return plan_model(m, budget_gib, s.ctx_cap, kv, kPromptUbatchAuto,
+                      s.disk_cache.c_str(), s.disk_cache_mib, cache_dir.c_str());
+}
+
 }  // namespace
 
-void Market::start(double budget_gib) {
+void Market::start(double budget_gib, const Settings & settings, const std::string & cache_dir) {
+    std::lock_guard<std::mutex> lock(mutex_);
     budget_gib_ = budget_gib;
+    settings_   = settings;
+    cache_dir_  = cache_dir.empty() ? std::string("/data/PS5LM/cache/prompts") : cache_dir;
+}
+
+void Market::replan(const Settings & settings) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    settings_ = settings;
+    for (auto & r : view_.repos) {
+        for (auto & f : r.files) {
+            if (f.has_info && f.info.ok) {
+                const Plan p = plan_with_settings(f.info, budget_gib_, settings_, cache_dir_);
+                f.fits = p.fits ? 1 : 0;
+                f.plan = p.why;
+            }
+        }
+    }
+}
+
+std::vector<MarketFile> Market::parse_tree(const std::string & json_body) {
+    const nlohmann::json j = nlohmann::json::parse(json_body, nullptr, false);
+    std::vector<MarketFile> files;
+    if (!j.is_array()) {
+        return files;
+    }
+    struct GroupSum {
+        std::string key;
+        uint64_t    total = 0;
+    };
+    std::vector<GroupSum>    groups;
+    std::vector<std::string> file_groups;
+    auto add_group = [&](const std::string & key, uint64_t bytes) {
+        for (auto & g : groups) {
+            if (g.key == key) {
+                g.total += bytes;
+                return;
+            }
+        }
+        groups.push_back({ key, bytes });
+    };
+    auto find_group_total = [&](const std::string & key) -> uint64_t {
+        for (const auto & g : groups) {
+            if (g.key == key) {
+                return g.total;
+            }
+        }
+        return 0;
+    };
+    for (const auto & e : j) {
+        if (!e.is_object()) {
+            continue;
+        }
+        const auto p_it = e.find("path");
+        if (p_it == e.end() || !p_it->is_string()) {
+            continue;
+        }
+        const std::string path = p_it->get<std::string>();
+        if (!ends_with_gguf_ci(path) || contains_ci(path, "mmproj")) {
+            continue;
+        }
+        uint64_t sz = 0;
+        if (const auto s_it = e.find("size"); s_it != e.end() && s_it->is_number_unsigned()) {
+            sz = s_it->get<uint64_t>();
+        }
+        std::string sha;
+        if (const auto lfs_it = e.find("lfs"); lfs_it != e.end() && lfs_it->is_object()) {
+            if (const auto oid = lfs_it->find("oid"); oid != lfs_it->end() && oid->is_string()) {
+                sha = oid->get<std::string>();
+            }
+            if (const auto lsz = lfs_it->find("size"); lsz != lfs_it->end() && lsz->is_number_unsigned()) {
+                sz = lsz->get<uint64_t>();
+            }
+        }
+        std::string group_key;
+        bool        is_first = true;
+        const bool  is_split = split_gguf_shard(path, &group_key, &is_first);
+        if (is_split) {
+            add_group(group_key, sz);
+            if (!is_first) {
+                continue;
+            }
+        } else if (path.find("-of-") != std::string::npos && path.find("-00001-of-") == std::string::npos) {
+            continue;
+        }
+        MarketFile f;
+        f.name        = path;
+        f.sha256      = sha;
+        f.bytes       = sz;
+        f.total_bytes = sz;
+        // Leave fits = -1 until header inspection so oversized MoE/hybrid candidates remain checkable (#151).
+        f.fits        = -1;
+        files.push_back(std::move(f));
+        file_groups.push_back(is_split ? group_key : std::string());
+    }
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (!file_groups[i].empty()) {
+            const uint64_t tot = find_group_total(file_groups[i]);
+            if (tot > files[i].bytes) {
+                files[i].total_bytes = tot;
+            }
+        }
+    }
+    return files;
 }
 
 MarketView Market::snapshot() {
@@ -131,33 +293,7 @@ void Market::open_repo(int index) {
     run(browsing_, [this, index, id] {
         std::string error;
         const std::string body = get_text(std::string(kHub) + "/api/models/" + id + "/tree/main", "", &error);
-        const nlohmann::json j = nlohmann::json::parse(body, nullptr, false);
-        std::vector<MarketFile> files;
-        if (j.is_array()) {
-            for (const auto & e : j) {
-                const std::string path = e.value("path", std::string());
-                const bool gguf = path.size() > 5 && path.compare(path.size() - 5, 5, ".gguf") == 0;
-                // Projectors and later parts of split models are not models of their own.
-                if (!gguf || path.find("mmproj") != std::string::npos ||
-                    (path.find("-of-") != std::string::npos && path.find("-00001-of-") == std::string::npos)) {
-                    continue;
-                }
-                MarketFile f;
-                f.name = path;
-                f.bytes = e.value("size", (uint64_t) 0);
-                if (e.contains("lfs") && e["lfs"].is_object()) {
-                    f.sha256 = e["lfs"].value("oid", std::string());
-                    f.bytes = e["lfs"].value("size", f.bytes);
-                }
-                // Before the header is read: fits if the weights and the
-                // planner's smallest reserve do.
-                f.fits = f.bytes / 1073741824.0 + 1.0 <= budget_gib_ ? -1 : 0;
-                if (f.fits == 0) {
-                    f.plan = "too big: the weights alone need more than is free";
-                }
-                files.push_back(f);
-            }
-        }
+        std::vector<MarketFile> files = parse_tree(body);
         std::lock_guard<std::mutex> lock(mutex_);
         if (view_.open == index && index < (int) view_.repos.size()) {
             view_.repos[(size_t) index].files = files;
@@ -177,11 +313,17 @@ void Market::plan_file(int repo, int file) {
             return;
         }
         MarketFile & f = view_.repos[(size_t) repo].files[(size_t) file];
+        if (f.has_info && f.info.ok) {
+            const Plan p = plan_with_settings(f.info, budget_gib_, settings_, cache_dir_);
+            f.fits = p.fits ? 1 : 0;
+            f.plan = p.why;
+            return;
+        }
         if ((f.fits != -1 && f.fits != -2) || f.checking) {
-            return;  // planned already, too big by its size alone, or waiting
+            return;  // planned already or waiting
         }
         f.checking = true;
-        plans_.push_back({ view_.repos[(size_t) repo].id, f.name, f.bytes });
+        plans_.push_back({ view_.repos[(size_t) repo].id, f.name, f.bytes, f.total_bytes });
     }
     if (planning_.exchange(true)) {
         return;  // the running thread takes it
@@ -201,15 +343,23 @@ void Market::plan_file(int repo, int file) {
             std::string error;
             const std::string head = get_text(std::string(kHub) + "/" + job.repo + "/resolve/main/" + job.file,
                                               "bytes=0-16777215", &error, 16u << 20);
-            const ModelInfo m = read_model_header(job.file, head, job.bytes);
-            const Plan      p = plan_model(m, budget_gib_);
+            const uint64_t total_sz = job.total_bytes ? job.total_bytes : job.bytes;
+            const ModelInfo m = read_model_header(job.file, head, total_sz);
             std::lock_guard<std::mutex> lock(mutex_);
             for (auto & r : view_.repos) {
                 for (auto & f : r.files) {
                     if (r.id == job.repo && f.name == job.file) {
-                        f.fits = m.ok ? (p.fits ? 1 : 0) : -2;
+                        f.info     = m;
+                        f.has_info = m.ok;
                         f.checking = false;
-                        f.plan = m.ok ? p.why : (!error.empty() ? error : m.error);
+                        if (m.ok) {
+                            const Plan p = plan_with_settings(m, budget_gib_, settings_, cache_dir_);
+                            f.fits = p.fits ? 1 : 0;
+                            f.plan = p.why;
+                        } else {
+                            f.fits = -2;
+                            f.plan = !error.empty() ? error : m.error;
+                        }
                     }
                 }
             }
@@ -223,7 +373,7 @@ bool Market::job(int repo, int file, const std::string & dir, MarketJob * out) {
         return false;
     }
     const MarketFile & f = view_.repos[(size_t) repo].files[(size_t) file];
-    *out = { view_.repos[(size_t) repo].id, f.name, f.sha256, dir, f.bytes };
+    *out = { view_.repos[(size_t) repo].id, f.name, f.sha256, dir, f.bytes, {}, {} };
     return true;
 }
 

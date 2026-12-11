@@ -4,8 +4,45 @@
 #include <nlohmann/json.hpp>
 
 #include <fstream>
+#include <limits>
 
 namespace ps5lm {
+
+namespace {
+
+void read_bool(const nlohmann::json & j, const char * key, bool & out) {
+    const auto it = j.find(key);
+    if (it != j.end() && it->is_boolean()) {
+        out = it->get<bool>();
+    }
+}
+
+void read_u32(const nlohmann::json & j, const char * key, uint32_t & out) {
+    const auto it = j.find(key);
+    if (it == j.end()) {
+        return;
+    }
+    if (it->is_number_unsigned()) {
+        const uint64_t v = it->get<uint64_t>();
+        if (v <= std::numeric_limits<uint32_t>::max()) {
+            out = (uint32_t) v;
+        }
+    } else if (it->is_number_integer()) {
+        const int64_t v = it->get<int64_t>();
+        if (v >= 0 && (uint64_t) v <= std::numeric_limits<uint32_t>::max()) {
+            out = (uint32_t) v;
+        }
+    }
+}
+
+void read_string(const nlohmann::json & j, const char * key, std::string & out) {
+    const auto it = j.find(key);
+    if (it != j.end() && it->is_string()) {
+        out = it->get<std::string>();
+    }
+}
+
+}  // namespace
 
 Settings load_settings(const char * path) {
     Settings      s;
@@ -17,19 +54,19 @@ Settings load_settings(const char * path) {
     if (!j.is_object()) {
         return s;
     }
-    s.auto_load     = j.value("auto_load", s.auto_load);
-    s.default_model = j.value("default_model", s.default_model);
-    s.ctx_cap       = j.value("ctx_cap", s.ctx_cap);
-    s.kv_type       = j.value("kv_type", s.kv_type);
-    s.disk_cache    = j.value("disk_cache", s.disk_cache);
-    s.disk_cache_mib = j.value("disk_cache_mib", s.disk_cache_mib);
-    s.sounds        = j.value("sounds", s.sounds);
-    s.tools         = j.value("tools", s.tools);
-    s.introspect    = j.value("introspect", s.introspect);
-    s.scratch_limit_gib = j.value("scratch_limit_gib", s.scratch_limit_gib);
-    s.download_dir  = j.value("download_dir", s.download_dir);
-    s.report_kernel_log = j.value("report_kernel_log", s.report_kernel_log);
-    s.report_explained  = j.value("report_explained", s.report_explained);
+    read_bool(j, "auto_load", s.auto_load);
+    read_string(j, "default_model", s.default_model);
+    read_u32(j, "ctx_cap", s.ctx_cap);
+    read_string(j, "kv_type", s.kv_type);
+    read_string(j, "disk_cache", s.disk_cache);
+    read_u32(j, "disk_cache_mib", s.disk_cache_mib);
+    read_bool(j, "sounds", s.sounds);
+    read_bool(j, "tools", s.tools);
+    read_bool(j, "introspect", s.introspect);
+    read_u32(j, "scratch_limit_gib", s.scratch_limit_gib);
+    read_string(j, "download_dir", s.download_dir);
+    read_bool(j, "report_kernel_log", s.report_kernel_log);
+    read_bool(j, "report_explained", s.report_explained);
     return s;
 }
 

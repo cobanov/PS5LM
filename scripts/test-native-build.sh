@@ -37,6 +37,16 @@ llama_revision=$(git ls-tree HEAD third_party/llama.cpp | awk '{print $3}')
 [[ -f "$llama/CMakeLists.txt" && $(git -C "$llama" rev-parse HEAD) == "$llama_revision" ]] || {
     echo 'title-check: initialize the pinned llama.cpp submodule first' >&2; exit 2;
 }
+# Host checks, no console or server: settings JSON resilience and market split/replan logic.
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$llama/vendor" \
+    ps5/app/settings_test.cpp ps5/app/settings.cpp -o "$output/tools/settings_test"
+"$output/tools/settings_test"
+clang -O2 -I"$llama/vendor/hash" -c "$llama/vendor/hash/sha256/sha256.c" -o "$output/tools/sha256.o"
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Ips5/app -I"$llama/vendor" -I"$llama/vendor/hash" \
+    ps5/app/market_test.cpp ps5/app/market.cpp ps5/app/model_plan.cpp ps5/app/settings.cpp \
+    ps5/app/storage.cpp "$output/tools/sha256.o" \
+    -pthread -o "$output/tools/market_test"
+"$output/tools/market_test"
 ftpsrv_revision=$(git ls-tree HEAD third_party/ftpsrv | awk '{print $3}')
 [[ -f "$root/third_party/ftpsrv/Makefile.ps5" && $(git -C "$root/third_party/ftpsrv" rev-parse HEAD) == "$ftpsrv_revision" ]] || {
     echo 'title-check: initialize the pinned ftpsrv submodule first' >&2; exit 2;

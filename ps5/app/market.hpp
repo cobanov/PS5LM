@@ -5,6 +5,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "model_plan.hpp"
+#include "settings.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -16,12 +19,15 @@
 namespace ps5lm {
 
 struct MarketFile {
-    std::string name;            // "Qwen3.8-27B-UD-Q2_K_XL.gguf"
+    std::string name;            // "Qwen3.8-27B-UD-Q2_K_XL.gguf" (or shard 1 path)
     std::string sha256;          // from the repository's LFS pointer
-    uint64_t    bytes = 0;
+    uint64_t    bytes = 0;       // shard 1 LFS size (Range limit for Market::fetch)
+    uint64_t    total_bytes = 0; // total across split GGUF shards when split, else == bytes
     std::string plan;            // the planner's line, once its header was read
     int         fits  = -1;      // 1 fits, 0 too big, -1 not planned yet, -2 could not tell
     bool        checking = false;  // its header is being read
+    ModelInfo   info;            // cached GGUF metadata for instant replan()
+    bool        has_info = false;
 };
 
 struct MarketRepo {
@@ -66,7 +72,10 @@ struct MarketView {
 class Market {
   public:
     // budget_gib: GPU memory free before any model, for the fit column.
-    void start(double budget_gib);
+    void start(double budget_gib, const Settings & settings = Settings{},
+               const std::string & cache_dir = "/data/PS5LM/cache/prompts");
+    void replan(const Settings & settings);  // re-plan cached MarketFile headers without refetch
+    static std::vector<MarketFile> parse_tree(const std::string & json_body);
     MarketView snapshot();
 
     void search(const std::string & query);
@@ -91,9 +100,11 @@ class Market {
     void save_queue();        // under mutex_
     std::mutex mutex_;
     MarketView view_;
-    double     budget_gib_ = 0;
+    double      budget_gib_ = 0;
+    Settings    settings_;
+    std::string cache_dir_ = "/data/PS5LM/cache/prompts";
     std::atomic<bool> browsing_{ false };
-    struct PlanJob { std::string repo, file; uint64_t bytes = 0; };
+    struct PlanJob { std::string repo, file; uint64_t bytes = 0; uint64_t total_bytes = 0; };
     std::vector<PlanJob> plans_;           // fit checks asked for, newest last
     std::atomic<bool> planning_{ false };  // their thread runs
     std::atomic<bool> working_{ false };  // the worker thread runs

@@ -1297,7 +1297,7 @@ int main(int, char **) {
 
     dash.set_busy("");
     Market    market;
-    market.start(models.budget_gib);
+    market.start(models.budget_gib, models.settings, prompt_cache_dir());
     int  saved_seen = 0;  // downloads finished, as last seen
     dash.set_settings(models.settings);
     dash.set_storage(!app_storage(), app_storage_size() / 1073741824.0, app_storage() && storage_choice().empty());
@@ -1511,6 +1511,7 @@ int main(int, char **) {
             if (was.ctx_cap != models.settings.ctx_cap || was.kv_type != models.settings.kv_type ||
                 was.disk_cache != models.settings.disk_cache || was.disk_cache_mib != models.settings.disk_cache_mib) {
                 models.rescan(stats);
+                market.replan(models.settings);
             }
             ps5lm::log_line("settings saved\n");
             // The server reads LLAMA_INTROSPECT only when it starts: restart with the
