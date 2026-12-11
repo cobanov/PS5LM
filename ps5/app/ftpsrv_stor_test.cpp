@@ -551,6 +551,51 @@ void test_fault_injection_enobufs_oom_enospc() {
 }
 #endif
 
+void test_ps5w_error_recovery_real_ftpsrv() {
+    RealFtpServer srv;
+    assert(srv.start());
+    const std::string dir  = make_temp_dir();
+    const std::string good = dir + "/recovered.bin";
+
+    ps5lm::FtpWriter ftp("127.0.0.1", srv.port);
+    ftp.set_timeout(15);
+    ftp.enable_fast_stream(true);
+    std::string error;
+
+    // 1. Valid initial PS5W write.
+    assert(ftp.write_at(good, 0, "hello", 5, error));
+    assert(ftp.fast_stream_active());
+
+    // 2. Server-side ENOENT on OP_BEGIN -> abort() drops dead PS5W fd -> next write re-opens PS5W cleanly.
+    assert(ftp.begin(dir + "/missing_sub/file.bin", 0, error));
+    ftp.abort();
+    assert(!ftp.fast_stream_active());
+
+    error.clear();
+    const auto payload = make_pattern(5u * 1024u * 1024u + 777u, 0x73u);
+    assert(ftp.write_at(good, 0, reinterpret_cast<const char *>(payload.data()), payload.size(), error));
+    assert(ftp.fast_stream_active());
+
+    uint64_t sz = 0;
+    assert(ftp.size(good, sz, error));
+    assert(sz == payload.size());
+    assert(read_file_all(good) == payload);
+
+    // 3. Overlong path on real ftpsrv OP_SIZE / OP_RENAME returns clean error and does not hang.
+    const std::string huge_path(5000, 'a');
+    error.clear();
+    assert(!ftp.size(huge_path, sz, error));
+    assert(!error.empty());
+    // Stream closed by server after protocol path error; next valid write re-establishes PS5W cleanly.
+    error.clear();
+    assert(ftp.write_at(good, 0, "ok", 2, error));
+    assert(ftp.fast_stream_active());
+
+    ftp.close();
+    srv.stop();
+    cleanup_dir(dir, { "recovered.bin" });
+}
+
 }  // namespace
 
 namespace ps5lm {
@@ -573,6 +618,7 @@ int main() {
     test_so_linger_abort_skips_dead_tail_real_ftpsrv();
     test_ps5w_persistent_stream_real_ftpsrv();
     test_concurrent_two_channel_tsan();
+    test_ps5w_error_recovery_real_ftpsrv();
     std::puts("ftpsrv_stor_test: ok");
 #endif
     return 0;

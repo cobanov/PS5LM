@@ -432,7 +432,6 @@ struct MockFtpServer {
                         }
                         if (fp) std::fclose(fp);
                         ::close(sfd);
-                        break;
                     } else if (line == "QUIT") {
                         send_str(cfd, "221 Bye\r\n");
                         break;
@@ -842,6 +841,52 @@ void test_ps5w_persistent_stream_and_abort() {
     assert(std::memcmp(got.data() + 4096, "PATCHED", 7) == 0);
 }
 
+void test_ps5w_abort_nonzero_and_reestablish() {
+    char      tmp_path[] = "/tmp/ftp_writer_test_ps5w_rec.XXXXXX";
+    const int tmp_fd     = ::mkstemp(tmp_path);
+    assert(tmp_fd >= 0);
+    ::close(tmp_fd);
+    const std::string good_path = std::string(tmp_path) + ".good";
+    ::unlink(tmp_path);
+
+    MockFtpServer srv;
+    assert(srv.start(0, "", /*support_ps5w=*/true));
+
+    ps5lm::FtpWriter ftp("127.0.0.1", srv.port);
+    ftp.enable_fast_stream(true);
+    std::string error;
+
+    // 1. Establish PS5W with a valid transfer first.
+    assert(ftp.write_at(good_path, 0, "init", 4, error));
+    assert(ftp.fast_stream_active());
+
+    // 2. Trigger server-side OP_BEGIN ENOENT (server replies with non-zero status and closes PS5W).
+    //    Calling abort() MUST notice rsp.status != 0 and close the dead ps5w_fd_ instead of keeping it open.
+    assert(ftp.begin("/tmp/ps5lm_definitely_missing_dir_999999/bad.bin", 0, error));
+    ftp.abort();
+    assert(!ftp.fast_stream_active());
+
+    // 3. Without calling close(), the next valid transfer on the SAME FtpWriter MUST automatically
+    //    re-establish SITE PS5W on the live ctrl_ socket (not permanently degrade to legacy STOR).
+    error.clear();
+    assert(ftp.write_at(good_path, 0, "recovered-ps5w", 14, error));
+    assert(ftp.fast_stream_active());
+    assert(srv.accepted_count() == 1);
+
+    // 4. Empty path on rename/size in PS5W mode fails cleanly without hanging or breaking the stream.
+    uint64_t sz = 0;
+    error.clear();
+    assert(!ftp.size("", sz, error));
+    error.clear();
+    assert(!ftp.rename("", good_path, error));
+    assert(ftp.fast_stream_active());
+
+    ftp.close();
+    const std::vector<uint8_t> got = read_file_all(good_path.c_str());
+    ::unlink(good_path.c_str());
+    assert(got.size() == 14 && std::memcmp(got.data(), "recovered-ps5w", 14) == 0);
+}
+
 }  // namespace
 
 namespace ps5lm {
@@ -869,5 +914,6 @@ int main() {
     run_isolated("abort_sends_rst_on_data_socket", test_abort_sends_rst_on_data_socket);
     run_isolated("ps5w_falls_back_to_ftp_when_502", test_ps5w_falls_back_to_ftp_when_502);
     run_isolated("ps5w_persistent_stream_and_abort", test_ps5w_persistent_stream_and_abort);
+    run_isolated("ps5w_abort_nonzero_and_reestablish", test_ps5w_abort_nonzero_and_reestablish);
     std::puts("ftp_writer_test: ok");
 }
