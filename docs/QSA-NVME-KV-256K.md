@@ -1,16 +1,17 @@
-# Tier-3 NVMe QSA Block-LRU KV Engine (`0043-qsa-nvme-kv-block-lru.patch`)
+# Tier-3 NVMe QSA Block-LRU KV Engine (`0096-qsa-nvme-kv-block-lru.patch`)
 
 Enables running **Qwen3.8-Flash-Next (177B-A4.6B MoE, 87.25 GiB `UD-IQ4_XS`)** natively on a single **PlayStation 5** (`12.1875 GiB` Direct Pool) up to **262,144 context tokens** while keeping **>2.0 GiB of contiguous Direct Pool free**.
 
 ## Design Summary
 
-- **Opt-in via environment:** Set `LLAMA_QSA_NVME_KV=1` (zero behavior change when unset).
-- **Fixed-budget GPU Block-LRU:** Hot QSA KV blocks remain resident in a fixed Vulkan Direct Pool budget regardless of `n_ctx` (`64K`–`256K`).
-- **NVMe cold store (`kv_cold.bin`):** Evicted QSA blocks spill to writable `/data/.../kv_cold.bin` and are fetched on demand via a parallel `pread` pool (`~396–426 MiB/s` measured on PS5 internal NVMe) with per-block CRC and generation validation.
-- **QSA Indexer `q4_0`:** Supports quantized QSA indexer keys to keep indexer VRAM minimal at 256K.
+- **Opt-in via environment:** Set `LLAMA_QSA_NVME_KV=1` (zero behavior change when unset). Optional: `LLAMA_QSA_NVME_KV_PATH`, `LLAMA_QSA_NVME_SLOTS`, `LLAMA_QSA_NVME_MAX_U`, `LLAMA_QSA_NVME_THREADS`, `LLAMA_QSA_NVME_KV_KEEP=1`.
+- **Fixed-budget CPU/GPU split:** Hot Block-LRU slabs (`L.gpu_k`/`L.gpu_v`, `~78 MiB` at default `2048` slots × 12 layers) live in aligned CPU flexible heap, while Vulkan Direct Pool holds only the `~31.7 MiB` compact/scratch staging buffer regardless of `n_ctx` (`64K`–`256K`).
+- **Write-back NVMe cold store + HW CRC32C:** Dirty LRU blocks flush to the backing store only upon CLOCK eviction (eliminating per-token decode `pwrite()`s and cutting prefill writes ~4×). Cold misses load in parallel via `ParallelPreadPool` (`~396–426 MiB/s` measured on PS5 internal NVMe) with SSE4.2 `_mm_crc32_u64` / `_mm_crc32_u8` header + payload integrity and generation validation.
+- **Explicit scheduler ordering:** `set_k` / `set_v` views are passed directly as inputs (`stage_args[5..6]`) to `ggml_custom_4d`, ensuring `ggml_backend_sched` enforces GPU→CPU completion and cached CPU staging.
+- **QSA Indexer `q4_0`:** Supports quantized QSA indexer keys (`LLAMA_QSA_IDX_TYPE=q4_0`) to keep indexer VRAM minimal at 256K.
 - **Compatible with APR Turbo:** Works alongside `0040-moe-stream.patch`, `0041-ps5-apr-prefetch.patch`, and `0042-ps5-apr-turbo.patch` (`~6.88 GiB/s` sustained APR DMA, zero `pread` fallback).
 
-## Measured PS5 Native Results (FW 10.60, `Qwen3.8-Flash-Next-UD-IQ4_XS`)
+## Measured PS5 Native Baseline (v1 write-through, FW 10.60, `Qwen3.8-Flash-Next-UD-IQ4_XS`)
 
 Runtime: `-b 256 -ub 256`, `LLAMA_QSA_NVME_KV=1`, QSA index `q4_0`, MTP off (checkpoint has no MTP weights).
 
@@ -22,6 +23,13 @@ Runtime: `-b 256 -ub 256`, `LLAMA_QSA_NVME_KV=1`, QSA index `q4_0`, MTP off (che
 | 192K | 196,608 | 13.49 s | 15,462 | 30.43 t/s | 4.82 t/s | 6,865 MiB/s | 397.8 MiB/s | 83.8% | 2,232.3 MiB | 2,234 MiB | PASS (5/5) |
 | 256K | 262,144 | 13.38 s | 23,142 | 19.01 t/s | 2.62 t/s | 6,893 MiB/s | 426.5 MiB/s | 66.4% | 2,078.7 MiB | 2,074 MiB | PASS (5/5) |
 
-## Known Bottleneck (256K Write Path)
+## Review Fixes Applied (v2)
 
-At 256K, cold block persistence uses synchronous, single-threaded 4 KiB `pwrite()` calls across 12 sparse 256 MiB layer strides (`70,896` writes @ `0.5 MiB/s` = `518.8 s` cumulative UFS write time), while random reads stay at `426.5 MiB/s` and decode LRU hit rate stays at `98.0%`. Planned next step: extent preallocation + contiguous per-layer write coalescing + async write-behind thread.
+Thanks to `@Banan412` for the thorough code review on PR `#161`:
+- Renumbered patch `0043` → `0096` (avoids colliding with `#134`'s `0043`–`0045` and `#157`'s `0094`).
+- Switched from per-token write-through to **write-back on dirty eviction** and added **SSE4.2 hardware CRC32C** (`_mm_crc32_u64`/`_mm_crc32_u8`).
+- Clamped `n_ubatch <= nvme_scratch_cap` unconditionally in `init_batch()` (`-ub > 256` safe).
+- Fixed `clear(false)` to always call `nvme_engine->invalidate_all()`.
+- Added explicit `set_k`/`set_v` view inputs (`stage_args[5..6]`) to `ggml_custom_4d` for scheduler dependency + cached CPU staging.
+- Guarded `state_write()`/`state_read_sinfo()` after the `PARTIAL_ONLY` early return when `skip_kv_alloc` is active.
+- Replaced hardcoded backing path with portable default + automatic `unlink()` on destroy, batched `seq_rm()` cell invalidation with RMW `valid_mask` masking, dynamic decode `u_view`, per-instance `nvme_stage_uds`, and dropped leftover debug `fprintf`s in `ggml-backend.cpp`.
