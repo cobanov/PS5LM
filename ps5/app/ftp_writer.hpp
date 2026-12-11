@@ -53,7 +53,10 @@ public:
 
     void set_timeout(int seconds) { timeout_ = seconds; }
     // Only while not connected.
-    void set_port(int port) { port_ = port; }
+    void set_port(int port) {
+        port_ = port;
+        pasv_ = false;
+    }
     int  port() const { return port_; }
     // The last connect() found nothing listening (the TCP connect itself failed).
     bool refused() const { return refused_; }
@@ -62,7 +65,7 @@ private:
     bool command(const std::string & line, int & code, std::string & reply, std::string & error);
     bool reply(int & code, std::string & text, std::string & error);
     bool open_data(std::string & error);
-    int  dial(int port, std::string & error);
+    int  dial(int port, std::string & error, bool is_data = false);
     bool send_all(int fd, const char * data, size_t n, std::string & error);
 
     std::string host_;
@@ -81,15 +84,16 @@ constexpr int kElfLoaderPort   = 9021;
 constexpr const char * kOwnFtpsrvElf = "/app0/payloads/ps5lm-ftpsrv.elf";
 constexpr const char * kFtpCheckFile = "/data/PS5LM/.ps5lm-ftp-check";
 
-// Connects ftp (not connected yet) to 2121, else 2123. The first time 2121
-// answers, one byte is written to kFtpCheckFile through it; when that fails
-// (an ftpsrv without a command PS5LM needs), 2121 is left alone for the rest
-// of the run. When nothing listens on 2123, the first call that needs it sends
-// kOwnFtpsrvElf to the ELF loader on 9021 and waits up to 5 s for it; that
-// happens at most once per app run, also when several threads get here at
-// once. False with error when no server answers: the caller writes the file
-// itself then.
-bool connect_ftp_writer(FtpWriter & ftp, std::string & error);
+// Connects ftp (not connected yet) to 2121, else 2123 (or, when prefer_own is
+// true, to PS5LM's own coalesced copy on 2123 first, falling back to 2121 only
+// if 2123 fails). The first time 2121 answers, one byte is written to
+// kFtpCheckFile through it; when that fails (an ftpsrv without a command PS5LM
+// needs), 2121 is left alone for the rest of the run. When nothing listens on
+// 2123, the first call that needs it sends kOwnFtpsrvElf to the ELF loader on
+// 9021 and waits up to 5 s for it; that happens at most once per app run, also
+// when several threads get here at once. False with error when no server
+// answers: the caller writes the file itself then.
+bool connect_ftp_writer(FtpWriter & ftp, std::string & error, bool prefer_own = false);
 
 // ftpsrv's answer when the disk is full (552, or 451/452 with errno's text).
 bool ftp_disk_full(const std::string & error);
