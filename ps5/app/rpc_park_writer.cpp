@@ -67,13 +67,13 @@ extern "C" int ps5lm_rpc_park_write(int op, const char * path, const void * data
                 g_bytes += size;
                 return 1;
             }
-            g_connected = false;
+            drop();
             ps5lm::log_line("fleet: writing %s through ftpsrv failed: %s%s\n", path, error.c_str(),
                             ps5lm::ftp_disk_full(error) ? " (the disk is full)" : "");
             return 0;
         case 2: {
             if (!g_ftp.end(error)) {
-                g_connected = false;
+                drop();
                 ps5lm::log_line("fleet: ftpsrv did not confirm %s: %s%s\n", path, error.c_str(),
                                 ps5lm::ftp_disk_full(error) ? " (the disk is full)" : "");
                 return 0;

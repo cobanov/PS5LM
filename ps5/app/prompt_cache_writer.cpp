@@ -63,7 +63,7 @@ extern "C" int ps5lm_prompt_cache_write(int op, const char * path, const void * 
             }
             for (int attempt = 0; attempt < 2; ++attempt) {
                 if (!g_connected) {
-                    g_connected = ps5lm::connect_ftp_writer(g_ftp, error);
+                    g_connected = ps5lm::connect_ftp_writer(g_ftp, error, /*prefer_own=*/true);
                     if (!g_connected) {
                         if (Clock::now() - g_said_none > std::chrono::minutes(1)) {
                             g_said_none = Clock::now();

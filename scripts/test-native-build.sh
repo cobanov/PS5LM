@@ -20,8 +20,8 @@ for tool in git clang clang++ make wget unzip sha256sum timeout python3 cmake ni
     command -v "$tool" >/dev/null || { echo "title-check: missing $tool" >&2; exit 2; }
 done
 # Host check, no console or server: FtpWriter refuses a path with a line break.
-clang++ -std=c++17 -O1 ps5/app/ftp_writer_test.cpp ps5/app/ftp_writer.cpp -o "$output/tools/ftp_writer_test"
-"$output/tools/ftp_writer_test"
+clang++ -std=c++17 -O1 -pthread ps5/app/ftp_writer_test.cpp ps5/app/ftp_writer.cpp -o "$output/tools/ftp_writer_test"
+timeout --kill-after=10 60 "$output/tools/ftp_writer_test"
 ui="$root/third_party/ps5-homebrew-ui"
 ui_revision=$(git ls-tree HEAD third_party/ps5-homebrew-ui | awk '{print $3}')
 [[ -f "$ui/tools/fetch-opengl-sdk.sh" && $(git -C "$ui" rev-parse HEAD) == "$ui_revision" ]] || {
@@ -41,6 +41,26 @@ ftpsrv_revision=$(git ls-tree HEAD third_party/ftpsrv | awk '{print $3}')
 [[ -f "$root/third_party/ftpsrv/Makefile.ps5" && $(git -C "$root/third_party/ftpsrv" rev-parse HEAD) == "$ftpsrv_revision" ]] || {
     echo 'title-check: initialize the pinned ftpsrv submodule first' >&2; exit 2;
 }
+# Host E2E check against the real patched ftpsrv (0001..0004).
+ftpsrv_host="$output/ftpsrv-host-src"
+rm -rf -- "$ftpsrv_host"
+cp -a "$root/third_party/ftpsrv" "$ftpsrv_host"
+(
+    export LC_ALL=C
+    "$root/scripts/apply-patches.sh" "$ftpsrv_host" "$root"/patches/ftpsrv/*.patch
+)
+ftpsrv_objs=()
+for src in srv.c cmd.c io.c notify.c self.c sha256.c io-linux.c cmd-linux.c self-linux.c; do
+    if [[ -f "$ftpsrv_host/$src" ]]; then
+        clang -Wall -Werror -O2 -pthread -DVERSION_TAG=\"test\" -I"$ftpsrv_host" \
+            -c "$ftpsrv_host/$src" -o "$ftpsrv_host/${src%.c}.o"
+        ftpsrv_objs+=("$ftpsrv_host/${src%.c}.o")
+    fi
+done
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I"$ftpsrv_host" -Ips5/app \
+    ps5/app/ftpsrv_stor_test.cpp ps5/app/ftp_writer.cpp "${ftpsrv_objs[@]}" \
+    -o "$output/tools/ftpsrv_stor_test"
+timeout --kill-after=10 60 "$output/tools/ftpsrv_stor_test"
 vk="$PS5LM_NATIVE_SOURCES/PS5_Vulkan"
 sdk_fork="$PS5LM_NATIVE_SOURCES/PS5_PayloadSDK"
 vk_revision=f410e67a0241b3e8edcdbcd2a9b285dfc4a412ed
