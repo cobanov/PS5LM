@@ -46,16 +46,23 @@ public:
     bool begin(const std::string & path, uint64_t offset, std::string & error);
     bool send(const char * data, size_t n, std::string & error);
     bool end(std::string & error);
+    // Cancels an in-flight transfer: sends OP_ABORT in PS5W mode (keeping the
+    // persistent stream open) or resets the FTP data socket with SO_LINGER {1,0}
+    // so ftpsrv skips any buffered tail before closing.
+    void abort();
     bool rename(const std::string & from, const std::string & to, std::string & error);
     // The file's size; false if it is not there (550) or the server is gone.
     bool size(const std::string & path, uint64_t & out, std::string & error);
     void close();
 
+    void enable_fast_stream(bool enable = true) { ps5w_allowed_ = enable; }
+    bool fast_stream_active() const { return ps5w_fd_ >= 0; }
     void set_timeout(int seconds) { timeout_ = seconds; }
     // Only while not connected.
     void set_port(int port) {
-        port_ = port;
-        pasv_ = false;
+        port_        = port;
+        pasv_        = false;
+        ps5w_probed_ = false;
     }
     int  port() const { return port_; }
     // The last connect() found nothing listening (the TCP connect itself failed).
@@ -67,14 +74,25 @@ private:
     bool open_data(std::string & error);
     int  dial(int port, std::string & error, bool is_data = false);
     bool send_all(int fd, const char * data, size_t n, std::string & error);
+    bool sendv_all(int fd, const void * hdr, size_t hdr_n, const void * body, size_t body_n, std::string & error);
+    bool sendv2_all(int fd, const void * hdr, size_t hdr_n, const void * p1, size_t n1, const void * p2, size_t n2,
+                    std::string & error);
+    bool ensure_ps5w(std::string & error);
+    void close_ps5w();
+    bool ps5w_read_exact(void * dst, size_t n, std::string & error);
+    bool ps5w_check_early_reply(bool blocking, std::string & error);
 
     std::string host_;
     int         port_;
-    int         timeout_ = 30;
-    bool        refused_ = false;
-    bool        pasv_    = false;  // the server does not know EPSV
-    int         ctrl_    = -1;
-    int         data_    = -1;
+    int         timeout_      = 30;
+    bool        refused_      = false;
+    bool        pasv_         = false;  // the server does not know EPSV
+    bool        ps5w_allowed_ = false;
+    bool        ps5w_probed_  = false;
+    bool        ps5w_in_xfer_ = false;
+    int         ctrl_         = -1;
+    int         data_         = -1;
+    int         ps5w_fd_      = -1;
     std::string inbox_;  // control bytes read past the last reply line
 };
 
