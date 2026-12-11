@@ -34,7 +34,7 @@ constexpr int kSendFlags = 0;
 
 }  // namespace
 
-int FtpWriter::dial(int port, std::string & error) {
+int FtpWriter::dial(int port, std::string & error, bool is_data) {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         error = std::string("socket: ") + std::strerror(errno);
@@ -45,6 +45,15 @@ int FtpWriter::dial(int port, std::string & error) {
 #ifdef SO_NOSIGPIPE
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+    // Tune send buffer only on data sockets (1 MiB first, stepping down to
+    // 512 KiB on ENOBUFS); control sockets and receive paths keep defaults.
+    if (is_data) {
+        for (const int sz : { 1 * 1024 * 1024, 512 * 1024 }) {
+            if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) {
+                break;
+            }
+        }
+    }
     timeval tv{};
     tv.tv_sec = timeout_;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -218,7 +227,7 @@ bool FtpWriter::open_data(std::string & error) {
         const size_t a = text.find("(|||");
         const size_t b = a == std::string::npos ? a : text.find('|', a + 4);
         if (code == 229 && b != std::string::npos) {
-            data_ = dial(std::atoi(text.substr(a + 4, b - a - 4).c_str()), error);
+            data_ = dial(std::atoi(text.substr(a + 4, b - a - 4).c_str()), error, /*is_data=*/true);
             return data_ >= 0;
         }
         if (code != 500 && code != 502 && code != 504) {
@@ -238,7 +247,7 @@ bool FtpWriter::open_data(std::string & error) {
         error = "ftpsrv: " + text;
         return false;
     }
-    data_ = dial(h[4] * 256 + h[5], error);
+    data_ = dial(h[4] * 256 + h[5], error, /*is_data=*/true);
     return data_ >= 0;
 }
 
@@ -366,55 +375,79 @@ bool user_ftpsrv_works(FtpWriter & ftp, std::string & error) {
     return works == 1;
 }
 
-}  // namespace
-
-bool connect_ftp_writer(FtpWriter & ftp, std::string & error) {
-    static std::mutex m;
-    static bool       sent = false;
-    std::string       error_2121, error_2123;
+bool try_user_ftpsrv(FtpWriter & ftp, std::string & error) {
     ftp.set_port(kFtpsrvPort);
-    if (ftp.connect(error_2121)) {
-        if (user_ftpsrv_works(ftp, error_2121) && ftp.connect(error_2121)) {
+    if (ftp.connect(error)) {
+        if (user_ftpsrv_works(ftp, error) && ftp.connect(error)) {
             return true;
         }
         ftp.close();
     }
+    return false;
+}
+
+bool try_own_ftpsrv(FtpWriter & ftp, std::string & error) {
+    static std::mutex m;
+    static bool       sent = false;
     ftp.set_port(kOwnFtpsrvPort);
-    if (ftp.connect(error_2123)) {
+    if (ftp.connect(error)) {
         return true;
     }
-    const auto none = [&](const std::string & why) {
-        error = "no ftpsrv on 2121 (" + error_2121 + ") or 2123 (" + why + ")";
-        return false;
-    };
     std::lock_guard<std::mutex> lock(m);
     if (sent) {
         // Sent by this run already, maybe by another thread a moment ago.
-        return ftp.connect(error_2123) || none(error_2123);
+        return ftp.connect(error);
     }
     if (!ftp.refused()) {
         // Something listens on 2123 and does not answer: a copy that is busy,
         // not one to start again on top of it.
-        return none(error_2123);
+        return false;
     }
     sent = true;
     // The ELF loader runs what it read once the connection ends.
     if (!send_payload(kOwnFtpsrvElf, kElfLoaderPort)) {
         ps5lm::log_line("ftpsrv: could not send %s to elfldr on %d\n", kOwnFtpsrvElf, kElfLoaderPort);
-        return none(error_2123 + "; not started: no elfldr on " + std::to_string(kElfLoaderPort) + " took it");
+        error += "; not started: no elfldr on " + std::to_string(kElfLoaderPort) + " took it";
+        return false;
     }
     ps5lm::log_line("ftpsrv: sent %s to the ELF loader on %d\n", kOwnFtpsrvElf, kElfLoaderPort);
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 25; i++) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        if (ftp.connect(error_2123)) {
+        if (ftp.connect(error)) {
             ps5lm::log_line("ftpsrv: PS5LM's own copy answers on %d after %.1f s\n", kOwnFtpsrvPort,
-                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             return true;
         }
     }
-    ps5lm::log_line("ftpsrv: PS5LM's own copy does not answer on %d: %s\n", kOwnFtpsrvPort, error_2123.c_str());
-    return none(error_2123 + "; sent to the ELF loader, but it did not start within 5 s");
+    ps5lm::log_line("ftpsrv: PS5LM's own copy does not answer on %d: %s\n", kOwnFtpsrvPort, error.c_str());
+    error += "; sent to the ELF loader, but it did not start within 5 s";
+    return false;
+}
+
+}  // namespace
+
+bool connect_ftp_writer(FtpWriter & ftp, std::string & error, bool prefer_own) {
+    std::string error_2121, error_2123;
+    if (prefer_own) {
+        if (try_own_ftpsrv(ftp, error_2123)) {
+            return true;
+        }
+        ftp.close();
+        if (try_user_ftpsrv(ftp, error_2121)) {
+            return true;
+        }
+        error = "no ftpsrv on 2123 (" + error_2123 + ") or 2121 (" + error_2121 + ")";
+        return false;
+    }
+    if (try_user_ftpsrv(ftp, error_2121)) {
+        return true;
+    }
+    if (try_own_ftpsrv(ftp, error_2123)) {
+        return true;
+    }
+    error = "no ftpsrv on 2121 (" + error_2121 + ") or 2123 (" + error_2123 + ")";
+    return false;
 }
 
 bool ftp_disk_full(const std::string & error) {

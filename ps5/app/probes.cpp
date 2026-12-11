@@ -148,7 +148,7 @@ void probe_park(std::string gib) {
             int         fd = -1;
             bool        ok = true;
             if (ftp) {
-                ok = connect_ftp_writer(writer, error) && writer.begin(path, 0, error);
+                ok = connect_ftp_writer(writer, error, /*prefer_own=*/true) && writer.begin(path, 0, error);
             } else {
                 fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
                 ok = fd >= 0;
