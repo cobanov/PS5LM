@@ -1,0 +1,1882 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -32,6 +32,7 @@
+     llama-memory-hybrid.cpp
+     llama-memory-hybrid-iswa.cpp
+     llama-memory-hybrid-idx.cpp
++    llama-qsa-nvme-kv.cpp
+     llama-memory-recurrent.cpp
+     llama-mmap.cpp
+     llama-model-loader.cpp
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1380,8 +1380,12 @@
+ }
+ 
+ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+-    mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
+-    mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
++    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
++        mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
++    }
++    if (inp_attn->self_v_idxs && inp_attn->self_v_idxs->buffer) {
++        mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
++    }
+ 
+     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
+     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+@@ -1425,7 +1429,9 @@
+ // Instead of creating a hybrid input, the graph can simply create 2 separate inputs.
+ // Refactoring is required in the future.
+ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
+-    mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
++    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
++        mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
++    }
+ 
+     // leave the mask unallocated if all attention layers have their own (e.g. glm5-next DSA)
+     if (inp_attn->self_attn_mask.raw->buffer) {
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -80,10 +80,12 @@
+     const  layer_reuse_cb & reuse,
+     const  layer_share_cb & share,
+                const char * name_tag,
+-                     bool   is_indexer) :
+-    model(model), hparams(hparams), v_trans(v_trans),
++                     bool   is_indexer,
++                     bool   skip_kv_alloc,
++                     bool   offload_rot) :
++    model(model), hparams(hparams), v_trans(v_trans), offload_gpu(offload), skip_kv_alloc(skip_kv_alloc),
+     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
+-    attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
++    attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc || skip_kv_alloc),
+     other(static_cast<llama_kv_cache *>(mem_other)),
+     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
+     v_cells(*v_cells_impl) {
+@@ -367,14 +369,14 @@
+         }
+     }
+ 
+-    init_rotation(name_tag);
++    init_rotation(name_tag, offload_rot);
+     init_kq_mask_dev();
+ 
+     const char * LLAMA_KV_CACHE_DEBUG = getenv("LLAMA_KV_CACHE_DEBUG");
+     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
+ }
+ 
+-void llama_kv_cache::init_rotation(const char * name_tag) {
++void llama_kv_cache::init_rotation(const char * name_tag, bool offload_rot) {
+     if (!(n_rot_k || n_rot_v) || layers.empty()) {
+         return;
+     }
+@@ -388,7 +390,9 @@
+                 continue;
+             }
+ 
+-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
++            const auto buft = (offload_rot && offload_gpu)
++                ? ggml_backend_dev_buffer_type(model.dev_layer(layer.il))
++                : ggml_backend_buffer_get_type(cache->buffer);
+             auto & ctx = ctx_map[buft];
+             if (!ctx) {
+                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
+@@ -1240,6 +1244,14 @@
+     return cells.size();
+ }
+ 
++uint32_t llama_kv_cache::get_used_max() const {
++    uint32_t res = 0;
++    for (const auto & cells : v_cells) {
++        res = std::max(res, cells.used_max_p1());
++    }
++    return res;
++}
++
+ uint32_t llama_kv_cache::get_n_seq_max() const {
+     return n_seq_max;
+ }
+@@ -2330,6 +2342,10 @@
+         return;
+     }
+ 
++    if (skip_kv_alloc) {
++        throw std::runtime_error("llama_kv_cache::state_write: full KV snapshot is not supported when Tier-3 NVMe KV is active");
++    }
++
+     io.write(&n_stream, sizeof(n_stream));
+ 
+     for (uint32_t s = 0; s < n_stream; ++s) {
+@@ -2414,6 +2430,10 @@
+         return;
+     }
+ 
++    if (skip_kv_alloc) {
++        throw std::runtime_error("llama_kv_cache::state_read_sinfo: full KV restore is not supported when Tier-3 NVMe KV is active");
++    }
++
+     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
+     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+ 
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -116,7 +116,11 @@
+         // a model can hold more than one cache, so the tensor names have to stay unique
+                  const char *   name_tag = "",
+         // lightning indexer keys are rotated with the indexer RoPE parameters
+-                       bool   is_indexer = false);
++                       bool   is_indexer = false,
++        // allocate metadata/cells only (skip [n_embd, kv_size] backing storage when Tier-3 NVMe holds KV)
++                       bool   skip_kv_alloc = false,
++        // allocate Hadamard rotation matrices on layer GPU even when skip_kv_alloc is set
++                       bool   offload_rot = false);
+ 
+     ~llama_kv_cache() = default;
+ 
+@@ -166,7 +170,9 @@
+     //
+ 
+     uint32_t get_size()     const;
++    uint32_t get_used_max() const;
+     uint32_t get_n_seq_max() const;
++    bool     is_v_trans()   const { return v_trans; }
+     uint32_t get_n_stream() const;
+ 
+     bool get_has_shift() const;
+@@ -298,6 +304,8 @@
+     };
+ 
+     bool v_trans = true;  // the value tensor is transposed
++    const bool offload_gpu;
++    const bool skip_kv_alloc;
+ 
+     const uint32_t n_seq_max = 1;
+     const uint32_t n_stream  = 1;
+@@ -322,7 +330,7 @@
+     // keep constants separate from mutable KV buffers
+     llama_memory_bufs attn_rot_bufs;
+ 
+-    void init_rotation(const char * name_tag);
++    void init_rotation(const char * name_tag, bool offload_rot);
+ 
+     // PS5LM: every layer of the cache is in a non-host buffer (env LLAMA_KQ_MASK_HOST=1 disables)
+     bool kq_mask_dev = false;
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -29,7 +29,9 @@
+                      bool   unified,
+                             /* layer filters */
+     const layer_filter_cb & filter_attn,
+-    const layer_filter_cb & filter_recr) :
++    const layer_filter_cb & filter_recr,
++                     bool   skip_attn_kv_alloc,
++                     bool   offload_attn_rot) :
+     hparams(model.hparams),
+     mem_attn(new llama_kv_cache(
+         model,
+@@ -49,7 +51,11 @@
+             [&](int32_t il) { return !hparams.is_recr(il); }
+             : filter_attn,
+         nullptr,
+-        nullptr
++        nullptr,
++        "",
++        false,
++        skip_attn_kv_alloc,
++        offload_attn_rot
+     )),
+     mem_recr(new llama_memory_recurrent(
+         model,
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -39,7 +39,9 @@
+                      bool   unified,
+                             /* layer filters */
+     const layer_filter_cb & filter_attn = nullptr,
+-    const layer_filter_cb & filter_recr = nullptr);
++    const layer_filter_cb & filter_recr = nullptr,
++                     bool   skip_attn_kv_alloc = false,
++                     bool   offload_attn_rot = false);
+ 
+     ~llama_memory_hybrid() = default;
+ 
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -8,7 +8,9 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
++#include <atomic>
+ #include <cstdlib>
++#include <unistd.h>
+ #include <iterator>
+ #include <map>
+ #include <stdexcept>
+@@ -18,6 +20,34 @@
+ // llama_memory_hybrid_idx
+ //
+ 
++static bool qsa_nvme_kv_requested(const llama_model & model, bool v_trans, uint32_t n_seq_max, bool offload, const llama_memory_hybrid_idx::layer_filter_cb & filter_idx) {
++    const char * e = std::getenv("LLAMA_QSA_NVME_KV");
++    if (e == nullptr || e[0] == '\0' || std::strcmp(e, "0") == 0) {
++        return false;
++    }
++    if (filter_idx == nullptr || !offload || v_trans || n_seq_max != 1 ||
++        !(model.hparams.indexer_kpool > 1 && model.hparams.indexer_kpool_row == 2 && model.hparams.indexer_kpool_by_order)) {
++        LLAMA_LOG_WARN("qsa_nvme_kv: disabled (requires QSA compact_kpool, GPU offload, flash_attn, and -np 1)\n");
++        return false;
++    }
++    if (const char * ck = std::getenv("LLAMA_COMPACT_KPOOL"); ck != nullptr && ck[0] == '0' && ck[1] == '\0') {
++        LLAMA_LOG_WARN("qsa_nvme_kv: disabled because LLAMA_COMPACT_KPOOL=0\n");
++        return false;
++    }
++    return true;
++}
++
++static ggml_type qsa_parse_idx_type(ggml_type fallback) {
++    const char * e = std::getenv("LLAMA_QSA_IDX_TYPE");
++    if (e == nullptr || e[0] == '\0') return fallback;
++    if (std::strcmp(e, "q4_0") == 0)   return GGML_TYPE_Q4_0;
++    if (std::strcmp(e, "iq4_nl") == 0) return GGML_TYPE_IQ4_NL;
++    if (std::strcmp(e, "q8_0") == 0)   return GGML_TYPE_Q8_0;
++    if (std::strcmp(e, "f16") == 0)    return GGML_TYPE_F16;
++    LLAMA_LOG_WARN("LLAMA_QSA_IDX_TYPE='%s' unknown, using %s\n", e, ggml_type_name(fallback));
++    return fallback;
++}
++
+ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+         const llama_model & model,
+                      bool   no_alloc,
+@@ -47,7 +77,9 @@
+         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
+         type_r, type_s, rs_size,
+         n_seq_max, n_rs_seq, offload, unified,
+-        filter_attn, filter_recr),
++        filter_attn, filter_recr,
++        qsa_nvme_kv_requested(model, v_trans, n_seq_max, offload, filter_idx),
++        qsa_nvme_kv_requested(model, v_trans, n_seq_max, offload, filter_idx)),
+     hparams_idx(model.hparams),
+     compact_kpool([&] {
+         if (filter_idx == nullptr) {
+@@ -61,6 +93,7 @@
+         }
+         return true;
+     }()),
++    idx_k_type(qsa_parse_idx_type(type_k)),
+     mem_idx(filter_idx == nullptr ? nullptr : [&] {
+         std::fill(hparams_idx.n_head_kv_arr.begin(), hparams_idx.n_head_kv_arr.end(), 1);
+         hparams_idx.n_embd_head_k_full = model.hparams.indexer_head_size * (model.hparams.indexer_kpool > 0 ? model.hparams.indexer_kpool_row : 1);
+@@ -68,15 +101,17 @@
+         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
+         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
+ 
+-        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells%s\n", __func__, kv_size,
+-            compact_kpool ? " (compact_kpool metadata-only)" : "");
++        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells%s, idx_type=%s\n", __func__, kv_size,
++            compact_kpool ? " (compact_kpool metadata-only)" : "", ggml_type_name(idx_k_type));
+ 
+         return new llama_kv_cache(
+-            model, no_alloc || compact_kpool, hparams_idx, type_k, type_v, v_trans, offload, unified,
++            model, no_alloc || compact_kpool, hparams_idx, idx_k_type, idx_k_type, v_trans, offload, unified,
+             kv_size, n_seq_max, n_swa, swa_type,
+             nullptr, filter_idx, nullptr, nullptr, "idx_");
+     }()),
+-    compact_bufs(no_alloc) {
++    compact_bufs(no_alloc),
++    nvme_kv(qsa_nvme_kv_requested(model, v_trans, n_seq_max, offload, filter_idx)),
++    nvme_bufs(no_alloc) {
+     if (compact_kpool && mem_idx) {
+         const uint32_t n_layer     = model.hparams.n_layer();
+         const uint32_t kpool       = model.hparams.indexer_kpool;
+@@ -112,8 +147,8 @@
+             ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+             ggml_context * ctx = get_ctx(buft);
+ 
+-            ggml_tensor * raw_t  = ggml_new_tensor_2d(ctx, type_k, idx_dim, COMPACT_RAW_RING);
+-            ggml_tensor * pool_t = ggml_new_tensor_2d(ctx, type_k, idx_dim, pool_rows);
++            ggml_tensor * raw_t  = ggml_new_tensor_2d(ctx, idx_k_type, idx_dim, COMPACT_RAW_RING);
++            ggml_tensor * pool_t = ggml_new_tensor_2d(ctx, idx_k_type, idx_dim, pool_rows);
+             ggml_format_name(raw_t,  "idx_raw_k_l%u",  il);
+             ggml_format_name(pool_t, "idx_pool_k_l%u", il);
+             compact_raw_k[il]  = raw_t;
+@@ -131,11 +166,120 @@
+         }
+         LLAMA_LOG_INFO("%s: compact QSA indexer cache: %u layers, raw_ring=%u, pool_rows=%u (+%u dump), %.2f MiB (%s)\n",
+             __func__, n_qsa_layers, COMPACT_RAW_RING, compact_pool_live_cap, COMPACT_POOL_DUMP,
+-            total_bytes / 1048576.0, ggml_type_name(type_k));
++            total_bytes / 1048576.0, ggml_type_name(idx_k_type));
++    }
++
++    if (nvme_kv && filter_idx != nullptr) {
++        if (const char * e = std::getenv("LLAMA_QSA_NVME_SLOTS"); e && *e) {
++            nvme_slots_per_layer = std::max<uint32_t>(512u, (uint32_t) std::atoi(e));
++        }
++        if (const char * e = std::getenv("LLAMA_QSA_NVME_MAX_U"); e && *e) {
++            nvme_max_u = std::max<uint32_t>(4096u, (uint32_t) std::atoi(e));
++        }
++        uint32_t io_threads = 4;
++        if (const char * e = std::getenv("LLAMA_QSA_NVME_THREADS"); e && *e) {
++            io_threads = std::max<uint32_t>(1u, std::min<uint32_t>(16u, (uint32_t) std::atoi(e)));
++        }
++        static std::atomic<uint32_t> s_kv_inst_id{0};
++        const uint32_t inst_id = s_kv_inst_id.fetch_add(1, std::memory_order_relaxed);
++        std::string store_path;
++        if (const char * e = std::getenv("LLAMA_QSA_NVME_KV_PATH"); e && *e) {
++            store_path = e;
++        } else {
++            const char * base_dir = std::getenv("PS5LM_DATA_DIR");
++            if (!base_dir || !*base_dir) base_dir = std::getenv("TMPDIR");
++#if defined(__PROSPERO__) || defined(__ORBIS__)
++            if (!base_dir || !*base_dir) base_dir = "/data/PS5LM";
++#else
++            if (!base_dir || !*base_dir) base_dir = "/tmp";
++#endif
++            store_path = std::string(base_dir) + "/qsa_kv_cold_" +
++                std::to_string((unsigned long long) getpid()) + "_" + std::to_string(inst_id) + ".bin";
++        }
++        bool unlink_on_close = true;
++        if (const char * e = std::getenv("LLAMA_QSA_NVME_KV_KEEP"); e && *e && std::strcmp(e, "1") == 0) {
++            unlink_on_close = false;
++        }
++
++        const uint32_t n_layer = model.hparams.n_layer_all;
++        nvme_scratch_k.assign(n_layer, nullptr);
++        nvme_scratch_v.assign(n_layer, nullptr);
++        nvme_layer_to_qsa.assign(n_layer, -1);
++
++        int32_t  qsa_idx = 0;
++        int32_t  first_qsa_il = -1;
++        uint32_t n_embd_k_gqa = 0;
++        uint32_t n_embd_v_gqa = 0;
++
++        for (uint32_t il = 0; il < n_layer; ++il) {
++            if (filter_idx((int32_t) il)) {
++                if (first_qsa_il < 0) {
++                    first_qsa_il = (int32_t) il;
++                    n_embd_k_gqa = model.hparams.n_embd_k_gqa(il);
++                    n_embd_v_gqa = model.hparams.n_embd_v_gqa(il);
++                }
++                nvme_layer_to_qsa[il] = qsa_idx++;
++            }
++        }
++        GGML_ASSERT(qsa_idx > 0 && first_qsa_il >= 0);
++
++        ggml_backend_dev_t dev = model.dev_layer(first_qsa_il);
++        ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
++        ggml_init_params p = { ggml_tensor_overhead() * (size_t) (2 * qsa_idx + 4), nullptr, true };
++        ggml_context_ptr ctx(ggml_init(p));
++        if (!ctx) {
++            throw std::runtime_error("failed to create nvme_kv ggml context");
++        }
++
++        for (uint32_t il = 0; il < n_layer; ++il) {
++            if (nvme_layer_to_qsa[il] < 0) continue;
++            nvme_scratch_k[il] = ggml_new_tensor_2d(ctx.get(), type_k, n_embd_k_gqa, nvme_scratch_cap);
++            nvme_scratch_v[il] = ggml_new_tensor_2d(ctx.get(), type_v, n_embd_v_gqa, nvme_scratch_cap);
++            ggml_format_name(nvme_scratch_k[il], "nvme_sc_k_l%u", il);
++            ggml_format_name(nvme_scratch_v[il], "nvme_sc_v_l%u", il);
++        }
++        nvme_compact_k = ggml_new_tensor_2d(ctx.get(), type_k, n_embd_k_gqa, nvme_max_u);
++        nvme_compact_v = ggml_new_tensor_2d(ctx.get(), type_v, n_embd_v_gqa, nvme_max_u);
++        ggml_format_name(nvme_compact_k, "nvme_compact_k");
++        ggml_format_name(nvme_compact_v, "nvme_compact_v");
++
++        ggml_backend_buffer_t buf = nvme_bufs.emplace(std::move(ctx), buft, "qsa_nvme_kv_stage");
++        if (!no_alloc) {
++            if (!buf) {
++                throw std::runtime_error("failed to allocate qsa_nvme_kv_stage GPU buffer");
++            }
++            ggml_backend_buffer_clear(buf, 0);
++            if (!ggml_backend_tensor_host_ptr(nvme_compact_k) || !ggml_backend_tensor_host_ptr(nvme_compact_v)) {
++                throw std::runtime_error("qsa_nvme_kv requires HOST_VISIBLE|HOST_COHERENT Vulkan buffer host_ptr for compact staging");
++            }
++            nvme_stage_uds.resize((size_t) qsa_idx);
++            llama_qsa_nvme_config ncfg;
++            ncfg.n_qsa_layers    = (uint32_t) qsa_idx;
++            ncfg.kpool           = model.hparams.indexer_kpool;
++            ncfg.k_row_bytes     = (uint32_t) ggml_row_size(type_k, n_embd_k_gqa);
++            ncfg.v_row_bytes     = (uint32_t) ggml_row_size(type_v, n_embd_v_gqa);
++            ncfg.gpu_block_slots = nvme_slots_per_layer;
++            ncfg.max_cells       = kv_size;
++            ncfg.io_threads      = io_threads;
++            ncfg.unlink_on_close = unlink_on_close;
++            ncfg.store_path      = store_path;
++            nvme_engine = std::make_unique<llama_qsa_nvme_kv>(ncfg);
++            LLAMA_LOG_INFO("%s: QSA Tier-3 NVMe staging GPU buffer = %.2f MiB (max_u=%u, zero-copy host_ptr OK)\n",
++                __func__, ggml_backend_buffer_get_size(buf) / 1048576.0, nvme_max_u);
++        }
+     }
+ }
+ 
+ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
++    if (nvme_kv) {
++        n_ubatch = std::min<uint32_t>(n_ubatch, nvme_scratch_cap);
++        const uint32_t n_used = get_mem_attn()->get_used_max();
++        if (n_used + n_ubatch > nvme_max_u) {
++            const uint32_t per_tok_max = (uint32_t) hparams_idx.indexer_top_k + (uint32_t) hparams_idx.indexer_kpool;
++            const uint32_t safe_ub = std::max<uint32_t>(1u, nvme_max_u / std::max<uint32_t>(1u, per_tok_max));
++            n_ubatch = std::min<uint32_t>(n_ubatch, std::min<uint32_t>(safe_ub, 16u));
++        }
++    }
+     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
+     do {
+         balloc.split_reset();
+@@ -215,6 +359,9 @@
+         mem_idx->clear(data);
+         mem_idx_stale_set(-1, 0);
+     }
++    if (nvme_engine) {
++        nvme_engine->invalidate_all();
++    }
+     if (compact_kpool && data) {
+         for (auto & cb : compact_bufs) {
+             if (cb.second) {
+@@ -274,7 +421,38 @@
+         mem_idx_stale_set(seq_id, stale);
+     }
+ 
+-    return get_mem_attn()->seq_rm(seq_id, p0, p1);
++    const bool full_rm = (seq_id < 0 || (p0 <= 0 && p1 < 0));
++    std::vector<uint32_t> live_before;
++    if (nvme_engine && !full_rm) {
++        const auto & cells = get_mem_attn()->get_cells(seq_id);
++        const uint32_t lim = std::min<uint32_t>(cells.used_max_p1(), cells.size());
++        live_before.reserve(lim);
++        for (uint32_t c = 0; c < lim; ++c) {
++            if (!cells.is_empty(c)) {
++                live_before.push_back(c);
++            }
++        }
++    }
++
++    const bool ok = get_mem_attn()->seq_rm(seq_id, p0, p1);
++    if (ok && nvme_engine) {
++        if (full_rm) {
++            nvme_engine->invalidate_all();
++        } else if (!live_before.empty()) {
++            const auto & cells = get_mem_attn()->get_cells(seq_id);
++            std::vector<uint32_t> removed;
++            removed.reserve(live_before.size());
++            for (uint32_t c : live_before) {
++                if (cells.is_empty(c)) {
++                    removed.push_back(c);
++                }
++            }
++            if (!removed.empty()) {
++                nvme_engine->invalidate_cells(removed);
++            }
++        }
++    }
++    return ok;
+ }
+ 
+ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+@@ -324,6 +502,9 @@
+ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
+     std::map<ggml_backend_buffer_type_t, size_t> mb = llama_memory_hybrid::memory_breakdown();
+ 
++    for (const auto & buft_size : nvme_bufs.memory_breakdown()) {
++        mb[buft_size.first] += buft_size.second;
++    }
+     if (compact_kpool) {
+         for (const auto & buft_size : compact_bufs.memory_breakdown()) {
+             mb[buft_size.first] += buft_size.second;
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "llama-memory-hybrid.h"
++#include "llama-qsa-nvme-kv.h"
+ 
+ #include <array>
+ #include <limits>
+@@ -92,6 +93,31 @@
+     ggml_tensor * get_compact_raw_k (int32_t il) const;
+     ggml_tensor * get_compact_pool_k(int32_t il) const;
+ 
++    // Tier-3 NVMe QSA Block-LRU interface
++    bool is_nvme_kv() const { return nvme_kv; }
++    struct qsa_nvme_stage_ud {
++        const llama_memory_hybrid_idx * mem       = nullptr;
++        int32_t                         il        = -1;
++        uint32_t                        qsa_layer = 0;
++        uint32_t                        n_kv      = 0;
++    };
++
++    qsa_nvme_stage_ud & get_nvme_stage_ud(uint32_t qsa_layer) const {
++        GGML_ASSERT(qsa_layer < nvme_stage_uds.size());
++        return nvme_stage_uds[qsa_layer];
++    }
++
++    llama_qsa_nvme_kv * get_nvme_engine() const { return nvme_engine.get(); }
++    int32_t get_nvme_qsa_idx(int32_t il) const {
++        return (il >= 0 && (size_t) il < nvme_layer_to_qsa.size()) ? nvme_layer_to_qsa[il] : -1;
++    }
++    ggml_tensor * get_nvme_scratch_k(int32_t il) const { return nvme_scratch_k.at(il); }
++    ggml_tensor * get_nvme_scratch_v(int32_t il) const { return nvme_scratch_v.at(il); }
++    ggml_tensor * get_nvme_compact_k() const { return nvme_compact_k; }
++    ggml_tensor * get_nvme_compact_v() const { return nvme_compact_v; }
++    uint32_t      get_nvme_max_u() const { return nvme_max_u; }
++    uint32_t      get_nvme_scratch_cap() const { return nvme_scratch_cap; }
++
+     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
+     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
+     // sequence's first one, so a ubatch only ever appends to it. A sequence edit drops it from the stale
+@@ -127,6 +153,7 @@
+ 
+     const bool compact_kpool = false;
+     uint32_t   compact_pool_live_cap = 0;
++    ggml_type  idx_k_type = GGML_TYPE_Q8_0;
+ 
+     const std::unique_ptr<llama_kv_cache> mem_idx;
+ 
+@@ -144,6 +171,19 @@
+     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
+ 
+     stale_pos_t mem_idx_stale = stale_pos_clean();
++
++    bool                               nvme_kv = false;
++    uint32_t                           nvme_slots_per_layer = 2048;
++    uint32_t                           nvme_max_u = 36864;
++    uint32_t                           nvme_scratch_cap = 256;
++    std::unique_ptr<llama_qsa_nvme_kv> nvme_engine;
++    llama_memory_bufs                  nvme_bufs;
++    std::vector<ggml_tensor *>         nvme_scratch_k;
++    std::vector<ggml_tensor *>         nvme_scratch_v;
++    ggml_tensor *                      nvme_compact_k = nullptr;
++    ggml_tensor *                      nvme_compact_v = nullptr;
++    std::vector<int32_t>               nvme_layer_to_qsa;
++    mutable std::vector<qsa_nvme_stage_ud> nvme_stage_uds;
+ };
+ 
+ class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
+@@ -171,6 +211,8 @@
+ 
+     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
+     bool is_compact_kpool() const { return mem != nullptr && mem->is_compact_kpool(); }
++    bool is_nvme_kv() const { return mem != nullptr && mem->is_nvme_kv(); }
++    const llama_memory_hybrid_idx * get_mem_ptr() const { return mem; }
+ 
+     // used for errors
+     explicit llama_memory_hybrid_idx_context(llama_memory_status status);
+diff --git a/src/llama-qsa-nvme-kv.cpp b/src/llama-qsa-nvme-kv.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/llama-qsa-nvme-kv.cpp
+@@ -0,0 +1,990 @@
++#include "llama-qsa-nvme-kv.h"
++#include "llama-impl.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <condition_variable>
++#include <cstdlib>
++#include <cstring>
++#include <fcntl.h>
++#include <memory>
++#include <mutex>
++#include <stdexcept>
++#include <thread>
++#include <unistd.h>
++
++#if defined(__SSE4_2__)
++#include <nmmintrin.h>
++#endif
++
++namespace {
++
++constexpr uint32_t kSectorBytes = 4096;
++constexpr uint32_t kMagic       = 0x51534142u;
++constexpr uint16_t kFormatVer   = 1;
++
++uint32_t calc_crc32c(const void * data, size_t len) {
++    const uint8_t * p = static_cast<const uint8_t *>(data);
++#if defined(__SSE4_2__)
++    uint64_t crc = 0xFFFFFFFFull;
++    while (len >= 8) {
++        uint64_t v = 0;
++        std::memcpy(&v, p, 8);
++        crc = _mm_crc32_u64(crc, v);
++        p += 8;
++        len -= 8;
++    }
++    uint32_t crc32 = static_cast<uint32_t>(crc);
++    while (len > 0) {
++        crc32 = _mm_crc32_u8(crc32, *p++);
++        --len;
++    }
++    return ~crc32;
++#else
++    uint32_t crc = 0xFFFFFFFFu;
++    for (size_t i = 0; i < len; ++i) {
++        crc ^= p[i];
++        for (int b = 0; b < 8; ++b) {
++            const uint32_t mask = -(crc & 1u);
++            crc = (crc >> 1) ^ (0x82F63B78u & mask);
++        }
++    }
++    return ~crc;
++#endif
++}
++
++void * alloc_aligned(size_t align, size_t bytes) {
++    void * ptr = nullptr;
++    const size_t sz = std::max(bytes, align);
++    if (posix_memalign(&ptr, align, sz) != 0 || ptr == nullptr) {
++        throw std::bad_alloc();
++    }
++    std::memset(ptr, 0, sz);
++    return ptr;
++}
++
++struct AlignedFree {
++    void operator()(uint8_t * p) const { std::free(p); }
++};
++using AlignedBuf = std::unique_ptr<uint8_t, AlignedFree>;
++
++bool pread_exact(int fd, void * dst, size_t n, uint64_t off) {
++    uint8_t * p = static_cast<uint8_t *>(dst);
++    size_t done = 0;
++    while (done < n) {
++        ssize_t r = ::pread(fd, p + done, n - done, static_cast<off_t>(off + done));
++        if (r < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (r == 0) return false;
++        done += static_cast<size_t>(r);
++    }
++    return true;
++}
++
++bool pwrite_exact(int fd, const void * src, size_t n, uint64_t off) {
++    const uint8_t * p = static_cast<const uint8_t *>(src);
++    size_t done = 0;
++    while (done < n) {
++        ssize_t r = ::pwrite(fd, p + done, n - done, static_cast<off_t>(off + done));
++        if (r < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (r == 0) return false;
++        done += static_cast<size_t>(r);
++    }
++    return true;
++}
++
++struct PreadJob {
++    uint32_t  layer_id = 0;
++    uint32_t  block_id = 0;
++    int32_t   dst_slot = -1; // >=0: admit to LRU slab, -1: bypass via sector_scratch
++    uint64_t  offset   = 0;
++    uint64_t  expected_gen = 0;
++    uint8_t * sector_scratch = nullptr;
++    int       err_code = 0; // 0=ok, 1=io, 2=header_crc/meta, 3=payload_crc, 4=gen
++};
++
++class ParallelPreadPool {
++public:
++    explicit ParallelPreadPool(uint32_t n_threads) {
++        n_threads = std::max<uint32_t>(1u, std::min<uint32_t>(n_threads, 16u));
++        workers_.reserve(n_threads);
++        for (uint32_t i = 0; i < n_threads; ++i) {
++            workers_.emplace_back([this]() { worker_loop(); });
++        }
++    }
++
++    ~ParallelPreadPool() {
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            stop_ = true;
++        }
++        cv_start_.notify_all();
++        for (auto & t : workers_) {
++            if (t.joinable()) t.join();
++        }
++    }
++
++    void run(int fd, std::vector<PreadJob> & jobs, size_t count, uint32_t k_blk_bytes, uint32_t v_blk_bytes) {
++        if (count == 0) return;
++        if (count == 1 || workers_.size() <= 1) {
++            for (size_t i = 0; i < count; ++i) {
++                exec_one(fd, jobs[i], k_blk_bytes, v_blk_bytes);
++            }
++            return;
++        }
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            cur_fd_      = fd;
++            cur_jobs_    = jobs.data();
++            cur_count_   = count;
++            cur_k_bytes_ = k_blk_bytes;
++            cur_v_bytes_ = v_blk_bytes;
++            next_idx_.store(0, std::memory_order_relaxed);
++            active_workers_ = static_cast<int>(workers_.size());
++            ++gen_;
++        }
++        cv_start_.notify_all();
++
++        std::unique_lock<std::mutex> lk(mu_);
++        cv_done_.wait(lk, [this]() { return active_workers_ == 0; });
++    }
++
++private:
++    static void exec_one(int fd, PreadJob & j, uint32_t k_blk_bytes, uint32_t v_blk_bytes) {
++        if (!pread_exact(fd, j.sector_scratch, kSectorBytes, j.offset)) {
++            j.err_code = 1;
++            return;
++        }
++        const auto * hdr = reinterpret_cast<const llama_qsa_block_header *>(j.sector_scratch);
++        if (hdr->magic != kMagic || hdr->version != kFormatVer ||
++            hdr->layer_id != j.layer_id || hdr->block_id != j.block_id ||
++            hdr->k_bytes != k_blk_bytes || hdr->v_bytes != v_blk_bytes) {
++            j.err_code = 2;
++            return;
++        }
++        if (hdr->header_crc != calc_crc32c(hdr, offsetof(llama_qsa_block_header, header_crc))) {
++            j.err_code = 2;
++            return;
++        }
++        if (hdr->seq_gen != j.expected_gen) {
++            j.err_code = 4;
++            return;
++        }
++        const uint8_t * payload = j.sector_scratch + sizeof(llama_qsa_block_header);
++        if (hdr->payload_crc != calc_crc32c(payload, static_cast<size_t>(k_blk_bytes) + v_blk_bytes)) {
++            j.err_code = 3;
++            return;
++        }
++        j.err_code = 0;
++    }
++
++    void worker_loop() {
++        uint64_t seen_gen = 0;
++        for (;;) {
++            int fd = -1;
++            PreadJob * jobs = nullptr;
++            size_t count = 0;
++            uint32_t kb = 0, vb = 0;
++            {
++                std::unique_lock<std::mutex> lk(mu_);
++                cv_start_.wait(lk, [this, seen_gen]() { return stop_ || gen_ != seen_gen; });
++                if (stop_) return;
++                seen_gen = gen_;
++                fd    = cur_fd_;
++                jobs  = cur_jobs_;
++                count = cur_count_;
++                kb    = cur_k_bytes_;
++                vb    = cur_v_bytes_;
++            }
++            for (;;) {
++                const size_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
++                if (idx >= count) break;
++                exec_one(fd, jobs[idx], kb, vb);
++            }
++            {
++                std::lock_guard<std::mutex> lk(mu_);
++                if (--active_workers_ == 0) {
++                    cv_done_.notify_one();
++                }
++            }
++        }
++    }
++
++    std::vector<std::thread> workers_;
++    std::mutex mu_;
++    std::condition_variable cv_start_;
++    std::condition_variable cv_done_;
++    int cur_fd_ = -1;
++    PreadJob * cur_jobs_ = nullptr;
++    size_t cur_count_ = 0;
++    uint32_t cur_k_bytes_ = 0;
++    uint32_t cur_v_bytes_ = 0;
++    std::atomic<size_t> next_idx_{0};
++    int active_workers_ = 0;
++    uint64_t gen_ = 0;
++    bool stop_ = false;
++};
++
++struct LayerState {
++    // Hot Block-LRU slabs live in aligned CPU flexible heap; Vulkan Direct Pool holds only the
++    // compact/scratch staging buffers managed by llama_memory_hybrid_idx.
++    AlignedBuf gpu_k;
++    AlignedBuf gpu_v;
++    std::vector<int32_t>  block_to_slot;
++    std::vector<int32_t>  slot_to_block;
++    std::vector<uint64_t> slot_step;
++    std::vector<uint32_t> slot_valid_mask;
++    std::vector<uint8_t>  slot_dirty;
++    uint32_t clock_hand = 0;
++    uint64_t step = 0;
++
++    std::vector<uint64_t> nvme_block_gen;
++    std::vector<uint32_t> nvme_valid_mask;
++};
++
++bool flush_slot_to_disk(
++        int          fd,
++        uint32_t     qsa_layer_idx,
++        uint32_t     max_blocks,
++        uint32_t     slot,
++        LayerState & L,
++        uint32_t     k_blk_bytes,
++        uint32_t     v_blk_bytes,
++        uint8_t *    flush_sec,
++        uint64_t &   seq_gen,
++        uint64_t &   nvme_writes,
++        uint64_t &   pwrite_us) {
++    const int32_t old_blk = L.slot_to_block[slot];
++    if (old_blk < 0 || !L.slot_dirty[slot] || L.slot_valid_mask[slot] == 0) {
++        L.slot_dirty[slot] = 0;
++        return true;
++    }
++
++    using clk = std::chrono::steady_clock;
++    const auto tw0 = clk::now();
++
++    const uint32_t blk = static_cast<uint32_t>(old_blk);
++    const uint64_t off = (static_cast<uint64_t>(qsa_layer_idx) * max_blocks + blk) * kSectorBytes;
++
++    std::memset(flush_sec, 0, kSectorBytes);
++    uint8_t * payload_k = flush_sec + sizeof(llama_qsa_block_header);
++    uint8_t * payload_v = payload_k + k_blk_bytes;
++    std::memcpy(payload_k, L.gpu_k.get() + static_cast<size_t>(slot) * k_blk_bytes, k_blk_bytes);
++    std::memcpy(payload_v, L.gpu_v.get() + static_cast<size_t>(slot) * v_blk_bytes, v_blk_bytes);
++
++    const uint64_t new_gen = ++seq_gen;
++    auto * hdr = reinterpret_cast<llama_qsa_block_header *>(flush_sec);
++    hdr->magic       = kMagic;
++    hdr->version     = kFormatVer;
++    hdr->layer_id    = static_cast<uint16_t>(qsa_layer_idx);
++    hdr->block_id    = blk;
++    hdr->valid_mask  = L.slot_valid_mask[slot];
++    hdr->seq_gen     = new_gen;
++    hdr->k_bytes     = k_blk_bytes;
++    hdr->v_bytes     = v_blk_bytes;
++    hdr->payload_crc = calc_crc32c(payload_k, static_cast<size_t>(k_blk_bytes) + v_blk_bytes);
++    hdr->header_crc  = calc_crc32c(hdr, offsetof(llama_qsa_block_header, header_crc));
++
++    if (!pwrite_exact(fd, flush_sec, kSectorBytes, off)) {
++        LLAMA_LOG_ERROR("llama_qsa_nvme_kv: eviction pwrite failed layer=%u blk=%u\n", qsa_layer_idx, blk);
++        return false;
++    }
++
++    L.nvme_block_gen[blk]  = new_gen;
++    L.nvme_valid_mask[blk] = hdr->valid_mask;
++    L.slot_dirty[slot]     = 0;
++    nvme_writes++;
++    pwrite_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - tw0).count());
++    return true;
++}
++
++int32_t clock_evict_select(
++        int          fd,
++        uint32_t     qsa_layer_idx,
++        uint32_t     max_blocks,
++        LayerState & L,
++        uint32_t     n_slots,
++        uint64_t     cur_step,
++        uint64_t     hot_floor,
++        uint32_t     k_blk_bytes,
++        uint32_t     v_blk_bytes,
++        uint8_t *    flush_sec,
++        uint64_t &   seq_gen,
++        uint64_t &   evict_cnt,
++        uint64_t &   nvme_writes,
++        uint64_t &   pwrite_us) {
++    uint32_t slot = L.clock_hand;
++    for (uint32_t scanned = 0; scanned < 2u * n_slots; ++scanned) {
++        const uint64_t st = L.slot_step[slot];
++        if (st != cur_step) {
++            if (st == 0 || st < hot_floor || scanned >= n_slots) {
++                break;
++            }
++            L.slot_step[slot] = hot_floor - 1u;
++        }
++        slot = (slot + 1u) % n_slots;
++    }
++    L.clock_hand = (slot + 1u) % n_slots;
++    const int32_t old_blk = L.slot_to_block[slot];
++    if (old_blk >= 0 && L.block_to_slot[static_cast<uint32_t>(old_blk)] == static_cast<int32_t>(slot)) {
++        if (!flush_slot_to_disk(fd, qsa_layer_idx, max_blocks, slot, L, k_blk_bytes, v_blk_bytes,
++                                flush_sec, seq_gen, nvme_writes, pwrite_us)) {
++            return -1;
++        }
++        L.block_to_slot[static_cast<uint32_t>(old_blk)] = -1;
++        evict_cnt++;
++    }
++    L.slot_to_block[slot]   = -1;
++    L.slot_valid_mask[slot] = 0;
++    L.slot_dirty[slot]      = 0;
++    return static_cast<int32_t>(slot);
++}
++
++} // namespace
++
++struct llama_qsa_nvme_kv::Impl {
++    int fd = -1;
++    std::vector<LayerState> layers;
++    AlignedBuf io_scratch;
++    AlignedBuf flush_sec; // dedicated 4 KiB buffer for dirty write-back evictions
++    uint32_t scratch_sectors = 0;
++    std::unique_ptr<ParallelPreadPool> pool;
++    std::mutex mtx;
++    uint64_t seq_gen = 1;
++    uint32_t k_blk_bytes = 0;
++    uint32_t v_blk_bytes = 0;
++
++    // Reusable hash table for unique cell deduplication
++    struct HtEntry { uint32_t gen; int32_t key; int32_t val; };
++    std::vector<HtEntry> ht;
++    uint32_t ht_gen = 0;
++
++    // Telemetry
++    uint64_t decode_steps = 0;
++    uint64_t prefill_steps = 0;
++    uint64_t block_hits = 0;
++    uint64_t block_misses = 0;
++    uint64_t nvme_reads = 0;
++    uint64_t nvme_writes = 0;
++    uint64_t evictions = 0;
++    uint64_t crc_errs = 0;
++    uint64_t pread_us = 0;
++    uint64_t pwrite_us = 0;
++    uint64_t pack_us = 0;
++};
++
++llama_qsa_nvme_kv::llama_qsa_nvme_kv(const llama_qsa_nvme_config & cfg) : cfg_(cfg) {
++    if (cfg_.n_qsa_layers == 0 || cfg_.kpool == 0 || cfg_.kpool > 32 ||
++        cfg_.gpu_block_slots == 0 || cfg_.max_cells == 0 ||
++        cfg_.k_row_bytes == 0 || cfg_.v_row_bytes == 0 ||
++        (cfg_.k_row_bytes % 16) != 0 || (cfg_.v_row_bytes % 16) != 0 ||
++        cfg_.store_path.empty()) {
++        throw std::invalid_argument("llama_qsa_nvme_kv: invalid configuration");
++    }
++    const uint32_t k_blk = cfg_.kpool * cfg_.k_row_bytes;
++    const uint32_t v_blk = cfg_.kpool * cfg_.v_row_bytes;
++    if (sizeof(llama_qsa_block_header) + static_cast<size_t>(k_blk) + v_blk > kSectorBytes) {
++        throw std::invalid_argument("llama_qsa_nvme_kv: block exceeds single 4096-byte NVMe sector");
++    }
++
++    max_blocks_ = (cfg_.max_cells + cfg_.kpool - 1u) / cfg_.kpool + 1u;
++
++    impl_ = new Impl();
++    impl_->k_blk_bytes = k_blk;
++    impl_->v_blk_bytes = v_blk;
++    impl_->fd = ::open(cfg_.store_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
++    if (impl_->fd < 0) {
++        delete impl_;
++        impl_ = nullptr;
++        throw std::runtime_error("llama_qsa_nvme_kv: failed to open backing file: " + cfg_.store_path);
++    }
++
++    impl_->layers.resize(cfg_.n_qsa_layers);
++    for (uint32_t l = 0; l < cfg_.n_qsa_layers; ++l) {
++        auto & L = impl_->layers[l];
++        L.gpu_k.reset(static_cast<uint8_t *>(alloc_aligned(4096, static_cast<size_t>(cfg_.gpu_block_slots) * k_blk)));
++        L.gpu_v.reset(static_cast<uint8_t *>(alloc_aligned(4096, static_cast<size_t>(cfg_.gpu_block_slots) * v_blk)));
++        L.block_to_slot.assign(max_blocks_, -1);
++        L.slot_to_block.assign(cfg_.gpu_block_slots, -1);
++        L.slot_step.assign(cfg_.gpu_block_slots, 0);
++        L.slot_valid_mask.assign(cfg_.gpu_block_slots, 0);
++        L.slot_dirty.assign(cfg_.gpu_block_slots, 0);
++        L.nvme_block_gen.assign(max_blocks_, 0);
++        L.nvme_valid_mask.assign(max_blocks_, 0);
++    }
++
++    impl_->scratch_sectors = 1024;
++    impl_->io_scratch.reset(static_cast<uint8_t *>(alloc_aligned(kSectorBytes, static_cast<size_t>(impl_->scratch_sectors) * kSectorBytes)));
++    impl_->flush_sec.reset(static_cast<uint8_t *>(alloc_aligned(kSectorBytes, kSectorBytes)));
++    impl_->pool = std::make_unique<ParallelPreadPool>(cfg_.io_threads);
++
++    LLAMA_LOG_INFO("llama_qsa_nvme_kv: init layers=%u kpool=%u slots/layer=%u max_cells=%u lru=%.2f MiB (CPU heap, write-back) sector_payload=%u B threads=%u path=%s\n",
++        cfg_.n_qsa_layers, cfg_.kpool, cfg_.gpu_block_slots, cfg_.max_cells, lru_bytes_total() / 1048576.0,
++        k_blk + v_blk, cfg_.io_threads, cfg_.store_path.c_str());
++}
++
++llama_qsa_nvme_kv::~llama_qsa_nvme_kv() {
++    if (impl_) {
++        log_stats("shutdown");
++        impl_->pool.reset();
++        if (impl_->fd >= 0) {
++            ::close(impl_->fd);
++        }
++        if (cfg_.unlink_on_close && !cfg_.store_path.empty()) {
++            ::unlink(cfg_.store_path.c_str());
++        }
++        delete impl_;
++        impl_ = nullptr;
++    }
++}
++
++size_t llama_qsa_nvme_kv::lru_bytes_total() const {
++    return static_cast<size_t>(cfg_.n_qsa_layers) * cfg_.gpu_block_slots * (impl_->k_blk_bytes + impl_->v_blk_bytes);
++}
++
++uint64_t llama_qsa_nvme_kv::crc_errors() const {
++    std::lock_guard<std::mutex> lk(impl_->mtx);
++    return impl_->crc_errs;
++}
++
++uint64_t llama_qsa_nvme_kv::nvme_writes() const {
++    std::lock_guard<std::mutex> lk(impl_->mtx);
++    return impl_->nvme_writes;
++}
++
++uint64_t llama_qsa_nvme_kv::nvme_reads() const {
++    std::lock_guard<std::mutex> lk(impl_->mtx);
++    return impl_->nvme_reads;
++}
++
++void llama_qsa_nvme_kv::invalidate_all() {
++    std::lock_guard<std::mutex> lk(impl_->mtx);
++    ++impl_->seq_gen;
++    for (auto & L : impl_->layers) {
++        std::fill(L.block_to_slot.begin(), L.block_to_slot.end(), -1);
++        std::fill(L.slot_to_block.begin(), L.slot_to_block.end(), -1);
++        std::fill(L.slot_step.begin(), L.slot_step.end(), 0);
++        std::fill(L.slot_valid_mask.begin(), L.slot_valid_mask.end(), 0);
++        std::fill(L.slot_dirty.begin(), L.slot_dirty.end(), 0);
++        std::fill(L.nvme_block_gen.begin(), L.nvme_block_gen.end(), 0);
++        std::fill(L.nvme_valid_mask.begin(), L.nvme_valid_mask.end(), 0);
++        L.clock_hand = 0;
++        L.step = 0;
++    }
++}
++
++void llama_qsa_nvme_kv::invalidate_cell(uint32_t cell_id) {
++    if (cell_id >= cfg_.max_cells) return;
++    std::lock_guard<std::mutex> lk(impl_->mtx);
++    ++impl_->seq_gen;
++    const uint32_t blk = cell_id / cfg_.kpool;
++    const uint32_t lane = cell_id % cfg_.kpool;
++    const uint32_t keep_bit = ~(1u << lane);
++    for (auto & L : impl_->layers) {
++        L.nvme_valid_mask[blk] &= keep_bit;
++        if (L.nvme_valid_mask[blk] == 0) {
++            L.nvme_block_gen[blk] = 0;
++        }
++        const int32_t gs = L.block_to_slot[blk];
++        if (gs >= 0) {
++            L.slot_valid_mask[gs] &= keep_bit;
++            if (L.slot_valid_mask[gs] == 0) {
++                L.block_to_slot[blk] = -1;
++                L.slot_to_block[gs] = -1;
++                L.slot_step[gs] = 0;
++                L.slot_dirty[gs] = 0;
++            }
++        }
++    }
++}
++
++void llama_qsa_nvme_kv::invalidate_cells(const std::vector<uint32_t> & cells) {
++    if (cells.empty()) return;
++    std::lock_guard<std::mutex> lk(impl_->mtx);
++    ++impl_->seq_gen;
++    for (uint32_t cell_id : cells) {
++        if (cell_id >= cfg_.max_cells) continue;
++        const uint32_t blk = cell_id / cfg_.kpool;
++        const uint32_t lane = cell_id % cfg_.kpool;
++        const uint32_t keep_bit = ~(1u << lane);
++        for (auto & L : impl_->layers) {
++            L.nvme_valid_mask[blk] &= keep_bit;
++            if (L.nvme_valid_mask[blk] == 0) {
++                L.nvme_block_gen[blk] = 0;
++            }
++            const int32_t gs = L.block_to_slot[blk];
++            if (gs >= 0) {
++                L.slot_valid_mask[gs] &= keep_bit;
++                if (L.slot_valid_mask[gs] == 0) {
++                    L.block_to_slot[blk] = -1;
++                    L.slot_to_block[gs] = -1;
++                    L.slot_step[gs] = 0;
++                    L.slot_dirty[gs] = 0;
++                }
++            }
++        }
++    }
++}
++
++void llama_qsa_nvme_kv::invalidate_cells_from(uint32_t first_cell) {
++    if (first_cell >= cfg_.max_cells) return;
++    std::lock_guard<std::mutex> lk(impl_->mtx);
++    ++impl_->seq_gen;
++    const uint32_t first_blk = first_cell / cfg_.kpool;
++    const uint32_t rem = first_cell % cfg_.kpool;
++    const uint32_t keep_mask = rem == 0 ? 0u : ((1u << rem) - 1u);
++    for (auto & L : impl_->layers) {
++        for (uint32_t b = first_blk; b < max_blocks_; ++b) {
++            const uint32_t mask = (b == first_blk) ? keep_mask : 0u;
++            const int32_t gs = L.block_to_slot[b];
++            if (gs >= 0) {
++                L.slot_valid_mask[gs] &= mask;
++                if (L.slot_valid_mask[gs] == 0) {
++                    L.block_to_slot[b] = -1;
++                    L.slot_to_block[gs] = -1;
++                    L.slot_step[gs] = 0;
++                    L.slot_dirty[gs] = 0;
++                }
++            }
++            L.nvme_valid_mask[b] &= mask;
++            if (L.nvme_valid_mask[b] == 0) {
++                L.nvme_block_gen[b] = 0;
++            }
++        }
++    }
++}
++
++void llama_qsa_nvme_kv::log_stats(const char * tag) const {
++    if (!impl_) return;
++    const uint64_t total_req = impl_->block_hits + impl_->block_misses;
++    const double hit_pct = total_req > 0 ? (100.0 * impl_->block_hits / total_req) : 100.0;
++    const double r_mib = (impl_->nvme_reads * 4096.0) / 1048576.0;
++    const double w_mib = (impl_->nvme_writes * 4096.0) / 1048576.0;
++    const double r_ms  = impl_->pread_us / 1000.0;
++    const double w_ms  = impl_->pwrite_us / 1000.0;
++    const double r_bw  = r_ms > 0.01 ? (r_mib / (r_ms / 1000.0)) : 0.0;
++    const double w_bw  = w_ms > 0.01 ? (w_mib / (w_ms / 1000.0)) : 0.0;
++    LLAMA_LOG_INFO("llama_qsa_nvme_kv[%s]: dec=%llu pre=%llu | hits=%llu/%llu (%.1f%%) evict=%llu | nvme_r=%llu (%.1f MiB, %.1f ms, %.1f MiB/s) nvme_w=%llu (%.1f MiB, %.1f ms, %.1f MiB/s) | pack=%.1f ms | crc_err=%llu\n",
++        tag ? tag : "stats",
++        (unsigned long long) impl_->decode_steps,
++        (unsigned long long) impl_->prefill_steps,
++        (unsigned long long) impl_->block_hits,
++        (unsigned long long) total_req,
++        hit_pct,
++        (unsigned long long) impl_->evictions,
++        (unsigned long long) impl_->nvme_reads, r_mib, r_ms, r_bw,
++        (unsigned long long) impl_->nvme_writes, w_mib, w_ms, w_bw,
++        impl_->pack_us / 1000.0,
++        (unsigned long long) impl_->crc_errs);
++}
++
++bool llama_qsa_nvme_kv::stage_and_compact(
++        uint32_t        qsa_layer_idx,
++        uint32_t        n_tokens,
++        const int64_t * k_idxs,
++        const uint8_t * scratch_k,
++        const uint8_t * scratch_v,
++        const int32_t * top_k,
++        size_t          top_k_nb1,
++        const uint8_t * top_score,
++        size_t          top_score_nb1,
++        size_t          top_score_nb2,
++        uint32_t        n_top,
++        const int32_t * pool_idxs,
++        size_t          pool_idxs_nb1,
++        uint32_t        n_pool,
++        const int32_t * tail_idxs,
++        size_t          tail_idxs_nb1,
++        uint32_t        n_extra,
++        uint32_t        n_kv,
++        uint32_t        u_view,
++        uint32_t        compact_cap,
++        uint8_t *       compact_k,
++        uint8_t *       compact_v,
++        uint16_t *      mask_fa,
++        size_t          mask_fa_nb1) {
++    if (!impl_ || qsa_layer_idx >= cfg_.n_qsa_layers || n_tokens == 0 ||
++        !k_idxs || !scratch_k || !scratch_v || !top_k || !top_score || !pool_idxs || !tail_idxs ||
++        !compact_k || !compact_v || !mask_fa || u_view > compact_cap) {
++        LLAMA_LOG_ERROR("llama_qsa_nvme_kv: invalid stage_and_compact arguments\n");
++        return false;
++    }
++
++    std::lock_guard<std::mutex> lk(impl_->mtx);
++    using clk = std::chrono::steady_clock;
++
++    auto & L = impl_->layers[qsa_layer_idx];
++    const uint64_t cur_step = ++L.step;
++    const uint64_t hot_floor = cur_step > 16 ? (cur_step - 16) : 1;
++
++    // 1. Ingest new tokens directly into write-back Block-LRU (no synchronous pwrite; dirty blocks
++    //    flush to kv_cold.bin only upon eviction).
++    {
++        struct TokLoc { uint32_t blk; uint32_t lane; uint32_t src_t; };
++        thread_local std::vector<TokLoc> wlist;
++        wlist.clear();
++        wlist.reserve(n_tokens);
++        for (uint32_t t = 0; t < n_tokens; ++t) {
++            const int64_t c = k_idxs[t];
++            if (c >= 0 && static_cast<uint64_t>(c) < cfg_.max_cells) {
++                const uint32_t uc = static_cast<uint32_t>(c);
++                wlist.push_back({ uc / cfg_.kpool, uc % cfg_.kpool, t });
++            }
++        }
++        std::sort(wlist.begin(), wlist.end(), [](const TokLoc & a, const TokLoc & b) {
++            return a.blk != b.blk ? a.blk < b.blk : a.lane < b.lane;
++        });
++
++        uint8_t * sec = impl_->io_scratch.get();
++        size_t idx = 0;
++        while (idx < wlist.size()) {
++            const uint32_t blk = wlist[idx].blk;
++            size_t end = idx + 1;
++            while (end < wlist.size() && wlist[end].blk == blk) ++end;
++
++            uint32_t written_mask = 0;
++            for (size_t j = idx; j < end; ++j) written_mask |= (1u << wlist[j].lane);
++
++            int32_t gs = L.block_to_slot[blk];
++            if (gs >= 0) {
++                // Fast path: block is already hot in LRU — update lanes in-place, mark dirty.
++                const size_t ugs = static_cast<size_t>(gs);
++                uint8_t * dst_k = L.gpu_k.get() + ugs * impl_->k_blk_bytes;
++                uint8_t * dst_v = L.gpu_v.get() + ugs * impl_->v_blk_bytes;
++                for (size_t j = idx; j < end; ++j) {
++                    const uint32_t lane = wlist[j].lane;
++                    const uint32_t st   = wlist[j].src_t;
++                    std::memcpy(dst_k + static_cast<size_t>(lane) * cfg_.k_row_bytes,
++                                scratch_k + static_cast<size_t>(st) * cfg_.k_row_bytes, cfg_.k_row_bytes);
++                    std::memcpy(dst_v + static_cast<size_t>(lane) * cfg_.v_row_bytes,
++                                scratch_v + static_cast<size_t>(st) * cfg_.v_row_bytes, cfg_.v_row_bytes);
++                }
++                L.slot_valid_mask[ugs] |= written_mask;
++                L.slot_dirty[ugs]       = 1;
++                L.slot_step[ugs]        = cur_step;
++            } else {
++                gs = clock_evict_select(
++                    impl_->fd, qsa_layer_idx, max_blocks_, L, cfg_.gpu_block_slots,
++                    cur_step, hot_floor, impl_->k_blk_bytes, impl_->v_blk_bytes,
++                    impl_->flush_sec.get(), impl_->seq_gen, impl_->evictions,
++                    impl_->nvme_writes, impl_->pwrite_us);
++                if (gs < 0) {
++                    return false;
++                }
++                const size_t ugs = static_cast<size_t>(gs);
++                uint8_t * dst_k = L.gpu_k.get() + ugs * impl_->k_blk_bytes;
++                uint8_t * dst_v = L.gpu_v.get() + ugs * impl_->v_blk_bytes;
++
++                uint32_t old_mask = 0;
++                if (L.nvme_block_gen[blk] != 0 && (L.nvme_valid_mask[blk] & ~written_mask) != 0) {
++                    // Partial block was previously evicted to disk — read & verify existing lanes.
++                    const uint64_t off = (static_cast<uint64_t>(qsa_layer_idx) * max_blocks_ + blk) * kSectorBytes;
++                    const auto tr0 = clk::now();
++                    if (!pread_exact(impl_->fd, sec, kSectorBytes, off)) {
++                        LLAMA_LOG_ERROR("llama_qsa_nvme_kv: RMW pread failed layer=%u blk=%u\n", qsa_layer_idx, blk);
++                        return false;
++                    }
++                    impl_->pread_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - tr0).count());
++                    const auto * ehdr = reinterpret_cast<const llama_qsa_block_header *>(sec);
++                    const uint8_t * payload_k = sec + sizeof(llama_qsa_block_header);
++                    const uint8_t * payload_v = payload_k + impl_->k_blk_bytes;
++                    if (ehdr->magic != kMagic || ehdr->version != kFormatVer ||
++                        ehdr->layer_id != qsa_layer_idx || ehdr->block_id != blk ||
++                        ehdr->k_bytes != impl_->k_blk_bytes || ehdr->v_bytes != impl_->v_blk_bytes ||
++                        ehdr->seq_gen != L.nvme_block_gen[blk] ||
++                        ehdr->header_crc != calc_crc32c(ehdr, offsetof(llama_qsa_block_header, header_crc)) ||
++                        ehdr->payload_crc != calc_crc32c(payload_k, static_cast<size_t>(impl_->k_blk_bytes) + impl_->v_blk_bytes)) {
++                        impl_->crc_errs++;
++                        LLAMA_LOG_ERROR("llama_qsa_nvme_kv: RMW CRC/header mismatch layer=%u blk=%u\n", qsa_layer_idx, blk);
++                        return false;
++                    }
++                    std::memcpy(dst_k, payload_k, impl_->k_blk_bytes);
++                    std::memcpy(dst_v, payload_v, impl_->v_blk_bytes);
++                    // Mask with live nvme_valid_mask so invalidated lanes are never revived.
++                    old_mask = ehdr->valid_mask & L.nvme_valid_mask[blk];
++                    impl_->nvme_reads++;
++                } else {
++                    std::memset(dst_k, 0, impl_->k_blk_bytes);
++                    std::memset(dst_v, 0, impl_->v_blk_bytes);
++                }
++
++                for (size_t j = idx; j < end; ++j) {
++                    const uint32_t lane = wlist[j].lane;
++                    const uint32_t st   = wlist[j].src_t;
++                    std::memcpy(dst_k + static_cast<size_t>(lane) * cfg_.k_row_bytes,
++                                scratch_k + static_cast<size_t>(st) * cfg_.k_row_bytes, cfg_.k_row_bytes);
++                    std::memcpy(dst_v + static_cast<size_t>(lane) * cfg_.v_row_bytes,
++                                scratch_v + static_cast<size_t>(st) * cfg_.v_row_bytes, cfg_.v_row_bytes);
++                }
++
++                L.slot_to_block[ugs]   = static_cast<int32_t>(blk);
++                L.block_to_slot[blk]   = gs;
++                L.slot_step[ugs]       = cur_step;
++                L.slot_valid_mask[ugs] = old_mask | written_mask;
++                L.slot_dirty[ugs]      = 1;
++            }
++
++            idx = end;
++        }
++    }
++
++    // 2. Collect unique selected cells and per-token slots (uniform deduplicating hash table)
++    const uint32_t n_sel = cfg_.kpool * n_top + n_extra;
++    thread_local std::vector<int32_t> unique_cells;
++    thread_local std::vector<int32_t> token_slots;
++    unique_cells.clear();
++    token_slots.assign(static_cast<size_t>(n_sel) * n_tokens, -1);
++
++    {
++        size_t cap = 4096;
++        const size_t min_cap = static_cast<size_t>(compact_cap) * 2 + 16;
++        while (cap < min_cap) cap <<= 1;
++        if (impl_->ht.size() < cap) {
++            impl_->ht.assign(cap, { 0, 0, 0 });
++            impl_->ht_gen = 0;
++        }
++        if (++impl_->ht_gen == 0) {
++            std::fill(impl_->ht.begin(), impl_->ht.end(), Impl::HtEntry{ 0, 0, 0 });
++            impl_->ht_gen = 1;
++        }
++        const uint32_t gen = impl_->ht_gen;
++        const size_t mask = impl_->ht.size() - 1;
++
++        auto intern_cell = [&](int32_t cell) -> int32_t {
++            if (cell < 0 || static_cast<uint32_t>(cell) >= n_kv || static_cast<uint32_t>(cell) >= cfg_.max_cells) {
++                return -1;
++            }
++            size_t h = (static_cast<uint32_t>(cell) * 2654435761u) & mask;
++            for (;;) {
++                auto & e = impl_->ht[h];
++                if (e.gen != gen) {
++                    const int32_t id = static_cast<int32_t>(unique_cells.size());
++                    if (static_cast<uint32_t>(id) >= u_view) {
++                        return -2; // overflow
++                    }
++                    e.gen = gen;
++                    e.key = cell;
++                    e.val = id;
++                    unique_cells.push_back(cell);
++                    return id;
++                }
++                if (e.key == cell) return e.val;
++                h = (h + 1) & mask;
++            }
++        };
++
++        for (uint32_t t = 0; t < n_tokens; ++t) {
++            const int32_t * tk_row = reinterpret_cast<const int32_t *>(reinterpret_cast<const uint8_t *>(top_k) + t * top_k_nb1);
++            const uint8_t * sc_tok = top_score + t * top_score_nb2;
++            const int32_t * tl_row = reinterpret_cast<const int32_t *>(reinterpret_cast<const uint8_t *>(tail_idxs) + t * tail_idxs_nb1);
++            int32_t * dst_slots = token_slots.data() + static_cast<size_t>(t) * n_sel;
++
++            uint32_t pos = 0;
++            for (uint32_t k = 0; k < n_top; ++k) {
++                const float sc = *reinterpret_cast<const float *>(sc_tok + k * top_score_nb1);
++                const int32_t pid = tk_row[k];
++                const bool valid_pool = (sc > -1e20f) && (pid >= 0) && (static_cast<uint32_t>(pid) < n_pool);
++                if (valid_pool) {
++                    const int32_t * p_row = reinterpret_cast<const int32_t *>(reinterpret_cast<const uint8_t *>(pool_idxs) + static_cast<size_t>(pid) * pool_idxs_nb1);
++                    for (uint32_t m = 0; m < cfg_.kpool; ++m) {
++                        const int32_t slot = intern_cell(p_row[m]);
++                        if (slot == -2) {
++                            LLAMA_LOG_ERROR("llama_qsa_nvme_kv: unique cells overflow u_view=%u (layer=%u, n_tokens=%u)\n",
++                                u_view, qsa_layer_idx, n_tokens);
++                            return false;
++                        }
++                        dst_slots[pos++] = slot;
++                    }
++                } else {
++                    for (uint32_t m = 0; m < cfg_.kpool; ++m) {
++                        dst_slots[pos++] = -1;
++                    }
++                }
++            }
++            for (uint32_t e = 0; e < n_extra; ++e) {
++                const int32_t slot = intern_cell(tl_row[e]);
++                if (slot == -2) {
++                    LLAMA_LOG_ERROR("llama_qsa_nvme_kv: unique cells overflow u_view=%u on tail (layer=%u, n_tokens=%u)\n",
++                        u_view, qsa_layer_idx, n_tokens);
++                    return false;
++                }
++                dst_slots[pos++] = slot;
++            }
++        }
++    }
++
++    // 3. Resolve unique blocks via LRU + parallel pread for misses
++    const auto tr0 = clk::now();
++    thread_local std::vector<uint32_t> needed_blocks;
++    needed_blocks.clear();
++    needed_blocks.reserve(unique_cells.size());
++    for (int32_t c : unique_cells) {
++        needed_blocks.push_back(static_cast<uint32_t>(c) / cfg_.kpool);
++    }
++    std::sort(needed_blocks.begin(), needed_blocks.end());
++    needed_blocks.erase(std::unique(needed_blocks.begin(), needed_blocks.end()), needed_blocks.end());
++
++    // Pass 3a: pin ALL hit blocks first so eviction in Pass 3b can never evict a block needed by cur_step
++    uint32_t pinned_slots = 0;
++    for (uint32_t blk : needed_blocks) {
++        const int32_t gs = L.block_to_slot[blk];
++        if (gs >= 0) {
++            if (L.slot_step[gs] != cur_step) {
++                L.slot_step[gs] = cur_step;
++            }
++            pinned_slots++;
++            impl_->block_hits++;
++        }
++    }
++
++    // Pass 3b: schedule batched NVMe preads for misses; never evict a slot pinned by cur_step
++    // (excess prefill misses bypass LRU and unpack directly from io_scratch after CRC verification)
++    const uint32_t free_for_admit = (pinned_slots < cfg_.gpu_block_slots) ? (cfg_.gpu_block_slots - pinned_slots) : 0u;
++    const uint32_t max_admits = std::min<uint32_t>(free_for_admit, std::max<uint32_t>(1u, cfg_.gpu_block_slots / 2u));
++    uint32_t lru_admits = 0;
++
++    thread_local std::vector<PreadJob> jobs;
++    thread_local std::vector<std::pair<uint32_t, size_t>> bypass_idx;
++    jobs.clear();
++    bypass_idx.clear();
++    uint32_t miss_cnt = 0;
++    for (uint32_t blk : needed_blocks) {
++        if (L.block_to_slot[blk] >= 0) continue;
++        impl_->block_misses++;
++        miss_cnt++;
++        if (miss_cnt > impl_->scratch_sectors) {
++            impl_->scratch_sectors = miss_cnt + 256u;
++            impl_->io_scratch.reset(static_cast<uint8_t *>(
++                alloc_aligned(kSectorBytes, static_cast<size_t>(impl_->scratch_sectors) * kSectorBytes)));
++            for (size_t ji = 0; ji < jobs.size(); ++ji) {
++                jobs[ji].sector_scratch = impl_->io_scratch.get() + ji * kSectorBytes;
++            }
++        }
++
++        int32_t dst_slot = -1;
++        if (lru_admits < max_admits) {
++            const int32_t slot = clock_evict_select(
++                impl_->fd, qsa_layer_idx, max_blocks_, L, cfg_.gpu_block_slots,
++                cur_step, hot_floor, impl_->k_blk_bytes, impl_->v_blk_bytes,
++                impl_->flush_sec.get(), impl_->seq_gen, impl_->evictions,
++                impl_->nvme_writes, impl_->pwrite_us);
++            if (slot < 0) {
++                return false;
++            }
++            L.slot_to_block[slot] = static_cast<int32_t>(blk);
++            L.block_to_slot[blk]  = slot;
++            L.slot_step[slot]     = cur_step;
++            L.slot_dirty[slot]    = 0;
++            dst_slot = slot;
++            lru_admits++;
++        } else {
++            bypass_idx.push_back({ blk, jobs.size() });
++        }
++
++        PreadJob j{};
++        j.layer_id = qsa_layer_idx;
++        j.block_id = blk;
++        j.dst_slot = dst_slot;
++        j.offset   = (static_cast<uint64_t>(qsa_layer_idx) * max_blocks_ + blk) * kSectorBytes;
++        j.expected_gen = L.nvme_block_gen[blk];
++        j.sector_scratch = impl_->io_scratch.get() + jobs.size() * kSectorBytes;
++        jobs.push_back(j);
++    }
++
++    if (!jobs.empty()) {
++        impl_->pool->run(impl_->fd, jobs, jobs.size(), impl_->k_blk_bytes, impl_->v_blk_bytes);
++        for (const auto & j : jobs) {
++            if (j.err_code != 0) {
++                if (j.err_code == 2 || j.err_code == 3) impl_->crc_errs++;
++                if (j.dst_slot >= 0) {
++                    L.block_to_slot[j.block_id] = -1;
++                    L.slot_to_block[j.dst_slot] = -1;
++                    L.slot_step[j.dst_slot]     = 0;
++                    L.slot_valid_mask[j.dst_slot] = 0;
++                    L.slot_dirty[j.dst_slot]    = 0;
++                }
++                LLAMA_LOG_ERROR("llama_qsa_nvme_kv: pread verify failed err=%d layer=%u blk=%u\n",
++                    j.err_code, qsa_layer_idx, j.block_id);
++                return false;
++            }
++            if (j.dst_slot >= 0) {
++                const auto * hdr = reinterpret_cast<const llama_qsa_block_header *>(j.sector_scratch);
++                const uint8_t * pk = j.sector_scratch + sizeof(llama_qsa_block_header);
++                const uint8_t * pv = pk + impl_->k_blk_bytes;
++                std::memcpy(L.gpu_k.get() + static_cast<size_t>(j.dst_slot) * impl_->k_blk_bytes, pk, impl_->k_blk_bytes);
++                std::memcpy(L.gpu_v.get() + static_cast<size_t>(j.dst_slot) * impl_->v_blk_bytes, pv, impl_->v_blk_bytes);
++                L.slot_valid_mask[j.dst_slot] = hdr->valid_mask & L.nvme_valid_mask[j.block_id];
++                L.slot_dirty[j.dst_slot]      = 0;
++            }
++            impl_->nvme_reads++;
++        }
++    }
++    impl_->pread_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - tr0).count());
++
++    // 4. Pack unique rows into compact_k / compact_v (GPU HOST_COHERENT Direct Pool)
++    const auto tp0 = clk::now();
++    const uint32_t u_cnt = static_cast<uint32_t>(unique_cells.size());
++    for (uint32_t ui = 0; ui < u_cnt; ++ui) {
++        const uint32_t c = static_cast<uint32_t>(unique_cells[ui]);
++        const uint32_t blk = c / cfg_.kpool;
++        const uint32_t lane = c % cfg_.kpool;
++        const int32_t gs = L.block_to_slot[blk];
++        const uint8_t * src_k = nullptr;
++        const uint8_t * src_v = nullptr;
++        if (gs >= 0) {
++            const size_t ugs = static_cast<size_t>(gs);
++            src_k = L.gpu_k.get() + ugs * impl_->k_blk_bytes + static_cast<size_t>(lane) * cfg_.k_row_bytes;
++            src_v = L.gpu_v.get() + ugs * impl_->v_blk_bytes + static_cast<size_t>(lane) * cfg_.v_row_bytes;
++        } else {
++            auto it = std::lower_bound(bypass_idx.begin(), bypass_idx.end(), blk,
++                [](const std::pair<uint32_t, size_t> & p, uint32_t b) { return p.first < b; });
++            if (it == bypass_idx.end() || it->first != blk) {
++                LLAMA_LOG_ERROR("llama_qsa_nvme_kv: internal missing bypass block=%u\n", blk);
++                return false;
++            }
++            const uint8_t * sec = jobs[it->second].sector_scratch;
++            const uint8_t * pk = sec + sizeof(llama_qsa_block_header);
++            const uint8_t * pv = pk + impl_->k_blk_bytes;
++            src_k = pk + static_cast<size_t>(lane) * cfg_.k_row_bytes;
++            src_v = pv + static_cast<size_t>(lane) * cfg_.v_row_bytes;
++        }
++        std::memcpy(compact_k + static_cast<size_t>(ui) * cfg_.k_row_bytes, src_k, cfg_.k_row_bytes);
++        std::memcpy(compact_v + static_cast<size_t>(ui) * cfg_.v_row_bytes, src_v, cfg_.v_row_bytes);
++    }
++
++    // 5. Build F16 attention mask [u_view, n_tokens]: 0xFC00 (-inf) masked, 0x0000 (0.0) active
++    constexpr uint16_t kF16NegInf = 0xFC00u;
++    constexpr uint16_t kF16Zero   = 0x0000u;
++    for (uint32_t t = 0; t < n_tokens; ++t) {
++        uint16_t * row = reinterpret_cast<uint16_t *>(reinterpret_cast<uint8_t *>(mask_fa) + static_cast<size_t>(t) * mask_fa_nb1);
++        std::fill(row, row + u_view, kF16NegInf);
++        const int32_t * src_slots = token_slots.data() + static_cast<size_t>(t) * n_sel;
++        for (uint32_t s = 0; s < n_sel; ++s) {
++            const int32_t ui = src_slots[s];
++            if (ui >= 0 && static_cast<uint32_t>(ui) < u_view) {
++                row[ui] = kF16Zero;
++            }
++        }
++    }
++    impl_->pack_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - tp0).count());
++
++    if (n_tokens == 1) {
++        impl_->decode_steps++;
++    } else {
++        impl_->prefill_steps++;
++    }
++
++    const uint64_t total_steps = impl_->decode_steps + impl_->prefill_steps;
++    if (qsa_layer_idx == 0 && (total_steps % (20u * cfg_.n_qsa_layers) == 0)) {
++        log_stats("periodic");
++    }
++
++    return true;
++}
+diff --git a/src/llama-qsa-nvme-kv.h b/src/llama-qsa-nvme-kv.h
+new file mode 100644
+--- /dev/null
++++ b/src/llama-qsa-nvme-kv.h
+@@ -0,0 +1,90 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++struct llama_qsa_nvme_config {
++    uint32_t    n_qsa_layers     = 12;
++    uint32_t    kpool            = 4;
++    uint32_t    k_row_bytes      = 544;
++    uint32_t    v_row_bytes      = 288;
++    uint32_t    gpu_block_slots  = 2048;   // 2048 blocks * 4 tokens = 8192 rows/layer
++    uint32_t    max_cells        = 262144; // kv_size
++    uint32_t    io_threads       = 4;
++    bool        unlink_on_close  = true;   // remove backing file on destruction
++    std::string store_path;
++};
++
++struct alignas(64) llama_qsa_block_header {
++    uint32_t magic;
++    uint16_t version;
++    uint16_t layer_id;
++    uint32_t block_id;
++    uint32_t valid_mask;
++    uint64_t seq_gen;
++    uint32_t k_bytes;
++    uint32_t v_bytes;
++    uint32_t payload_crc;
++    uint32_t header_crc;
++    uint8_t  reserved[24];
++};
++static_assert(sizeof(llama_qsa_block_header) == 64, "Sector header must be 64 bytes");
++
++class llama_qsa_nvme_kv {
++public:
++    explicit llama_qsa_nvme_kv(const llama_qsa_nvme_config & cfg);
++    ~llama_qsa_nvme_kv();
++
++    llama_qsa_nvme_kv(const llama_qsa_nvme_kv &) = delete;
++    llama_qsa_nvme_kv & operator=(const llama_qsa_nvme_kv &) = delete;
++
++    // Ingest new tokens (staged by ggml_backend_sched into cached CPU memory), resolve selected
++    // cells via write-back LRU + parallel pread, pack unique rows directly into compact GPU
++    // HOST_COHERENT pointers, and populate F16 attention mask [u_view, n_tokens].
++    // Returns true on success; fail-closed on CRC/IO/overflow.
++    bool stage_and_compact(
++        uint32_t        qsa_layer_idx,
++        uint32_t        n_tokens,
++        const int64_t * k_idxs,          // [n_tokens] logical cell indices
++        const uint8_t * scratch_k,       // [n_tokens, k_row_bytes]
++        const uint8_t * scratch_v,       // [n_tokens, v_row_bytes]
++        const int32_t * top_k,           // [n_top, n_tokens]
++        size_t          top_k_nb1,
++        const uint8_t * top_score,       // F32 [1, n_top, n_tokens]
++        size_t          top_score_nb1,
++        size_t          top_score_nb2,
++        uint32_t        n_top,
++        const int32_t * pool_idxs,       // [kpool, n_pool]
++        size_t          pool_idxs_nb1,
++        uint32_t        n_pool,
++        const int32_t * tail_idxs,       // [n_extra, n_tokens]
++        size_t          tail_idxs_nb1,
++        uint32_t        n_extra,
++        uint32_t        n_kv,
++        uint32_t        u_view,          // number of columns in mask_fa
++        uint32_t        compact_cap,     // max rows in compact_k / compact_v
++        uint8_t *       compact_k,       // destination Direct Pool host_ptr
++        uint8_t *       compact_v,       // destination Direct Pool host_ptr
++        uint16_t *      mask_fa,         // destination F16 [u_view, n_tokens]
++        size_t          mask_fa_nb1);
++
++    void invalidate_all();
++    void invalidate_cell(uint32_t cell_id);
++    void invalidate_cells(const std::vector<uint32_t> & cells);
++    void invalidate_cells_from(uint32_t first_cell);
++    void log_stats(const char * tag) const;
++
++    size_t   lru_bytes_total() const;
++    uint32_t max_blocks_per_layer() const { return max_blocks_; }
++    uint64_t crc_errors() const;
++    uint64_t nvme_writes() const;
++    uint64_t nvme_reads() const;
++
++private:
++    struct Impl;
++    Impl * impl_ = nullptr;
++    llama_qsa_nvme_config cfg_;
++    uint32_t max_blocks_ = 0;
++};
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -2,6 +2,7 @@
+ #include "../llama-moe-cache.h"
+ #include "llama-impl.h"
+ #include "llama-memory-hybrid-idx.h"
++#include "ggml-backend.h"
+ #include "llama-memory-recurrent.h"
+ 
+ #include <algorithm>
+@@ -868,6 +869,12 @@
+         }
+         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
+                               ubatch, new_pool_pos);
++        if (nvme_scratch_idxs != nullptr && nvme_scratch_idxs->buffer != nullptr) {
++            int64_t * sd = (int64_t *) nvme_scratch_idxs->data;
++            for (int64_t i = 0; i < nvme_scratch_idxs->ne[0]; ++i) {
++                sd[i] = i;
++            }
++        }
+     }
+ 
+     bool can_reuse(const llm_graph_params & params) override {
+@@ -899,7 +906,10 @@
+     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
+     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
+     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
+-    ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
++    ggml_tensor * new_pool_pos      = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
++    ggml_tensor * nvme_scratch_idxs = nullptr; // I64 [n_tokens]       [0..n_tokens-1] for NVMe quantize scratch
++    ggml_tensor * top_k_raw         = nullptr; // transient per-layer
++    ggml_tensor * top_score_raw     = nullptr;
+ 
+     const llama_memory_hybrid_idx_context * mctx;
+     const uint32_t kpool;
+@@ -932,6 +942,12 @@
+     ggml_build_forward_expand(gf, inp->pool_idxs);
+     ggml_build_forward_expand(gf, inp->pool_mask);
+     ggml_build_forward_expand(gf, inp->tail_idxs);
++    if (mctx_hyb->is_nvme_kv()) {
++        inp->nvme_scratch_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
++        ggml_set_input(inp->nvme_scratch_idxs);
++        ggml_set_name(inp->nvme_scratch_idxs, "nvme_scratch_idxs");
++        ggml_build_forward_expand(gf, inp->nvme_scratch_idxs);
++    }
+ 
+     inp->n_kv  = mctx_idx->get_n_kv();
+     inp->n_new = mctx_hyb->get_n_kpool_new();
+@@ -1025,6 +1041,14 @@
+     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+     cb(top_k, "indexer_top_k", il);
+ 
++    if (mctx_hyb->is_nvme_kv()) {
++        ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k);
++        cb(top_score, "indexer_top_score", il);
++        inp_kpool->top_k_raw     = top_k;
++        inp_kpool->top_score_raw = top_score;
++        return top_k;
++    }
++
+     // flash attention requires an f16 mask
+     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+ 
+@@ -1094,6 +1118,66 @@
+     return sel;
+ }
+ 
++static void qsa_nvme_kv_stage_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
++    GGML_UNUSED(nth);
++    if (ith != 0) return;
++
++    const auto * ud = static_cast<const llama_memory_hybrid_idx::qsa_nvme_stage_ud *>(userdata);
++    GGML_ASSERT(ud != nullptr && ud->mem != nullptr);
++    llama_qsa_nvme_kv * eng = ud->mem->get_nvme_engine();
++    GGML_ASSERT(eng != nullptr);
++
++    const ggml_tensor * k_idxs     = dst->src[0];
++    const ggml_tensor * top_k      = dst->src[1];
++    const ggml_tensor * top_score  = dst->src[2];
++    const ggml_tensor * pool_idxs  = dst->src[3];
++    const ggml_tensor * tail_idxs  = dst->src[4];
++    const ggml_tensor * set_k_rows = dst->src[5];
++    const ggml_tensor * set_v_rows = dst->src[6];
++
++    const uint32_t u_view   = (uint32_t) dst->ne[0];
++    const uint32_t n_tokens = (uint32_t) dst->ne[1];
++    GGML_ASSERT(dst->type == GGML_TYPE_F16);
++
++    const uint8_t * sc_k_ptr = static_cast<const uint8_t *>(set_k_rows->data);
++    const uint8_t * sc_v_ptr = static_cast<const uint8_t *>(set_v_rows->data);
++    ggml_tensor * ck = ud->mem->get_nvme_compact_k();
++    ggml_tensor * cv = ud->mem->get_nvme_compact_v();
++    uint8_t * ck_ptr = static_cast<uint8_t *>(ggml_backend_tensor_host_ptr(ck));
++    uint8_t * cv_ptr = static_cast<uint8_t *>(ggml_backend_tensor_host_ptr(cv));
++    GGML_ASSERT(sc_k_ptr != nullptr && sc_v_ptr != nullptr && ck_ptr != nullptr && cv_ptr != nullptr);
++
++    static bool logged_once = false;
++    if (!logged_once && ud->qsa_layer == 0) {
++        logged_once = true;
++        LLAMA_LOG_INFO("qsa_nvme_kv_stage_op: first exec il=%d n_tokens=%u n_kv=%u u_view=%u\n",
++            ud->il, n_tokens, ud->n_kv, u_view);
++    }
++
++    const bool ok = eng->stage_and_compact(
++        ud->qsa_layer,
++        n_tokens,
++        (const int64_t *) k_idxs->data,
++        sc_k_ptr,
++        sc_v_ptr,
++        (const int32_t *) top_k->data,     top_k->nb[1],
++        (const uint8_t *) top_score->data, top_score->nb[1], top_score->nb[2],
++        (uint32_t) top_k->ne[0],
++        (const int32_t *) pool_idxs->data, pool_idxs->nb[1], (uint32_t) pool_idxs->ne[1],
++        (const int32_t *) tail_idxs->data, tail_idxs->nb[1], (uint32_t) tail_idxs->ne[0],
++        ud->n_kv,
++        u_view,
++        ud->mem->get_nvme_max_u(),
++        ck_ptr,
++        cv_ptr,
++        (uint16_t *) dst->data,
++        dst->nb[1]);
++
++    if (!ok) {
++        GGML_ABORT("qsa_nvme_kv_stage_op: fail-closed abort (CRC/IO/overflow error)");
++    }
++}
++
+ // Dense GQA self-attention over the cells that the QSA mask keeps.
+ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+         llm_graph_input_attn_kv * inp,
+@@ -1210,7 +1294,88 @@
+ 
+     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+ 
+-    if (sel) {
++    if (sel && mctx_hyb->is_nvme_kv()) {
++        const auto * mem = mctx_hyb->get_mem_ptr();
++        if (inp->self_k_rot[il]) {
++            Qcur = llama_mul_mat_hadamard(ctx0, Qcur, inp->self_k_rot[il]);
++            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp->self_k_rot[il]);
++        }
++        if (inp->self_v_rot[il]) {
++            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp->self_v_rot[il]);
++        }
++        ggml_build_forward_expand(gf, Qcur);
++        ggml_build_forward_expand(gf, Vcur);
++        ggml_build_forward_expand(gf, Kcur);
++
++        const int64_t n_embd_k_gqa = n_embd_head * n_head_kv;
++        const int64_t n_embd_v_gqa = n_embd_head * n_head_kv;
++        GGML_ASSERT(n_tokens <= (int64_t) mem->get_nvme_scratch_cap());
++
++        ggml_tensor * sc_k_buf = mem->get_nvme_scratch_k(il);
++        ggml_tensor * sc_v_buf = mem->get_nvme_scratch_v(il);
++        ggml_tensor * k_cur_2d = ggml_view_2d(ctx0, Kcur, n_embd_k_gqa, n_tokens, Kcur->nb[2], 0);
++        ggml_tensor * v_cur_2d = ggml_view_2d(ctx0, Vcur, n_embd_v_gqa, n_tokens, Vcur->nb[2], 0);
++        ggml_tensor * set_k = ggml_set_rows(ctx0, sc_k_buf, k_cur_2d, inp_kpool->nvme_scratch_idxs);
++        ggml_tensor * set_v = ggml_set_rows(ctx0, sc_v_buf, v_cur_2d, inp_kpool->nvme_scratch_idxs);
++        ggml_tensor * set_k_rows = ggml_view_2d(ctx0, set_k, set_k->ne[0], n_tokens, set_k->nb[1], 0);
++        ggml_tensor * set_v_rows = ggml_view_2d(ctx0, set_v, set_v->ne[0], n_tokens, set_v->nb[1], 0);
++        ggml_build_forward_expand(gf, set_k);
++        ggml_build_forward_expand(gf, set_v);
++
++        const int64_t decode_u = std::max<int64_t>(256, ((inp_kpool->n_sel + 255) / 256) * 256);
++        const int64_t u_view = (n_tokens == 1)
++            ? std::min<int64_t>(decode_u, (int64_t) mem->get_nvme_max_u())
++            : (int64_t) mem->get_nvme_max_u();
++
++        const uint32_t ql = (uint32_t) mem->get_nvme_qsa_idx(il);
++        auto & ud = mem->get_nvme_stage_ud(ql);
++        ud.mem       = mem;
++        ud.il        = il;
++        ud.qsa_layer = ql;
++        ud.n_kv      = inp_kpool->n_kv;
++        void * ud_ptr = &ud;
++
++        ggml_tensor * stage_args[7] = {
++            inp->get_k_idxs(),
++            inp_kpool->top_k_raw,
++            inp_kpool->top_score_raw,
++            inp_kpool->pool_idxs,
++            inp_kpool->tail_idxs,
++            set_k_rows,
++            set_v_rows,
++        };
++        ggml_tensor * mask_fa = ggml_custom_4d(
++            ctx0,
++            GGML_TYPE_F16,
++            u_view, n_tokens, 1, 1,
++            stage_args, 7,
++            qsa_nvme_kv_stage_op,
++            1,
++            ud_ptr);
++        cb(mask_fa, "kq_mask_qsa_nvme", il);
++
++        ggml_tensor * ck = mem->get_nvme_compact_k();
++        ggml_tensor * cv = mem->get_nvme_compact_v();
++        ggml_tensor * k_fa = ggml_view_4d(ctx0, ck,
++            n_embd_head, n_head_kv, u_view, 1,
++            ggml_row_size(ck->type, n_embd_head),
++            ck->nb[1],
++            ck->nb[1] * u_view,
++            0);
++        ggml_tensor * v_fa = ggml_view_4d(ctx0, cv,
++            n_embd_head, n_head_kv, u_view, 1,
++            ggml_row_size(cv->type, n_embd_head),
++            cv->nb[1],
++            cv->nb[1] * u_view,
++            0);
++
++        cur = build_attn_mha(Qcur, k_fa, v_fa, nullptr, mask_fa, nullptr, nullptr, nullptr, u_view, kq_scale, il);
++        cb(cur, "kqv_out", il);
++
++        if (inp->self_v_rot[il]) {
++            cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
++        }
++    } else if (sel) {
+         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
+     } else {
+         cur = build_attn(inp,
