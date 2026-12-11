@@ -26,7 +26,7 @@ jobs:
       - name: Existing synthetic GGUF model-planner regression test
         run: |
           mkdir -p build
-          c++ -std=c++17 -O1 ps5/app/model_plan_test.cpp ps5/app/model_plan.cpp -o build/model_plan_test
+          c++ -std=c++17 -O1 -Wall -Wextra -Werror ps5/app/model_plan_test.cpp ps5/app/model_plan.cpp -o build/model_plan_test
           build/model_plan_test
       - name: Log sink regression test (prints never wait for the log file)
         run: |

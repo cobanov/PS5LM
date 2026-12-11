@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <utility>
 #include <vector>
@@ -17,6 +19,22 @@ namespace ps5lm {
 namespace {
 
 constexpr double kGiB = 1073741824.0;
+
+int seek64(FILE * f, int64_t off, int whence) {
+#if defined(_WIN32)
+    return _fseeki64(f, off, whence);
+#else
+    return fseeko(f, (off_t) off, whence);
+#endif
+}
+
+int64_t tell64(FILE * f) {
+#if defined(_WIN32)
+    return _ftelli64(f);
+#else
+    return (int64_t) ftello(f);
+#endif
+}
 
 // GGUF metadata value types.
 enum : uint32_t { U8, I8, U16, I16, U32, I32, F32, BOOL, STRING, ARRAY, U64, I64, F64 };
@@ -30,13 +48,20 @@ struct Reader {
     bool         bad = false;
 
     size_t read(void * out, size_t n) {
+        if (bad) {
+            return 0;
+        }
         if (f) {
             return std::fread(out, 1, n, f);
         }
-        const size_t k = pos + n <= size ? n : 0;
-        std::memcpy(out, mem + pos, k);
-        pos += k;
-        return k;
+        if (n > size || pos > size - n) {
+            return 0;
+        }
+        if (n) {
+            std::memcpy(out, mem + pos, n);
+            pos += n;
+        }
+        return n;
     }
     template <typename T> T get() {
         T v{};
@@ -58,6 +83,9 @@ struct Reader {
         return s;
     }
     void skip(uint64_t n) {
+        if (bad || n == 0) {
+            return;
+        }
         if (f && n <= 4096) {
             // Keep small metadata skips sequential so stdio can reuse its read
             // buffer. In particular, GGUF tokenizer string arrays contain
@@ -66,10 +94,17 @@ struct Reader {
             if (read(scratch, (size_t) n) != n) {
                 bad = true;
             }
-        } else if (f ? std::fseek(f, (long) n, SEEK_CUR) != 0 : pos + n > size) {
-            bad = true;
+        } else if (f) {
+            if (n > (uint64_t) std::numeric_limits<int64_t>::max() || seek64(f, (int64_t) n, SEEK_CUR) != 0) {
+                bad = true;
+            }
+        } else {
+            if (n > size - pos) {
+                bad = true;
+            } else {
+                pos += (size_t) n;
+            }
         }
-        pos += f ? 0 : n;
     }
 };
 
@@ -83,7 +118,7 @@ uint64_t scalar_size(uint32_t t) {
     }
 }
 
-// A scalar as an integer; 0 for strings and arrays.
+// A scalar as an integer; sets r.bad on unknown GGUF scalar types.
 uint64_t read_int(Reader & r, uint32_t t) {
     switch (t) {
         case U8: return r.get<uint8_t>();
@@ -95,9 +130,23 @@ uint64_t read_int(Reader & r, uint32_t t) {
         case U64: return r.get<uint64_t>();
         case I64: return (uint64_t) r.get<int64_t>();
         case BOOL: return r.get<uint8_t>();
-        case F32: return (uint64_t) r.get<float>();
-        case F64: return (uint64_t) r.get<double>();
-        default: return 0;
+        case F32: {
+            const float v = r.get<float>();
+            if (!std::isfinite(v) || v < 0.0f || v >= 18446744073709551616.0f) {
+                return 0;
+            }
+            return (uint64_t) v;
+        }
+        case F64: {
+            const double v = r.get<double>();
+            if (!std::isfinite(v) || v < 0.0 || v >= 18446744073709551616.0) {
+                return 0;
+            }
+            return (uint64_t) v;
+        }
+        default:
+            r.bad = true;
+            return 0;
     }
 }
 
@@ -122,7 +171,7 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
 // A projector without that key is paired by its name alone.
 std::string find_mmproj(const std::string & model_path, uint32_t n_embd) {
     const size_t slash = model_path.find_last_of('/');
-    const std::string dir = model_path.substr(0, slash);
+    const std::string dir = slash == std::string::npos ? std::string(".") : model_path.substr(0, slash);
     const auto key = [](std::string n) {
         n = lower(n);
         if (const size_t at = n.find("mmproj"); at != std::string::npos) {
@@ -205,37 +254,65 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
     for (uint64_t i = 0; i < n_kv && !r.bad; i++) {
         const std::string key = r.str();
         const uint32_t    t   = r.get<uint32_t>();
+        if (r.bad) {
+            break;
+        }
         if (t == STRING) {
             strs[key] = r.str();
         } else if (t == ARRAY) {
             const uint32_t et = r.get<uint32_t>();
             const uint64_t n  = r.get<uint64_t>();
+            if (r.bad) {
+                break;
+            }
             if (et == STRING) {
                 for (uint64_t j = 0; j < n && !r.bad; j++) {
-                    r.skip(r.get<uint64_t>());
+                    const uint64_t sl = r.get<uint64_t>();
+                    if (!r.bad) {
+                        r.skip(sl);
+                    }
                 }
-            } else if (n <= 4096) {  // per-layer values, such as head_count_kv
-                uint64_t mx = 0, sum = 0;
-                std::vector<uint64_t> & vals = arrs[key];
-                for (uint64_t j = 0; j < n; j++) {
-                    const uint64_t v = read_int(r, et);
-                    mx = std::max(mx, v);
-                    sum += v;
-                    vals.push_back(v);
-                }
-                ints[key] = mx;
-                sums[key] = sum;
             } else {
-                r.skip(n * scalar_size(et));  // vocabularies and the like
+                const uint64_t esz = scalar_size(et);
+                if (esz == 0) {
+                    r.bad = true;
+                    break;
+                }
+                if (n <= 4096) {  // per-layer values, such as head_count_kv
+                    uint64_t mx = 0, sum = 0;
+                    std::vector<uint64_t> & vals = arrs[key];
+                    for (uint64_t j = 0; j < n && !r.bad; j++) {
+                        const uint64_t v = read_int(r, et);
+                        mx = std::max(mx, v);
+                        sum += v;
+                        vals.push_back(v);
+                    }
+                    ints[key] = mx;
+                    sums[key] = sum;
+                } else if (n > std::numeric_limits<uint64_t>::max() / esz) {
+                    r.bad = true;
+                } else {
+                    r.skip(n * esz);  // vocabularies and the like
+                }
             }
         } else {
             ints[key] = read_int(r, t);
         }
     }
-    if (f) {
-        std::fseek(f, 0, SEEK_END);
+    uint64_t measured_bytes = file_bytes;
+    if (!measured_bytes) {
+        if (f) {
+            if (seek64(f, 0, SEEK_END) == 0) {
+                const int64_t end = tell64(f);
+                if (end > 0) {
+                    measured_bytes = (uint64_t) end;
+                }
+            }
+        } else {
+            measured_bytes = r.size;
+        }
     }
-    m.file_bytes = file_bytes ? file_bytes : f ? (uint64_t) std::ftell(f) : r.size;
+    m.file_bytes = measured_bytes;
     if (f) {
         std::fclose(f);
     }
@@ -274,58 +351,158 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
         return it == ints.end() ? def : it->second;
     };
     // block_count includes the MTP blocks some files carry (Qwen 3.8's
-    // UD-Q2_K_XL has 65); they are not part of the main stack.
-    m.n_layer         = (uint32_t) (num("block_count") - num("nextn_predict_layers"));
-    m.n_ff            = (uint32_t) num("feed_forward_length");
-    const uint64_t n_head = num("attention.head_count");
-    m.n_head_kv       = (uint32_t) num("attention.head_count_kv", n_head);
-    const uint64_t n_embd = num("embedding_length");
-    m.n_embd          = (uint32_t) n_embd;
+    // UD-Q2_K_XL has 65); they are not part of the main stack. Guard against underflow/huge values.
+    const uint64_t raw_blocks = num("block_count");
+    const uint64_t nextn      = num("nextn_predict_layers");
+    if (raw_blocks == 0 || raw_blocks <= nextn || raw_blocks - nextn > 65536) {
+        m.error = "no layer count for architecture '" + m.arch + "'";
+        return m;
+    }
+    const uint32_t base_layers = (uint32_t) (raw_blocks - nextn);
+    m.n_layer                  = base_layers;
+    m.n_ff                     = (uint32_t) num("feed_forward_length");
+    m.n_expert                 = (uint32_t) num("expert_count");
+    const uint64_t exp_ff      = num("expert_feed_forward_length");
+    const uint64_t exp_used    = num("expert_used_count", m.n_expert ? 1 : 0);
+    const uint64_t sh_ff       = num("expert_shared_feed_forward_length");
+    const uint64_t sh_cnt      = num("expert_shared_count");
+    uint64_t       active_ff   = m.n_ff;
+    if (m.n_expert > 0 && exp_ff > 0) {
+        const uint64_t shared = sh_ff > 0 ? sh_ff : exp_ff * sh_cnt;
+        active_ff = std::max<uint64_t>(active_ff, exp_ff * std::max<uint64_t>(1, exp_used) + shared);
+    }
+    m.eff_ff = (uint32_t) std::min<uint64_t>(active_ff, std::numeric_limits<uint32_t>::max());
+
+    const uint64_t n_head   = num("attention.head_count");
+    m.n_head_kv             = (uint32_t) num("attention.head_count_kv", n_head);
+    const uint64_t n_embd   = num("embedding_length");
+    m.n_embd                = (uint32_t) n_embd;
     const uint64_t head_dim = n_head ? n_embd / n_head : 0;
-    m.key_length      = (uint32_t) num("attention.key_length", head_dim);
-    m.value_length    = (uint32_t) num("attention.value_length", head_dim);
-    m.full_attn_every = (uint32_t) std::max<uint64_t>(1, num("full_attention_interval", 1));
-    m.n_ctx_train     = (uint32_t) num("context_length");
-    // Which layers keep a KV cache and which a recurrent state, by llama.cpp's
-    // rule for the architecture. A per-layer head_count_kv (Nemotron-H, Granite
-    // 4 hybrid, LFM2, Jamba) gives a cache only to its non-zero layers; the
-    // others are recurrent, except on Nemotron-H, whose layers with a
-    // feed-forward keep neither. Nemotron Nano 9B v2 has 56 layers: 4
-    // attention, 25 feed-forward, 27 Mamba.
-    std::vector<uint8_t> is_kv(m.n_layer, 1), is_rec(m.n_layer, 0);
-    const auto hkv = arrs.find(a + "attention.head_count_kv");
-    const auto ffs = arrs.find(a + "feed_forward_length");
-    const bool nemotron_h = m.arch == "nemotron_h" || m.arch == "nemotron_h_moe";
-    for (uint32_t il = 0; il < m.n_layer; il++) {
-        if (hkv != arrs.end()) {
+    m.key_length            = (uint32_t) num("attention.key_length", head_dim);
+    m.value_length          = (uint32_t) num("attention.value_length", head_dim);
+    const uint64_t key_swa  = num("attention.key_length_swa", m.key_length);
+    const uint64_t val_swa  = num("attention.value_length_swa", m.value_length);
+    const uint64_t mla_k    = num("attention.key_length_mla");
+    const uint64_t mla_v    = num("attention.value_length_mla");
+    m.has_mla               = (mla_k > 0 && mla_v > 0);
+    const uint64_t def_int  = (m.arch == "minimax-01") ? 8 : 1;
+    m.full_attn_every       = (uint32_t) std::max<uint64_t>(1, num("full_attention_interval", def_int));
+    m.n_ctx_train           = (uint32_t) num("context_length");
+
+    // Per-layer KV/recurrent classification matching llama.cpp rules.
+    std::vector<uint8_t> is_kv(base_layers, 1), is_rec(base_layers, 0);
+    const auto hkv            = arrs.find(a + "attention.head_count_kv");
+    const auto ffs            = arrs.find(a + "feed_forward_length");
+    const auto rec_arr        = arrs.find(a + "attention.recurrent_layers");
+    const bool has_rec_scalar = rec_arr == arrs.end() && ints.count(a + "attention.recurrent_layers");
+    const bool rec_scalar_val = has_rec_scalar && ints.at(a + "attention.recurrent_layers") != 0;
+    const bool nemotron_h     = m.arch == "nemotron_h" || m.arch == "nemotron_h_moe";
+    const bool pure_recr_arch = m.arch == "mamba" || m.arch == "mamba2" ||
+                                m.arch == "rwkv6" || m.arch == "rwkv6qwen2" ||
+                                m.arch == "rwkv7" || m.arch == "arwkv7";
+    for (uint32_t il = 0; il < base_layers; il++) {
+        if (rec_arr != arrs.end()) {
+            const bool rec = il < rec_arr->second.size() && rec_arr->second[il] != 0;
+            is_rec[il] = rec;
+            is_kv[il]  = !rec;
+        } else if (has_rec_scalar) {
+            is_rec[il] = rec_scalar_val;
+            is_kv[il]  = !rec_scalar_val;
+        } else if (hkv != arrs.end()) {
             const bool attn = il >= hkv->second.size() || hkv->second[il] != 0;
             const bool ff   = ffs == arrs.end() || il >= ffs->second.size() || ffs->second[il] != 0;
             is_kv[il]  = attn;
             is_rec[il] = !attn && !(nemotron_h && ff);
-        } else if (m.arch == "mamba" || m.arch == "mamba2") {
+        } else if (pure_recr_arch) {
             is_kv[il]  = 0;
             is_rec[il] = 1;
-        } else if (m.arch == "falcon-h1") {  // attention and Mamba side by side in every layer
+        } else if (m.arch == "falcon-h1" || m.arch == "zaya1" ||
+                   m.arch == "inkling2" || m.arch == "inkling2_loop") {
+            is_kv[il]  = 1;
             is_rec[il] = 1;
-        } else if (m.full_attn_every > 1) {  // Qwen 3.5/3.8: every n-th layer is attention
+        } else if (m.full_attn_every > 1) {
             is_kv[il]  = (il + 1) % m.full_attn_every == 0;
             is_rec[il] = !is_kv[il];
         }
     }
-    if (hkv != arrs.end()) {
-        m.n_attn_layers = (uint32_t) std::count(is_kv.begin(), is_kv.end(), 1);
-    }
-    uint64_t n_rec = std::count(is_rec.begin(), is_rec.end(), 1);
 
-    // Sliding-window attention with its layers listed (true: a window layer),
-    // as llama.cpp reads it. A pattern only in llama.cpp's code (Gemma) or a
-    // single number is counted as full attention, which over-reserves.
-    const auto pattern = sums.find(a + "attention.sliding_window_pattern");
-    if (pattern != sums.end() && num("attention.sliding_window")) {
-        m.n_swa_layers = (uint32_t) std::min<uint64_t>(pattern->second, m.n_kv_layers());
-        m.swa_window   = (uint32_t) num("attention.sliding_window");
+    // Shared-KV layers (Gemma 3n / Gemma 4 / kv_source_map) allocate 0 own KV slots.
+    std::vector<uint8_t> has_own_kv = is_kv;
+    const uint64_t       shared_kv  = num("attention.shared_kv_layers");
+    if ((m.arch == "gemma4" || m.arch == "gemma4-assistant") && shared_kv > 0) {
+        const uint32_t own_limit = base_layers > shared_kv ? (uint32_t) (base_layers - shared_kv) : 0;
+        for (uint32_t il = own_limit; il < base_layers; il++) {
+            has_own_kv[il] = 0;
+        }
+    } else if (m.arch == "gemma3n") {
+        for (uint32_t il = 20; il < base_layers; il++) {
+            has_own_kv[il] = 0;
+        }
     }
-    m.n_expert        = (uint32_t) num("expert_count");
+    if (const auto kv_src = arrs.find(a + "attention.kv_source_map"); kv_src != arrs.end()) {
+        for (uint32_t il = 0; il < base_layers && il < kv_src->second.size(); il++) {
+            if (kv_src->second[il] != il) {
+                has_own_kv[il] = 0;
+            }
+        }
+    }
+
+    // Sliding-window attention: explicit array, scalar pattern, or llama.cpp arch default.
+    std::vector<uint8_t> is_swa(base_layers, 0);
+    uint64_t             swa_win = num("attention.sliding_window");
+    if (m.arch == "gemma2" && swa_win == 0) {
+        swa_win = 4096;
+    } else if (m.arch == "exaone4" && base_layers == 64 && swa_win == 0) {
+        swa_win = 4096;
+    } else if (m.arch == "phi3" || m.arch == "moshi") {
+        swa_win = 0;
+    }
+    const auto swa_arr       = arrs.find(a + "attention.sliding_window_pattern");
+    const auto swa_scalar_it = ints.find(a + "attention.sliding_window_pattern");
+    auto       apply_swa     = [&](uint64_t pat, bool dense_first) {
+        for (uint32_t il = 0; il < base_layers; il++) {
+            if (!is_kv[il]) {
+                continue;
+            }
+            if (pat == 0) {
+                is_swa[il] = 1;
+            } else if (dense_first) {
+                is_swa[il] = (il % pat) != 0;
+            } else {
+                is_swa[il] = (il % pat) < (pat - 1);
+            }
+        }
+    };
+    if (swa_win > 0) {
+        if (swa_arr != arrs.end()) {
+            for (uint32_t il = 0; il < base_layers; il++) {
+                is_swa[il] = is_kv[il] && il < swa_arr->second.size() && swa_arr->second[il] != 0;
+            }
+        } else if (swa_scalar_it != ints.end()) {
+            const bool dense_first = m.arch == "cohere2moe" || m.arch == "laguna" ||
+                                     m.arch == "smallthinker" || m.arch == "modern-bert";
+            apply_swa(swa_scalar_it->second, dense_first);
+        } else if (m.arch == "gemma2" || m.arch == "gpt-oss") {
+            apply_swa(2, false);
+        } else if (m.arch == "gemma3" || m.arch == "gemma-embedding" || m.arch == "gemma-embedding2") {
+            apply_swa(6, false);
+        } else if (m.arch == "gemma3n" || m.arch == "ricursive") {
+            apply_swa(5, false);
+        } else if (m.arch == "lfm2" || m.arch == "lfm2moe") {
+            apply_swa(0, false);
+        } else if (m.arch == "afmoe" || m.arch == "cohere2" || m.arch == "exaone-moe" ||
+                   m.arch == "llama4" || m.arch == "limite" || m.arch == "mellum" ||
+                   m.arch == "muse-glimmer" || m.arch == "olmo2" ||
+                   (m.arch == "exaone4" && base_layers == 64)) {
+            apply_swa(4, false);
+        } else if (m.arch == "plamo3") {
+            apply_swa(8, false);
+        } else if (m.arch == "cohere2moe" || m.arch == "laguna" || m.arch == "smallthinker") {
+            apply_swa(4, true);
+        } else if (m.arch == "modern-bert") {
+            apply_swa(3, true);
+        }
+    }
 
     // A learned relative position bias (Inkling 2) is built per head for every
     // cached token and ubatch token. ggml-vulkan's compute buffer grew by about
@@ -335,34 +512,134 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
         m.bias_bytes = 208.0;
     }
 
-    // Looped models (Inkling 2): the layers [loop.start, loop.end) run loop.count
-    // times a token, and llama.cpp gives every pass its own cache slot. Inkling 2
-    // Mini has 24 layers and 48 slots: 8 hold the whole context, 40 the window.
-    const uint64_t loop_count = num("loop.count"), loop_start = num("loop.start"), loop_end = num("loop.end");
-    if (loop_count > 1 && loop_start < loop_end && loop_end <= m.n_layer) {
-        const auto swa = arrs.find(a + "attention.sliding_window_pattern");
-        uint32_t n_slot = 0, n_kv = 0, n_swa = 0;
-        n_rec = 0;
-        for (uint32_t il = 0; il < m.n_layer; il++) {
-            const uint32_t passes = il >= loop_start && il < loop_end ? (uint32_t) loop_count : 1;
-            n_slot += passes;
-            n_kv   += is_kv[il] ? passes : 0;
-            n_rec  += is_rec[il] ? passes : 0;
-            if (m.swa_window && swa != arrs.end() && il < swa->second.size() && swa->second[il]) {
-                n_swa += passes;
+    // Looped models (Inkling 2) give every pass [loop.start, loop.end) its own KV/state slot.
+    const uint64_t loop_count = num("loop.count");
+    const uint64_t loop_start = num("loop.start");
+    const uint64_t loop_end   = num("loop.end");
+    const bool     do_loop    = loop_count > 1 && loop_start < loop_end && loop_end <= base_layers;
+    uint32_t       n_slot = 0, n_own_kv = 0, n_own_swa = 0;
+    uint64_t       n_rec = 0;
+    for (uint32_t il = 0; il < base_layers; il++) {
+        const uint32_t passes = (do_loop && il >= loop_start && il < loop_end) ? (uint32_t) loop_count : 1;
+        n_slot += passes;
+        n_rec  += is_rec[il] ? passes : 0;
+        if (has_own_kv[il]) {
+            n_own_kv += passes;
+            if (is_swa[il]) {
+                n_own_swa += passes;
             }
         }
-        m.n_layer       = n_slot;
-        m.n_attn_layers = m.n_attn_layers || m.full_attn_every > 1 ? n_kv : 0;
-        m.n_swa_layers  = m.swa_window ? std::min(n_swa, m.n_kv_layers()) : 0;
+        const uint64_t layer_hkv = (hkv != arrs.end() && il < hkv->second.size()) ? hkv->second[il] : m.n_head_kv;
+        const uint64_t layer_k   = is_swa[il] ? key_swa : m.key_length;
+        const uint64_t layer_v   = is_swa[il] ? val_swa : m.value_length;
+        if (is_kv[il] && layer_hkv > 0) {
+            if ((layer_k > 0 && layer_k % 32 != 0) || (layer_v > 0 && layer_v % 32 != 0)) {
+                m.has_unaligned_kv_head = true;
+            }
+        }
+        if (has_own_kv[il] && layer_hkv > 0) {
+            if (is_swa[il]) {
+                m.swa_kv_k_elems += (double) passes * (double) layer_hkv * (double) layer_k;
+                if (!m.has_mla) {
+                    m.swa_kv_v_elems += (double) passes * (double) layer_hkv * (double) layer_v;
+                }
+            } else {
+                m.full_kv_k_elems += (double) passes * (double) layer_hkv * (double) layer_k;
+                if (!m.has_mla) {
+                    m.full_kv_v_elems += (double) passes * (double) layer_hkv * (double) layer_v;
+                }
+            }
+        }
+    }
+    m.n_layer              = n_slot;
+    m.has_attn_layer_count = true;
+    m.n_attn_layers        = n_own_kv;
+    m.n_swa_layers         = (swa_win > 0) ? std::min(n_own_swa, n_own_kv) : 0;
+    m.swa_window           = (m.n_swa_layers > 0) ? (uint32_t) swa_win : 0;
+
+    // Sparse indexer KV cache (qwen4exp compact_kpool from patches/0042, glm5-next kpool, DSA/MSA).
+    const uint64_t idx_dim   = num("attention.indexer.key_length");
+    const uint64_t idx_top_k = num("attention.indexer.top_k");
+    if (m.arch == "qwen4exp" && idx_dim > 0) {
+        uint64_t kpool = 0;
+        if (const auto cr = arrs.find(a + "attention.compress_ratios"); cr != arrs.end()) {
+            for (uint32_t il = 0; il < base_layers && il < cr->second.size(); il++) {
+                if (cr->second[il] > 0) {
+                    kpool = cr->second[il];
+                    break;
+                }
+            }
+        } else {
+            kpool = num("attention.compress_ratios");
+        }
+        uint32_t qsa_layers = 0;
+        for (uint32_t il = 0; il < base_layers; il++) {
+            if (!is_rec[il]) {
+                ++qsa_layers;
+            }
+        }
+        if (kpool > 1) {
+            m.idx_kpool          = (uint32_t) kpool;
+            m.idx_dim            = (uint32_t) idx_dim;
+            m.idx_compact_layers = qsa_layers;
+        } else {
+            m.idx_kv_k_elems += (double) qsa_layers * (double) idx_dim;
+        }
+    } else if ((m.arch == "glm5-next" || m.arch == "deepseek32" || m.arch == "glm-dsa" ||
+                m.arch == "kimi-k31" || m.arch == "dots3note" || m.arch == "mistral-large4" ||
+                m.arch == "minimax-m3" || m.arch == "hy_v4") &&
+               idx_dim > 0 && idx_top_k > 0) {
+        const auto     idx_types            = arrs.find(a + "attention.indexer.types");
+        const bool     has_idx_types_scalar = idx_types == arrs.end() && ints.count(a + "attention.indexer.types");
+        const uint64_t idx_row              = (m.arch == "glm5-next") ? 3 : 1;
+        uint32_t       n_idx_layers         = 0;
+        for (uint32_t il = 0; il < base_layers; il++) {
+            bool has_idx = false;
+            if (idx_types != arrs.end()) {
+                has_idx = il < idx_types->second.size() && idx_types->second[il] != 0;
+            } else if (has_idx_types_scalar) {
+                has_idx = ints.at(a + "attention.indexer.types") != 0;
+            } else {
+                has_idx = !is_rec[il] && has_own_kv[il] && !is_swa[il];
+            }
+            if (has_idx) {
+                ++n_idx_layers;
+            }
+        }
+        m.idx_kv_k_elems += (double) n_idx_layers * (double) idx_row * (double) idx_dim;
     }
 
-    // Recurrent layers (Gated DeltaNet, Mamba): a fixed f32 state each,
-    // the recurrent matrix plus the convolution window.
-    const uint64_t inner = num("ssm.inner_size"), state = num("ssm.state_size");
-    if (inner && state) {
-        const uint64_t groups = num("ssm.group_count", 1), conv = num("ssm.conv_kernel", 4);
-        m.state_bytes = n_rec * (inner * state + (conv - 1) * (inner + 2 * groups * state)) * 4;
+    // Recurrent layers (RWKV WKV, shortconv, KDA, Mamba/GDN SSM): fixed f32 state per recurrent layer.
+    const uint64_t wkv     = num("wkv.head_size");
+    const uint64_t l_cache = num("shortconv.l_cache");
+    const uint64_t kda     = num("kda.head_dim");
+    const uint64_t inner   = num("ssm.inner_size");
+    const uint64_t state   = num("ssm.state_size");
+    if (wkv > 0) {
+        const uint64_t ts = num("token_shift_count", 2);
+        m.state_bytes = n_rec * (ts * n_embd + n_embd * wkv) * 4;
+    } else if (l_cache > 1 && inner == 0) {
+        uint64_t sconv_ch = n_embd;
+        if (m.arch == "inkling2" || m.arch == "inkling2_loop") {
+            uint64_t max_k_gqa = 0;
+            for (uint32_t il = 0; il < base_layers; il++) {
+                const uint64_t lk   = is_swa[il] ? key_swa : m.key_length;
+                const uint64_t lhkv = (hkv != arrs.end() && il < hkv->second.size()) ? hkv->second[il] : m.n_head_kv;
+                max_k_gqa = std::max(max_k_gqa, lhkv * lk);
+            }
+            sconv_ch = 2 * max_k_gqa + 2 * n_embd;
+        }
+        m.state_bytes = n_rec * sconv_ch * (l_cache - 1) * 4;
+    } else if (kda > 0 && n_head > 0) {
+        const uint64_t conv      = num("ssm.conv_kernel");
+        const uint64_t conv_cols = conv > 0 ? conv - 1 : 3;
+        const uint64_t d_inner   = n_head * kda;
+        m.state_bytes = n_rec * (3 * conv_cols * d_inner + kda * kda * n_head) * 4;
+    } else if (inner && state) {
+        const uint64_t groups    = num("ssm.group_count", 1);
+        const uint64_t conv      = num("ssm.conv_kernel", 4);
+        const uint64_t conv_cols = conv > 1 ? conv - 1 : 0;
+        m.state_bytes = n_rec * (inner * state + conv_cols * (inner + 2 * groups * state)) * 4;
     }
     m.ok = m.n_layer > 0;
     if (!m.ok) {
@@ -405,15 +682,93 @@ ModelInfo read_model_header(const std::string & name, const std::string & head, 
 
 namespace {
 
-double kv_bytes_per_layer_token(const ModelInfo & m, const std::string & type) {
-    const double per_elem = type == "f16" ? 2.0 : type == "q8_0" ? 34.0 / 32 : 18.0 / 32;  // q4_0
-    return (double) m.n_head_kv * (m.key_length + m.value_length) * per_elem;
+double kv_elem_bytes(const char * type) {
+    if (std::strcmp(type, "f16") == 0) {
+        return 2.0;
+    }
+    if (std::strcmp(type, "q8_0") == 0) {
+        return 34.0 / 32.0;
+    }
+    return 18.0 / 32.0;  // q4_0
+}
+
+int kv_type_rank(const std::string & type) {
+    if (type == "f16") {
+        return 3;
+    }
+    if (type == "q8_0") {
+        return 2;
+    }
+    if (type == "q8_0/q4_0") {
+        return 1;
+    }
+    return 0;  // q4_0
+}
+
+void split_kv_type(const std::string & type, const char ** k_out, const char ** v_out) {
+    if (type == "f16") {
+        *k_out = "f16";
+        *v_out = "f16";
+    } else if (type == "q8_0") {
+        *k_out = "q8_0";
+        *v_out = "q8_0";
+    } else if (type == "q8_0/q4_0") {
+        *k_out = "q8_0";
+        *v_out = "q4_0";
+    } else {
+        *k_out = "q4_0";
+        *v_out = "q4_0";
+    }
+}
+
+bool has_per_layer_kv_elems(const ModelInfo & m) {
+    return m.has_attn_layer_count || m.full_kv_k_elems > 0 || m.full_kv_v_elems > 0 ||
+           m.swa_kv_k_elems > 0 || m.swa_kv_v_elems > 0 || m.idx_kv_k_elems > 0;
 }
 
 }  // namespace
 
+bool kv_type_supported(const ModelInfo & m, const std::string & type) {
+    if (type == "f16") {
+        return true;
+    }
+    if (type != "q8_0" && type != "q8_0/q4_0" && type != "q4_0") {
+        return false;
+    }
+    if (m.has_unaligned_kv_head || (m.key_length && m.key_length % 32 != 0) ||
+        (m.value_length && m.value_length % 32 != 0)) {
+        return false;
+    }
+    if (m.arch == "grok") {
+        // llama.cpp forces flash_attn off for Grok and rejects any quantized V cache.
+        return false;
+    }
+    if (type == "q8_0/q4_0") {
+        if (m.has_mla || m.arch == "deepseek4" || m.arch == "deepseek41") {
+            return false;
+        }
+        const bool pure_recr = m.has_attn_layer_count && m.n_kv_layers() == 0 &&
+                               m.idx_kv_k_elems == 0 && m.idx_compact_layers == 0;
+        if (pure_recr) {
+            return false;
+        }
+    }
+    return true;
+}
+
 double kv_bytes_per_token(const ModelInfo & m, const std::string & type) {
-    return (m.n_kv_layers() - m.n_swa_layers) * kv_bytes_per_layer_token(m, type);
+    const char * tk = nullptr;
+    const char * tv = nullptr;
+    split_kv_type(type, &tk, &tv);
+    const double bk = kv_elem_bytes(tk);
+    const double bv = kv_elem_bytes(tv);
+    if (has_per_layer_kv_elems(m)) {
+        const double fk = m.full_kv_k_elems + (m.n_swa_layers == 0 ? m.swa_kv_k_elems : 0.0);
+        const double fv = m.full_kv_v_elems + (m.n_swa_layers == 0 ? m.swa_kv_v_elems : 0.0);
+        return fk * bk + fv * bv + m.idx_kv_k_elems * bk;
+    }
+    const double n_full = (double) (m.n_kv_layers() > m.n_swa_layers ? m.n_kv_layers() - m.n_swa_layers : 0);
+    return n_full * (double) m.n_head_kv * ((double) m.key_length * bk + (m.has_mla ? 0.0 : (double) m.value_length * bv));
 }
 
 // Sampling as each model's authors recommend it. Settings the planner works
@@ -472,6 +827,20 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     if (dmode != "auto" && dmode != "on" && dmode != "off") {
         dmode = "off";
     }
+    // #102-A: compute disk_supported immediately so disabled/unavailable disk cache cannot alter planning.
+    const bool disk_supported = m.decision.empty() && disk_cache_dir && *disk_cache_dir && disk_cache_mib > 0;
+    if (!disk_supported) {
+        dmode = "off";
+    }
+    bool kv_forced_incompatible = false;
+    if (kv_force && !kv_type_supported(m, kv_force)) {
+        kv_forced_incompatible = true;
+        if (std::strcmp(kv_force, "q8_0/q4_0") == 0 && kv_type_supported(m, "q8_0")) {
+            kv_force = "q8_0";
+        } else {
+            kv_force = nullptr;
+        }
+    }
     Plan p;
     const Preset * preset = find_preset(m);
     if (preset && preset->max_ctx) {
@@ -506,8 +875,9 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     // The 0.75 GiB base holds the 64 the console was calibrated at. If a header
     // omits feed_forward_length during auto sizing, fall back to 16384 so auto
     // step-up never assumes larger ubatches are free.
+    const uint32_t eff_w = m.eff_ff ? m.eff_ff : m.n_ff;
     auto reserve_for = [&](uint32_t ub, bool conservative_ff) -> double {
-        const double ff = (conservative_ff && m.n_ff == 0) ? 16384.0 : (double) m.n_ff;
+        const double ff       = (conservative_ff && eff_w == 0) ? 16384.0 : (double) eff_w;
         const double ub_extra = !wide && ub > 64 ? (ub - 64) * ff * 38.0 / kGiB : 0.0;
         // shortcut: 0.5 GiB more compute buffer for the 2048 ubatch is a guess; measure on the console.
         // A causal vision model keeps the 0.5 as headroom: each photo needs working
@@ -516,19 +886,41 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
         return 0.75 + p.state_gib + (m.mmproj.empty() ? 0.0 : 0.25) + (wide || causal_vision ? 0.5 : 0.0) + ub_extra;
     };
     auto kv_for = [&](uint32_t ctx, const char * t, uint32_t ub) -> double {
+        const char * tk = nullptr;
+        const char * tv = nullptr;
+        split_kv_type(t, &tk, &tv);
+        const double bk = kv_elem_bytes(tk);
+        const double bv = kv_elem_bytes(tv);
         // Window layers hold the window and one ubatch, padded to 256,
         // whatever the context (llama.cpp's iSWA cache without --swa-full).
         const uint32_t swa_tokens = std::min(ctx, (m.swa_window + ub + 255) / 256 * 256);
-        return (kv_bytes_per_token(m, t) * ctx +
-                m.n_swa_layers * kv_bytes_per_layer_token(m, t) * swa_tokens) / kGiB;
+        double swa_bytes = 0;
+        if (has_per_layer_kv_elems(m)) {
+            swa_bytes = m.n_swa_layers == 0 ? 0.0
+                                            : (m.swa_kv_k_elems * bk + m.swa_kv_v_elems * bv) * (double) swa_tokens;
+        } else {
+            swa_bytes = (double) m.n_swa_layers * (double) m.n_head_kv *
+                        ((double) m.key_length * bk + (m.has_mla ? 0.0 : (double) m.value_length * bv)) *
+                        (double) swa_tokens;
+        }
+        double compact_idx_bytes = 0;
+        if (m.idx_kpool > 1 && m.idx_dim > 0 && m.idx_compact_layers > 0) {
+            // Exact 0042 compact_kpool: raw_ring(4096) + pool((ctx / kpool + 1) + 512) per non-recurrent layer in type_k.
+            const double pool_rows = 4096.0 + ((double) ctx / (double) m.idx_kpool + 1.0) + 512.0;
+            compact_idx_bytes      = (double) m.idx_compact_layers * (double) m.idx_dim * pool_rows * bk;
+        }
+        return (kv_bytes_per_token(m, t) * (double) ctx + swa_bytes + compact_idx_bytes) / kGiB;
     };
     const double base_reserve = reserve_for(p.ubatch, false);
     p.reserve_gib = base_reserve;
 
     // The longest context first, and at each length the best cache that fits.
     // Honor the caller's ctx_cap ("Longest context") strictly; never exceed it automatically.
-    static const uint32_t ctxs[]  = { 262144, 196608, 131072, 65536, 32768, 16384, 8192, 4096 };
-    static const char *   types[] = { "f16", "q8_0", "q4_0" };
+    static const uint32_t ctxs[]  = { 262144, 196608, 131072, 98304, 65536, 49152, 32768, 24576, 16384, 12288, 8192, 4096 };
+    static const char *   types[] = { "f16", "q8_0", "q8_0/q4_0", "q4_0" };
+    const bool can_quant_kv = kv_type_supported(m, "q8_0");
+    const bool pure_recr    = m.has_attn_layer_count && m.n_kv_layers() == 0 &&
+                              m.idx_kv_k_elems == 0 && m.idx_compact_layers == 0;
     const auto try_fit = [&](const char * only_type, uint32_t plan_ubatch, double reserve, double fit_budget,
                              Plan & out, uint32_t max_ctx = 0) {
         const uint32_t limit = max_ctx ? std::min(ctx_cap, max_ctx) : ctx_cap;
@@ -537,11 +929,15 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
                 continue;
             }
             for (const char * t : types) {
+                if (!kv_type_supported(m, t)) {
+                    continue;
+                }
                 if (only_type && std::strcmp(t, only_type) != 0) {
                     continue;
                 }
-                // f16 only where it is cheap: q8_0 costs nothing measurable in quality.
-                if (!only_type && std::strcmp(t, "f16") == 0 && (ctx > 8192 || plan_ubatch < kPromptUbatch)) {
+                // f16 only where it is cheap unless no KV cache or quantized KV is unsupported.
+                if (!only_type && !pure_recr && can_quant_kv && std::strcmp(t, "f16") == 0 &&
+                    (ctx > 8192 || plan_ubatch < kPromptUbatch)) {
                     continue;
                 }
                 const double kv    = kv_for(ctx, t, plan_ubatch);
@@ -563,71 +959,113 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
 
     try_fit(kv_force, p.ubatch, base_reserve, budget_gib, p);
 
+    // #102-B & #102-D: progressive KV fallback (f16 -> q8_0 -> q8_0/q4_0 -> q4_0), triggered ONLY
+    // when explicit kv_force fails to fit or falls below min_honored_ctx (never overrides >= 8k).
     const bool     allow_kv_step   = m.decision.empty() && (dmode == "auto" || dmode == "on");
     const uint32_t min_honored_ctx = std::min<uint32_t>(ctx_cap, 8192);
-    const bool     step_for_longer = (dmode == "on");
-    bool           overflow_kv_step = false;
-    bool           compact_compute  = false;
-    if (allow_kv_step && kv_force && std::strcmp(kv_force, "q4_0") != 0
-        && (!p.fits || (step_for_longer ? p.ctx < ctx_cap : p.ctx < min_honored_ctx))) {
-        Plan q4_plan = p;
-        q4_plan.fits = false;
-        q4_plan.ctx  = 0;
-        try_fit("q4_0", p.ubatch, base_reserve, budget_gib, q4_plan);
-        if (q4_plan.fits && (!p.fits || q4_plan.ctx > p.ctx)) {
-            p = q4_plan;
-            overflow_kv_step = true;
+    auto           try_kv_ladder   = [&](const char * start_type, uint32_t plan_ubatch, double reserve,
+                                         Plan & out, uint32_t max_ctx) -> bool {
+        if (!allow_kv_step || !start_type) {
+            return false;
         }
-    }
+        if (out.fits && out.ctx >= min_honored_ctx) {
+            return false;
+        }
+        int start_idx = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (std::strcmp(types[i], start_type) == 0) {
+                start_idx = i;
+                break;
+            }
+        }
+        if (start_idx < 0) {
+            return false;
+        }
+        Plan best    = out;
+        bool stepped = false;
+        for (int i = start_idx + 1; i < 4; ++i) {
+            if (!kv_type_supported(m, types[i])) {
+                continue;
+            }
+            Plan cand = out;
+            cand.fits = false;
+            cand.ctx  = 0;
+            try_fit(types[i], plan_ubatch, reserve, budget_gib, cand, max_ctx);
+            if (cand.fits && (!best.fits || cand.ctx > best.ctx)) {
+                best    = cand;
+                stepped = true;
+                if (best.ctx >= min_honored_ctx) {
+                    break;
+                }
+            }
+        }
+        if (stepped) {
+            out = best;
+        }
+        return stepped;
+    };
 
-    // When disk spillover is enabled and VRAM is tight (!fits or ctx < ctx_cap), compacting
-    // ubatch 64 -> 32 frees ~0.05 GiB of compute scratch without dropping the single RAM prompt
-    // checkpoint (-ctxcp 1 is always preserved so hybrid/recurrent models keep multi-turn reuse).
-    // Accept tight_plan only when it rescues !fits or unlocks a strictly longer context.
-    // Gating on dmode != "off" keeps "Off" 100% identical to main.
-    if (m.decision.empty() && !wide && !causal_vision && (auto_ubatch || ubatch == kPromptUbatch)
-        && dmode != "off" && (!p.fits || p.ctx < ctx_cap)) {
-        const uint32_t tight_ubatch  = 32;
-        const double   tight_reclaim = p.ubatch > 32 ? 0.05 : 0.0;
-        const double   tight_reserve = std::max(0.50, base_reserve - tight_reclaim);
+    bool overflow_kv_step = try_kv_ladder(kv_force, p.ubatch, base_reserve, p, ctx_cap);
+    bool compact_compute  = false;
+
+    // Tight compute compaction (text 64 -> 32 or causal vision 256 -> 128) when disk cache is enabled
+    // and budget cannot reach ctx_cap (or only reached it by stepping down explicit kv_force).
+    // Physics-based reclaim avoids arbitrary fudge constants (#102-C).
+    const bool can_compact = m.decision.empty() && dmode != "off" && (!p.fits || p.ctx < ctx_cap || overflow_kv_step) &&
+                             ((!wide && !causal_vision && (auto_ubatch || ubatch == kPromptUbatch)) || causal_vision);
+    if (can_compact) {
+        const uint32_t tight_ubatch  = causal_vision ? 128u : 32u;
+        double         tight_reserve = base_reserve;
+        if (causal_vision) {
+            tight_reserve = std::max(0.50, std::min(reserve_for(tight_ubatch, false),
+                                                    base_reserve - (eff_w ? 0.0 : 0.015)));
+        } else if (p.ubatch > tight_ubatch) {
+            const double eff_phys      = eff_w ? (double) eff_w : 16384.0;
+            const double ctx_ref       = p.ctx ? (double) p.ctx : 4096.0;
+            const double tight_reclaim = std::clamp(
+                ((double) (p.ubatch - tight_ubatch) * eff_phys * 38.0 +
+                 (double) (p.ubatch - tight_ubatch) * ctx_ref * 2.0) / kGiB,
+                0.015, 0.04);
+            tight_reserve = std::max(0.50, base_reserve - tight_reclaim);
+        }
 
         const auto run_tight = [&](double reserve, Plan & out, bool & did_kv_step) {
             out.fits    = false;
             out.ctx     = 0;
             did_kv_step = false;
             try_fit(kv_force, tight_ubatch, reserve, budget_gib, out, ctx_cap);
-            const bool need_step = !out.fits || (step_for_longer ? out.ctx < ctx_cap : out.ctx < min_honored_ctx);
-            if (allow_kv_step && need_step && kv_force && std::strcmp(kv_force, "q4_0") != 0) {
-                Plan q4 = out;
-                q4.fits = false;
-                q4.ctx  = 0;
-                try_fit("q4_0", tight_ubatch, reserve, budget_gib, q4, ctx_cap);
-                if (q4.fits && (!out.fits || q4.ctx > out.ctx)) {
-                    out = q4;
-                    did_kv_step = true;
-                }
-            }
+            did_kv_step = try_kv_ladder(kv_force, tight_ubatch, reserve, out, ctx_cap);
         };
 
         Plan tight_plan    = p;
         bool tight_kv_step = false;
         run_tight(tight_reserve, tight_plan, tight_kv_step);
-        if (tight_plan.fits && (!p.fits || tight_plan.ctx > p.ctx)) {
-            overflow_kv_step = (kv_force && tight_plan.kv_type != kv_force) || tight_kv_step;
-            p = tight_plan;
-            compact_compute = true;
+        const bool preserves_better_kv = p.fits && tight_plan.ctx == p.ctx && overflow_kv_step &&
+                                         kv_type_rank(tight_plan.kv_type) > kv_type_rank(p.kv_type);
+        if (tight_plan.fits && (!p.fits || tight_plan.ctx > p.ctx || preserves_better_kv)) {
+            overflow_kv_step = tight_kv_step || (kv_force && tight_plan.kv_type != kv_force);
+            p                = tight_plan;
+            compact_compute  = true;
         }
     }
 
-    // Step -ub up when headroom allows without giving up context length or KV precision.
-    if (p.fits && auto_ubatch && !compact_compute) {
+    // #102-E: capture base_headroom_gib BEFORE #132 adaptive -ub step-up so step-up never silently
+    // flips near_full_vram or steals the >= 1.75 GiB reserve needed by #136 Tier-1 (-cram >= 256 MiB).
+    const double base_headroom_gib = p.fits ? std::max(0.0, budget_gib - p.total_gib) : 0.0;
+    const bool   near_full_vram    = p.fits && (base_headroom_gib < 0.75 || compact_compute);
+    const bool   preserve_tier1    = p.fits && dmode == "on" && disk_supported && m.mmproj.empty() &&
+                                     (base_headroom_gib + 1e-6 >= 1.75);
+    const double step_ub_budget    = preserve_tier1 ? (budget_gib - 1.75 + 1e-6) : budget_gib;
+
+    // Step -ub up when headroom allows without giving up context length, KV precision, or Tier-1 reserve (#102-D/E).
+    if (p.fits && auto_ubatch && !compact_compute && !overflow_kv_step) {
         static const uint32_t candidates[] = { 512, 256, 128 };
         for (uint32_t ub : candidates) {
             const double res   = reserve_for(ub, true);
             const double kv    = kv_for(p.ctx, p.kv_type.c_str(), ub);
             const double bias  = m.bias_bytes * p.ctx * ub / kGiB;
             const double total = p.weights_gib + kv + bias + p.state_gib + res;
-            if (total <= budget_gib) {
+            if (total <= step_ub_budget) {
                 p.ubatch      = ub;
                 p.reserve_gib = res;
                 p.kv_gib      = kv;
@@ -637,33 +1075,43 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
         }
     }
 
-    char why[192];
+    char why[224];
     if (!p.fits) {
         p.total_gib = p.weights_gib + p.state_gib + p.reserve_gib;
         std::snprintf(why, sizeof(why), "needs %.1f GiB with a 4k context; %.1f GiB is free", p.total_gib, budget_gib);
         p.why = why;
         return p;
     }
-    const double headroom_gib   = std::max(0.0, budget_gib - p.total_gib);
-    const bool   near_full_vram = headroom_gib < 0.75 || compact_compute;
-    const bool   disk_supported = m.decision.empty() && disk_cache_dir && *disk_cache_dir && disk_cache_mib > 0;
-    const bool   disk_enabled   = disk_supported && (dmode == "on" || (dmode == "auto" && near_full_vram));
-    const std::string why_suffix = std::string(overflow_kv_step ? " (expanded)" : "") + (disk_enabled ? " + disk" : "");
+    const char * ctk = nullptr;
+    const char * ctv = nullptr;
+    split_kv_type(p.kv_type, &ctk, &ctv);
+    p.kv_type_k = ctk;
+    p.kv_type_v = ctv;
+
+    const bool disk_enabled = disk_supported && (dmode == "on" || (dmode == "auto" && near_full_vram));
+    std::string why_extra;
+    if (compact_compute) {
+        why_extra += ", ub " + std::to_string(p.ubatch);
+    }
+    if (overflow_kv_step || kv_forced_incompatible) {
+        why_extra += ", adjusted KV";
+    }
+    if (disk_enabled) {
+        why_extra += " + disk";
+    }
     std::snprintf(why, sizeof(why), "%s%uk context, %s cache%s%s: %.1f of %.1f GiB",
                   m.decision.empty() ? "" : ("decision model (" + m.decision + "), ").c_str(), p.ctx / 1024,
-                  p.kv_type.c_str(), m.mmproj.empty() ? "" : ", images", why_suffix.c_str(),
+                  p.kv_type.c_str(), m.mmproj.empty() ? "" : ", images", why_extra.c_str(),
                   p.total_gib, budget_gib);
     p.why = why;
 
     // One prompt checkpoint (preserving patches/0010's fast path and multi-turn
     // prefix reuse on recurrent/hybrid models) and -cram 0 because CPU heap and
-    // Vulkan0 share PS5's Direct Memory pool.
-    const uint32_t min_batch = (dmode != "off" && near_full_vram) ? 128 : 256;
+    // Vulkan0 share PS5's Direct Memory pool. Keep min batch >= 256 (#102-A..E TTFT fix).
     const uint32_t batch_arg = causal_vision ? kVisionImageCap
-                             : wide          ? std::max<uint32_t>(256, p.ubatch)
-                                             : std::max<uint32_t>(min_batch, p.ubatch);
+                             : std::max<uint32_t>(256u, p.ubatch);
     p.args = { "-m", m.path, "-ngl", "999", "-fit", "off", "-lm", "none",
-               "-c", std::to_string(p.ctx), "-fa", "on", "-ctk", p.kv_type, "-ctv", p.kv_type,
+               "-c", std::to_string(p.ctx), "-fa", "on", "-ctk", p.kv_type_k, "-ctv", p.kv_type_v,
                "-b", std::to_string(batch_arg),
                "-ub", std::to_string(p.ubatch), "-np", "1",
                "-ctxcp", "1", "-cram", "0",
