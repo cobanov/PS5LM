@@ -9,7 +9,7 @@ OP_DATA, OP_END, OP_ABORT, OP_RENAME, OP_SIZE, OP_BYE) with clean fallback.
 
 ---
 diff --git a/cmd.c b/cmd.c
-index 0bb60b0..2505d76 100644
+index 0bb60b0..619f99e 100644
 --- a/cmd.c
 +++ b/cmd.c
 @@ -29,6 +29,7 @@ along with this program; see the file COPYING. If not, see
@@ -218,7 +218,7 @@ index 0bb60b0..2505d76 100644
    }
  
    int open_err = ftp_data_xfer_start(env, 1);
-@@ -6864,3 +6915,386 @@ ftp_cmd_unknown(ftp_env_t *env, const char* arg) {
+@@ -6864,3 +6915,392 @@ ftp_cmd_unknown(ftp_env_t *env, const char* arg) {
    c-file-style: "gnu"
    End:
  */
@@ -535,7 +535,8 @@ index 0bb60b0..2505d76 100644
 +         ps5w_read_abspath(env, stream_fd, hdr.len2, to_abs, sizeof(to_abs))) {
 +        int e = errno ? errno : EINVAL;
 +        if(e == EINVAL || e == ENAMETOOLONG) {
-+          (void)ps5w_send_rsp(stream_fd, e, 0);
++          (void)ps5w_send_rsp(stream_fd, e, 1);
++          ps5w_drain_after_error(stream_fd);
 +        }
 +        break;
 +      }
@@ -559,6 +560,11 @@ index 0bb60b0..2505d76 100644
 +    } else if(hdr.op == PS5W_OP_SIZE) {
 +      char sz_abs[PATH_MAX];
 +      if(ps5w_read_abspath(env, stream_fd, hdr.len1, sz_abs, sizeof(sz_abs))) {
++        int e = errno ? errno : EINVAL;
++        if(e == EINVAL || e == ENAMETOOLONG) {
++          (void)ps5w_send_rsp(stream_fd, e, 1);
++          ps5w_drain_after_error(stream_fd);
++        }
 +        break;
 +      }
 +      int status = 0;

@@ -57,12 +57,13 @@ public:
 
     void enable_fast_stream(bool enable = true) { ps5w_allowed_ = enable; }
     bool fast_stream_active() const { return ps5w_fd_ >= 0; }
+    bool is_connected() const { return ctrl_ >= 0; }
     void set_timeout(int seconds) { timeout_ = seconds; }
     // Only while not connected.
     void set_port(int port) {
-        port_        = port;
-        pasv_        = false;
-        ps5w_probed_ = false;
+        port_             = port;
+        pasv_             = false;
+        ps5w_unsupported_ = false;
     }
     int  port() const { return port_; }
     // The last connect() found nothing listening (the TCP connect itself failed).
@@ -87,8 +88,8 @@ private:
     int         timeout_      = 30;
     bool        refused_      = false;
     bool        pasv_         = false;  // the server does not know EPSV
-    bool        ps5w_allowed_ = false;
-    bool        ps5w_probed_  = false;
+    bool        ps5w_allowed_     = false;
+    bool        ps5w_unsupported_ = false;
     bool        ps5w_in_xfer_ = false;
     int         ctrl_         = -1;
     int         data_         = -1;

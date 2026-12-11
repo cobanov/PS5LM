@@ -124,8 +124,8 @@ int FtpWriter::dial(int port, std::string & error, bool is_data) {
 #ifdef SO_NOSIGPIPE
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-    // Tune send buffer only on data sockets (1 MiB first, stepping down to
-    // 512 KiB on ENOBUFS); control sockets and receive paths keep defaults.
+    // Tune send buffer only on data sockets (2 MiB down to 128 KiB on
+    // ENOBUFS); control sockets and receive paths keep defaults.
     if (is_data) {
         for (const int sz : { 2 * 1024 * 1024, 1 * 1024 * 1024, 512 * 1024, 256 * 1024, 128 * 1024 }) {
             if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) {
@@ -279,7 +279,7 @@ void FtpWriter::close() {
         ::close(ctrl_);
         ctrl_ = -1;
     }
-    ps5w_probed_ = false;
+    ps5w_unsupported_ = false;
     inbox_.clear();
 }
 
@@ -348,10 +348,9 @@ bool FtpWriter::ps5w_check_early_reply(bool blocking, std::string & error) {
 }
 
 bool FtpWriter::ensure_ps5w(std::string & error) {
-    if (!ps5w_allowed_ || ps5w_fd_ >= 0 || ps5w_probed_) {
+    if (!ps5w_allowed_ || ps5w_fd_ >= 0 || ps5w_unsupported_) {
         return true;
     }
-    ps5w_probed_ = true;
     int         code = 0;
     std::string text;
     if (!command("SITE PS5W", code, text, error)) {
@@ -359,20 +358,25 @@ bool FtpWriter::ensure_ps5w(std::string & error) {
         return false;
     }
     if (code == 500 || code == 502 || code == 504) {
+        ps5w_unsupported_ = true;
         return true;
     }
     const size_t pos = text.find("port=");
     if (code != 200 || pos == std::string::npos) {
+        ps5w_unsupported_ = true;
         return true;
     }
     const int stream_port = std::atoi(text.c_str() + pos + 5);
     if (stream_port <= 0 || stream_port > 65535) {
+        ps5w_unsupported_ = true;
         return true;
     }
     std::string dial_err;
     const int sfd = dial(stream_port, dial_err, /*is_data=*/true);
     if (sfd >= 0) {
         ps5w_fd_ = sfd;
+    } else {
+        ps5w_unsupported_ = true;
     }
     return true;
 }
@@ -647,7 +651,7 @@ void FtpWriter::abort() {
             std::string err;
             Ps5wRspHdr  rsp{};
             if (!send_all(ps5w_fd_, reinterpret_cast<const char *>(&hdr), sizeof(hdr), err) ||
-                !ps5w_read_exact(&rsp, sizeof(rsp), err) || rsp.magic != kPs5wRspMagic) {
+                !ps5w_read_exact(&rsp, sizeof(rsp), err) || rsp.magic != kPs5wRspMagic || rsp.status != 0) {
                 close_ps5w();
                 return;
             }
@@ -676,6 +680,14 @@ bool FtpWriter::rename(const std::string & from, const std::string & to, std::st
         return false;
     }
     if (ps5w_fd_ >= 0) {
+        if (ps5w_in_xfer_) {
+            error = "ftpsrv: transfer already active";
+            return false;
+        }
+        if (from.empty() || to.empty() || from.size() > UINT32_MAX || to.size() > UINT32_MAX) {
+            error = "ftpsrv: invalid path length";
+            return false;
+        }
         Ps5wReqHdr hdr{};
         hdr.magic = kPs5wReqMagic;
         hdr.ver   = kPs5wVer;
@@ -687,11 +699,16 @@ bool FtpWriter::rename(const std::string & from, const std::string & to, std::st
             !ps5w_read_exact(&rsp, sizeof(rsp), error) || rsp.magic != kPs5wRspMagic) {
             if (error.empty()) {
                 error = "ftpsrv: bad PS5W reply";
+            } else if (error.rfind("ftpsrv:", 0) != 0) {
+                error = "ftpsrv: " + error;
             }
             close_ps5w();
             return false;
         }
         if (rsp.status != 0) {
+            if (rsp.val64 != 0 || rsp.status == EINVAL || rsp.status == ENAMETOOLONG) {
+                close_ps5w();
+            }
             error = format_ps5w_status(rsp.status);
             return false;
         }
@@ -715,6 +732,14 @@ bool FtpWriter::size(const std::string & path, uint64_t & out, std::string & err
         return false;
     }
     if (ps5w_fd_ >= 0) {
+        if (ps5w_in_xfer_) {
+            error = "ftpsrv: transfer already active";
+            return false;
+        }
+        if (path.empty() || path.size() > UINT32_MAX) {
+            error = "ftpsrv: invalid path length";
+            return false;
+        }
         Ps5wReqHdr hdr{};
         hdr.magic = kPs5wReqMagic;
         hdr.ver   = kPs5wVer;
@@ -725,11 +750,16 @@ bool FtpWriter::size(const std::string & path, uint64_t & out, std::string & err
             !ps5w_read_exact(&rsp, sizeof(rsp), error) || rsp.magic != kPs5wRspMagic) {
             if (error.empty()) {
                 error = "ftpsrv: bad PS5W reply";
+            } else if (error.rfind("ftpsrv:", 0) != 0) {
+                error = "ftpsrv: " + error;
             }
             close_ps5w();
             return false;
         }
         if (rsp.status != 0) {
+            if (rsp.val64 != 0 || rsp.status == EINVAL || rsp.status == ENAMETOOLONG) {
+                close_ps5w();
+            }
             error = format_ps5w_status(rsp.status);
             return false;
         }
