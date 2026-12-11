@@ -1,0 +1,454 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5lm <ps5lm@localhost>
+Date: Sat, 5 Dec 2026 22:30:00 +0100
+Subject: [PATCH] ftpsrv: double-buffered async STOR and socket buffer step-down ladder
+
+Keep per-session 4 MiB xfer_buf and lazily allocate a second 4 MiB
+staging buffer and writer pthread only for >4 MiB binary uploads, overlapping
+socket recv() with disk io_nwrite() while keeping <4 MiB inline. Step down
+SO_SNDBUF/SO_RCVBUF independently (4 MiB..128 KiB) to survive ENOBUFS,
+collapse duplicate stat()+lstat(), and skip redundant ftruncate on fresh STOR.
+
+---
+diff --git a/cmd.c b/cmd.c
+index a684121..0bb60b0 100644
+--- a/cmd.c
++++ b/cmd.c
+@@ -6020,12 +6020,148 @@ ftp_cmd_SIZE(ftp_env_t *env, const char* arg) {
+ }
+ 
+  
++static void *
++ftp_stor_worker(void *arg) {
++  ftp_env_t *env = (ftp_env_t *)arg;
++
++  pthread_mutex_lock(&env->stor_mutex);
++  for(;;) {
++    while(!env->stor_has_work && !env->stor_stop) {
++      pthread_cond_wait(&env->stor_cond, &env->stor_mutex);
++    }
++    if(!env->stor_has_work && env->stor_stop) {
++      break;
++    }
++
++    int fd = env->stor_fd;
++    const void *buf = env->stor_work_buf;
++    size_t len = env->stor_work_len;
++    pthread_mutex_unlock(&env->stor_mutex);
++
++    int werr = 0;
++    if(io_nwrite(fd, buf, len)) {
++      werr = errno ? errno : EIO;
++    }
++
++    pthread_mutex_lock(&env->stor_mutex);
++    if(werr && !env->stor_err) {
++      env->stor_err = werr;
++    }
++    env->stor_has_work = 0;
++    pthread_cond_broadcast(&env->stor_cond);
++  }
++  pthread_mutex_unlock(&env->stor_mutex);
++  return NULL;
++}
++
++static int
++ftp_stor_wait_idle(ftp_env_t *env, int *err_out) {
++  int e = 0;
++  if(!env->stor_thread_valid) {
++    return 0;
++  }
++  pthread_mutex_lock(&env->stor_mutex);
++  while(env->stor_has_work) {
++    pthread_cond_wait(&env->stor_cond, &env->stor_mutex);
++  }
++  e = env->stor_err;
++  env->stor_err = 0;
++  pthread_mutex_unlock(&env->stor_mutex);
++  if(e) {
++    if(err_out && !*err_out) {
++      *err_out = e;
++    }
++    errno = e;
++    return -1;
++  }
++  return 0;
++}
++
++static int
++ftp_stor_ensure_async(ftp_env_t *env, size_t cap) {
++  if(!env->stor_sync_ready) {
++    return 0;
++  }
++  if(!env->stor_buf2 || env->stor_buf2_size < cap) {
++    void *next = realloc(env->stor_buf2, cap);
++    if(!next) {
++      return 0;
++    }
++    env->stor_buf2 = next;
++    env->stor_buf2_size = cap;
++  }
++  if(!env->stor_thread_valid) {
++    env->stor_stop = 0;
++    env->stor_has_work = 0;
++    env->stor_err = 0;
++    if(pthread_create(&env->stor_thread, NULL, ftp_stor_worker, env) != 0) {
++      return 0;
++    }
++    env->stor_thread_valid = 1;
++  }
++  return 1;
++}
++
++static int
++ftp_stor_flush_chunk(ftp_env_t *env, int fd, char *bufs[2], size_t *cur_idx,
++                     size_t *used, int *in_flight, size_t cap, int allow_async,
++                     int *err_out) {
++  if(allow_async && ftp_stor_ensure_async(env, cap)) {
++    bufs[1] = (char *)env->stor_buf2;
++    pthread_mutex_lock(&env->stor_mutex);
++    while(env->stor_has_work) {
++      pthread_cond_wait(&env->stor_cond, &env->stor_mutex);
++    }
++    if(env->stor_err) {
++      int e = env->stor_err;
++      env->stor_err = 0;
++      pthread_mutex_unlock(&env->stor_mutex);
++      *in_flight = 0;
++      if(err_out && !*err_out) {
++        *err_out = e;
++      }
++      errno = e;
++      return -1;
++    }
++    env->stor_fd = fd;
++    env->stor_work_buf = bufs[*cur_idx];
++    env->stor_work_len = *used;
++    env->stor_has_work = 1;
++    pthread_cond_signal(&env->stor_cond);
++    pthread_mutex_unlock(&env->stor_mutex);
++    *in_flight = 1;
++    *cur_idx = 1u - *cur_idx;
++    *used = 0;
++    return 0;
++  }
++
++  if(*in_flight) {
++    if(ftp_stor_wait_idle(env, err_out)) {
++      *in_flight = 0;
++      return -1;
++    }
++    *in_flight = 0;
++  }
++
++  if(io_nwrite(fd, bufs[*cur_idx], *used)) {
++    int e = errno ? errno : EIO;
++    if(err_out && !*err_out) {
++      *err_out = e;
++    }
++    errno = e;
++    return -1;
++  }
++  *used = 0;
++  return 0;
++}
++
+ /**
+  * Store recieved data in a given file.
+  **/
+ int
+ ftp_cmd_STOR(ftp_env_t *env, const char* arg) {
+   off_t off = env->data_offset;
++  const off_t off_start = off;
+   int is_rest = env->data_offset_is_rest;
+   char pathbuf[PATH_MAX];
+   void *readbuf = env->xfer_buf;
+@@ -6057,20 +6193,19 @@ ftp_cmd_STOR(ftp_env_t *env, const char* arg) {
+   if(ftp_abspath(env, pathbuf, sizeof(pathbuf), arg)) {
+     return ftp_perror(env);
+   }
+-  // Reject symlinks and non-regular files as upload targets.
+-  // (If you want to allow symlinks, remove the lstat() block below.)
++  // Reject symlinks and non-regular files in a single stat/lstat syscall.
+ #ifdef S_IFLNK
+-  {
+-    struct stat lst;
+-    if(lstat(pathbuf, &lst) == 0) {
+-      if(S_ISLNK(lst.st_mode)) {
+-        return ftp_active_printf(env, "550 Symlinks are not allowed\r\n");
+-      }
+-    } else if(errno != ENOENT) {
+-      return ftp_perror(env);
++  if(lstat(pathbuf, &st) == 0) {
++    if(S_ISLNK(st.st_mode)) {
++      return ftp_active_printf(env, "550 Symlinks are not allowed\r\n");
+     }
++    if(!S_ISREG(st.st_mode)) {
++      return ftp_active_printf(env, "550 Not a regular file\r\n");
++    }
++  } else if(errno != ENOENT) {
++    return ftp_perror(env);
+   }
+-#endif
++#else
+   if(stat(pathbuf, &st) == 0) {
+     if(!S_ISREG(st.st_mode)) {
+       return ftp_active_printf(env, "550 Not a regular file\r\n");
+@@ -6078,6 +6213,7 @@ ftp_cmd_STOR(ftp_env_t *env, const char* arg) {
+   } else if(errno != ENOENT) {
+     return ftp_perror(env);
+   }
++#endif
+ 
+   int precheck = ftp_data_precheck(env);
+   if(precheck) {
+@@ -6143,51 +6279,59 @@ ftp_cmd_STOR(ftp_env_t *env, const char* arg) {
+       goto out;
+     }
+   } else {
+-    // PS5LM: coalesce recv() chunks into a 4 MiB staging buffer before
+-    // calling io_nwrite(). On PS5 /data, large 4 MiB writes run ~2.3x faster
+-    // than flushing every partial recv() immediately.
+-    const size_t coalesce_size = 4u * 1024u * 1024u;
+-    char *stage = malloc(coalesce_size);
+-    char *wbuf = stage ? stage : (char *)readbuf;
+-    size_t wcap = stage ? coalesce_size : bufsize;
++    // PS5LM: reuse session-persistent 4 MiB xfer_buf and overlap socket recv()
++    // with background disk io_nwrite() via lazy stor_buf2 + stor_thread on > 4 MiB transfers.
++    char *bufs[2] = { (char *)readbuf, (char *)env->stor_buf2 };
++    size_t wcap = bufsize;
++    size_t cur_idx = 0;
+     size_t used = 0;
++    int in_flight = 0;
++    int write_err = 0;
+ 
+     for(;;) {
+-      len = ftp_data_read(env, wbuf + used, wcap - used);
++      len = ftp_data_read(env, bufs[cur_idx] + used, wcap - used);
+       if(len > 0) {
+         used += (size_t)len;
+         if(used < wcap) {
+           continue;
+         }
+       } else if(len < 0) {
++        int saved_errno = errno;
++        (void)ftp_stor_wait_idle(env, &write_err);
++        errno = saved_errno;
+         break;
+       }
+ 
+       if(used > 0) {
+-        if(io_nwrite(fd, wbuf, used)) {
++        size_t chunk_len = used;
++        if(ftp_stor_flush_chunk(env, fd, bufs, &cur_idx, &used, &in_flight,
++                                wcap, len > 0, &write_err)) {
+           err = ftp_perror(env);
+           ftp_data_close(env);
+-          free(stage);
+           if(free_buf) {
+             free(readbuf);
+           }
+           close(fd);
+           goto out;
+         }
+-        off += (off_t)used;
+-        used = 0;
++        off += (off_t)chunk_len;
+       }
+ 
+       if(len == 0) {
++        if(in_flight) {
++          if(ftp_stor_wait_idle(env, &write_err)) {
++            err = ftp_perror(env);
++            ftp_data_close(env);
++            if(free_buf) {
++              free(readbuf);
++            }
++            close(fd);
++            goto out;
++          }
++        }
+         break;
+       }
+     }
+-
+-    if(stage) {
+-      int saved_errno = errno;
+-      free(stage);
+-      errno = saved_errno;
+-    }
+   }
+ 
+   if(env->type != 'A' && len < 0) {
+@@ -6204,7 +6348,7 @@ ftp_cmd_STOR(ftp_env_t *env, const char* arg) {
+     free(readbuf);
+   }
+ 
+-  if(ftruncate(fd, off)) {
++  if(off_start > 0 && ftruncate(fd, off)) {
+     err = ftp_perror(env);
+     ftp_data_close(env);
+     close(fd);
+diff --git a/cmd.h b/cmd.h
+index 549f507..2903541 100644
+--- a/cmd.h
++++ b/cmd.h
+@@ -26,6 +26,10 @@ along with this program; see the file COPYING. If not, see
+ #define FTP_LISTEN_BACKLOG 64
+ #endif
+ 
++#ifndef FTP_STOR_BUFSIZE
++#define FTP_STOR_BUFSIZE (4 * 1024 * 1024)
++#endif
++
+ 
+ /**
+  * Data structure that captures the current state of a client.
+@@ -57,6 +61,19 @@ typedef struct ftp_env {
+   struct sockaddr_in data_addr;
+   void *xfer_buf;
+   size_t xfer_buf_size;
++  void *stor_buf2;
++  size_t stor_buf2_size;
++  pthread_mutex_t stor_mutex;
++  pthread_cond_t stor_cond;
++  pthread_t stor_thread;
++  int stor_thread_valid;
++  int stor_sync_ready;
++  int stor_stop;
++  int stor_has_work;
++  int stor_fd;
++  const void *stor_work_buf;
++  size_t stor_work_len;
++  int stor_err;
+ } ftp_env_t;
+ 
+ 
+diff --git a/io.c b/io.c
+index 78a9013..e868572 100644
+--- a/io.c
++++ b/io.c
+@@ -247,16 +247,45 @@ io_ncopy_buf(int fd_in, int fd_out, size_t size, void* buf, size_t bufsize) {
+ /**
+  * Configure socket buffers, timeouts, and keepalive settings.
+  **/
++static int
++io_set_sockbuf_ladder(int fd, int optname, const int *sizes, size_t count) {
++  for(size_t i = 0; i < count; i++) {
++    int sz = sizes[i];
++    if(setsockopt(fd, SOL_SOCKET, optname, &sz, sizeof(sz)) == 0) {
++      return 0;
++    }
++  }
++  return -1;
++}
++
+ int
+ io_set_socket_opts(int fd, int is_data) {
+   int rc = 0;
+-  int buf = is_data ? IO_SOCK_DATA_BUFSIZE : IO_SOCK_CTRL_BUFSIZE;
+ 
+-  if(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf)) < 0) {
+-    rc = -1;
+-  }
+-  if(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf)) < 0) {
+-    rc = -1;
++  if(is_data) {
++    static const int data_sizes[] = {
++      IO_SOCK_DATA_BUFSIZE,
++      2 * 1024 * 1024,
++      1024 * 1024,
++      512 * 1024,
++      256 * 1024,
++      128 * 1024
++    };
++    size_t n = sizeof(data_sizes) / sizeof(data_sizes[0]);
++    if(io_set_sockbuf_ladder(fd, SO_SNDBUF, data_sizes, n) < 0) {
++      rc = -1;
++    }
++    if(io_set_sockbuf_ladder(fd, SO_RCVBUF, data_sizes, n) < 0) {
++      rc = -1;
++    }
++  } else {
++    int buf = IO_SOCK_CTRL_BUFSIZE;
++    if(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf)) < 0) {
++      rc = -1;
++    }
++    if(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf)) < 0) {
++      rc = -1;
++    }
+   }
+ 
+   int timeout_sec = is_data ? FTP_DATA_TIMEOUT_SEC : FTP_CTRL_TIMEOUT_SEC;
+diff --git a/srv.c b/srv.c
+index 9b64609..a7980d5 100644
+--- a/srv.c
++++ b/srv.c
+@@ -345,19 +345,40 @@ ftp_thread(void *args) {
+   env.copy_thread_valid = 0;
+   env.delete_in_progress = 0;
+   env.delete_thread_valid = 0;
++  env.stor_buf2 = NULL;
++  env.stor_buf2_size = 0;
++  env.stor_thread_valid = 0;
++  env.stor_sync_ready = 0;
++  env.stor_stop = 0;
++  env.stor_has_work = 0;
++  env.stor_fd = -1;
++  env.stor_work_buf = NULL;
++  env.stor_work_len = 0;
++  env.stor_err = 0;
+ 
+   pthread_mutex_init(&env.ctrl_mutex, NULL);
+   pthread_mutex_init(&env.copy_mutex, NULL);
+   pthread_mutex_init(&env.delete_mutex, NULL);
++  if(pthread_mutex_init(&env.stor_mutex, NULL) == 0) {
++    if(pthread_cond_init(&env.stor_cond, NULL) == 0) {
++      env.stor_sync_ready = 1;
++    } else {
++      pthread_mutex_destroy(&env.stor_mutex);
++    }
++  }
+ 
+   strcpy(env.cwd, "/");
+   memset(env.rename_path, 0, sizeof(env.rename_path));
+   memset(env.copy_path, 0, sizeof(env.copy_path));
+   memset(&env.data_addr, 0, sizeof(env.data_addr));
+-  env.xfer_buf_size = IO_COPY_BUFSIZE;
++  env.xfer_buf_size = FTP_STOR_BUFSIZE;
+   env.xfer_buf = malloc(env.xfer_buf_size);
+   if(!env.xfer_buf) {
+-    env.xfer_buf_size = 0;
++    env.xfer_buf_size = IO_COPY_BUFSIZE;
++    env.xfer_buf = malloc(env.xfer_buf_size);
++    if(!env.xfer_buf) {
++      env.xfer_buf_size = 0;
++    }
+   }
+   memset(&reader, 0, sizeof(reader));
+   reader.fd = env.active_fd;
+@@ -398,6 +419,24 @@ ftp_thread(void *args) {
+   if(env.delete_thread_valid) {
+     pthread_join(env.delete_thread, NULL);
+   }
++  if(env.stor_thread_valid) {
++    pthread_mutex_lock(&env.stor_mutex);
++    env.stor_stop = 1;
++    pthread_cond_broadcast(&env.stor_cond);
++    pthread_mutex_unlock(&env.stor_mutex);
++    pthread_join(env.stor_thread, NULL);
++    env.stor_thread_valid = 0;
++  }
++  if(env.stor_sync_ready) {
++    pthread_cond_destroy(&env.stor_cond);
++    pthread_mutex_destroy(&env.stor_mutex);
++    env.stor_sync_ready = 0;
++  }
++  if(env.stor_buf2) {
++    free(env.stor_buf2);
++    env.stor_buf2 = NULL;
++    env.stor_buf2_size = 0;
++  }
+ 
+   if(env.active_fd >= 0) {
+     close(env.active_fd);

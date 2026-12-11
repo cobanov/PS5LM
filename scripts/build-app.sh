@@ -73,9 +73,7 @@ fi
 # elfldr when no ftpsrv answers (connect_ftp_writer in ps5/app/ftp_writer.hpp).
 # Payloads write to /data at full speed, the title does not after 2.2 GB.
 # patches/ftpsrv puts it on 127.0.0.1:2123 only, as ps5lm-ftpsrv.
-for p in "$root"/patches/ftpsrv/*.patch; do
-    git -C "$ftpsrv" apply --reverse --check "$p" 2>/dev/null || git -C "$ftpsrv" apply "$p"
-done
+"$root/scripts/apply-patches.sh" "$ftpsrv" "$root"/patches/ftpsrv/*.patch
 mkdir -p "$out/ftpsrv"
 make -C "$ftpsrv" -f Makefile.ps5 PS5_PAYLOAD_SDK="$sdk" ELF="$out/ftpsrv/ps5lm-ftpsrv.elf" > "$out/ftpsrv.build.log" 2>&1 ||
     { tail -30 "$out/ftpsrv.build.log" >&2; exit 1; }
@@ -358,7 +356,7 @@ cp "$out/ftpsrv/ps5lm-ftpsrv.elf" "$app/payloads/ps5lm-ftpsrv.elf"
 cp "$ftpsrv/LICENSE" "$app/payloads/ps5lm-ftpsrv-LICENSE.txt"
 printf '%s\n' "ftpsrv by John Törnblom and drakmor, GPL-3.0-or-later: https://github.com/drakmor/ftpsrv" \
     "Source: https://github.com/drakmor/ftpsrv/tree/$(git -C "$ftpsrv" rev-parse HEAD) (1.16-ng-stable)," \
-    "with PS5LM's patches/ftpsrv/ (0001: 127.0.0.1:2123 only as ps5lm-ftpsrv; 0002: 4 MiB coalesced STOR writes)." \
+    "with PS5LM's patches/ftpsrv/ (0001: 127.0.0.1:2123 only; 0002: 4 MiB STOR coalesce; 0003: async 2x4 MiB STOR & sockbuf ladder; 0004: SITE PS5W stream)." \
     > "$app/payloads/ps5lm-ftpsrv-NOTICE.txt"
 "$tool" self --inspect --file "$app/eboot.bin" > /dev/null
 echo "build-app: $app ($(stat -c %s "$app/eboot.bin") bytes)"
