@@ -15,7 +15,11 @@
 #include <netinet/in.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/wait.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -83,6 +87,57 @@ bool read_line(int fd, std::string & inbox, std::string & out) {
     }
 }
 
+void arm_child_watchdog(pid_t expected_ppid, unsigned secs = 30) {
+#if defined(__linux__) && defined(PR_SET_PDEATHSIG)
+    (void) ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (::getppid() != expected_ppid) {
+        ::_exit(1);
+    }
+#else
+    (void) expected_ppid;
+#endif
+    ::alarm(secs);
+}
+
+void set_sock_timeouts(int fd, int secs = 5) {
+    if (fd < 0) {
+        return;
+    }
+    timeval tv{ secs, 0 };
+    (void) setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void) setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+struct ChildGuard {
+    pid_t pid = -1;
+
+    ChildGuard() = default;
+    explicit ChildGuard(pid_t p) : pid(p) {}
+    ChildGuard(const ChildGuard &)             = delete;
+    ChildGuard & operator=(const ChildGuard &) = delete;
+
+    int wait_reap() {
+        if (pid <= 0) {
+            return 0;
+        }
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        pid = -1;
+        return st;
+    }
+
+    void kill_and_reap(int sig = SIGKILL) {
+        if (pid > 0) {
+            ::kill(pid, sig);
+            int st = 0;
+            while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            pid = -1;
+        }
+    }
+
+    ~ChildGuard() { kill_and_reap(SIGKILL); }
+};
+
 int listen_loopback(uint16_t requested_port, uint16_t & actual_port) {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -90,6 +145,7 @@ int listen_loopback(uint16_t requested_port, uint16_t & actual_port) {
     }
     const int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    set_sock_timeouts(fd, 15);
     sockaddr_in sa{};
     sa.sin_family      = AF_INET;
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -111,9 +167,9 @@ int listen_loopback(uint16_t requested_port, uint16_t & actual_port) {
 // STOR data is written to capture_path (respecting REST offset); otherwise STOR
 // data is drained in memory so check writes to kFtpCheckFile need no /data dir.
 struct MockFtpServer {
-    pid_t    pid        = -1;
-    uint16_t port       = 0;
-    int      accept_rfd = -1;  // child writes 1 byte per accepted control connection
+    ChildGuard child_guard;
+    uint16_t   port       = 0;
+    int        accept_rfd = -1;  // child writes 1 byte per accepted control connection
 
     bool start(uint16_t requested_port, const std::string & capture_path = "", bool support_ps5w = false) {
         int ready_pipe[2]  = { -1, -1 };
@@ -126,7 +182,9 @@ struct MockFtpServer {
             ::close(ready_pipe[1]);
             return false;
         }
-        const pid_t child = ::fork();
+        std::fflush(nullptr);
+        const pid_t parent_pid = ::getpid();
+        const pid_t child      = ::fork();
         if (child < 0) {
             ::close(ready_pipe[0]);
             ::close(ready_pipe[1]);
@@ -135,6 +193,7 @@ struct MockFtpServer {
             return false;
         }
         if (child == 0) {
+            arm_child_watchdog(parent_pid, 30);
             ::close(ready_pipe[0]);
             ::close(accept_pipe[0]);
             uint16_t  bound_port = 0;
@@ -149,6 +208,7 @@ struct MockFtpServer {
 
             for (;;) {
                 const int cfd = ::accept(lfd, nullptr, nullptr);
+                if (cfd >= 0) { set_sock_timeouts(cfd, 5); }
                 if (cfd < 0) {
                     if (errno == EINTR) {
                         continue;
@@ -194,6 +254,7 @@ struct MockFtpServer {
                         }
                         send_str(cfd, "150 Opening data transfer\r\n");
                         const int dfd = ::accept(pasv_fd, nullptr, nullptr);
+                        if (dfd >= 0) { set_sock_timeouts(dfd, 5); }
                         ::close(pasv_fd);
                         pasv_fd = -1;
                         if (dfd < 0) {
@@ -251,6 +312,7 @@ struct MockFtpServer {
                         }
                         send_str(cfd, "200 PS5W v1 port=" + std::to_string(s_port) + "\r\n");
                         const int sfd = ::accept(slfd, nullptr, nullptr);
+                        if (sfd >= 0) { set_sock_timeouts(sfd, 5); }
                         ::close(slfd);
                         if (sfd < 0) {
                             continue;
@@ -392,14 +454,12 @@ struct MockFtpServer {
         uint16_t      bound_port = 0;
         const ssize_t n          = ::read(ready_pipe[0], &bound_port, sizeof(bound_port));
         ::close(ready_pipe[0]);
+        child_guard.pid = child;
         if (n != static_cast<ssize_t>(sizeof(bound_port)) || bound_port == 0) {
             ::close(accept_pipe[0]);
-            ::kill(child, SIGTERM);
-            int st = 0;
-            ::waitpid(child, &st, 0);
+            stop();
             return false;
         }
-        pid        = child;
         port       = bound_port;
         accept_rfd = accept_pipe[0];
         return true;
@@ -430,12 +490,7 @@ struct MockFtpServer {
     }
 
     void stop() {
-        if (pid > 0) {
-            ::kill(pid, SIGTERM);
-            int st = 0;
-            ::waitpid(pid, &st, 0);
-            pid = -1;
-        }
+        child_guard.kill_and_reap(SIGKILL);
         if (accept_rfd >= 0) {
             ::close(accept_rfd);
             accept_rfd = -1;
@@ -450,14 +505,16 @@ struct MockFtpServer {
 // connect_ftp_writer() / user_ftpsrv_works() starts fresh in each scenario.
 void run_isolated(const char * name, const std::function<void()> & fn) {
     std::fflush(nullptr);
-    const pid_t child = ::fork();
+    const pid_t parent_pid = ::getpid();
+    const pid_t child      = ::fork();
     assert(child >= 0);
     if (child == 0) {
+        arm_child_watchdog(parent_pid, 30);
         fn();
-        _exit(0);
+        ::_exit(0);
     }
-    int status = 0;
-    assert(::waitpid(child, &status, 0) == child);
+    ChildGuard child_guard(child);
+    const int  status = child_guard.wait_reap();
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         std::fprintf(stderr, "ftp_writer_test: scenario '%s' failed (status=%d)\n", name, status);
         std::abort();
