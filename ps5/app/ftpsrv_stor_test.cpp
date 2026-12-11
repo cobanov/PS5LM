@@ -16,7 +16,11 @@ extern "C" {
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -105,10 +109,73 @@ uint16_t pick_free_port() {
     return port;
 }
 
-bool wait_port_ready(uint16_t port) {
+void arm_child_watchdog(pid_t expected_ppid, unsigned secs = 30) {
+#if defined(__linux__) && defined(PR_SET_PDEATHSIG)
+    (void) ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (::getppid() != expected_ppid) {
+        ::_exit(1);
+    }
+#else
+    (void) expected_ppid;
+#endif
+    ::alarm(secs);
+}
+
+void set_sock_timeouts(int fd, int secs = 5) {
+    if (fd < 0) {
+        return;
+    }
+    timeval tv{ secs, 0 };
+    (void) setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void) setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+struct ChildGuard {
+    pid_t pid = -1;
+
+    ChildGuard() = default;
+    explicit ChildGuard(pid_t p) : pid(p) {}
+    ChildGuard(const ChildGuard &)             = delete;
+    ChildGuard & operator=(const ChildGuard &) = delete;
+
+    void reset(pid_t p = -1) {
+        kill_and_reap(SIGKILL);
+        pid = p;
+    }
+
+    int wait_reap() {
+        if (pid <= 0) {
+            return 0;
+        }
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        pid = -1;
+        return st;
+    }
+
+    void kill_and_reap(int sig = SIGKILL) {
+        if (pid > 0) {
+            ::kill(pid, sig);
+            int st = 0;
+            while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            pid = -1;
+        }
+    }
+
+    ~ChildGuard() { kill_and_reap(SIGKILL); }
+};
+
+bool wait_port_ready(uint16_t port, pid_t child_pid) {
     for (int i = 0; i < 200; ++i) {
+        if (child_pid > 0) {
+            int st = 0;
+            if (::waitpid(child_pid, &st, WNOHANG) == child_pid) {
+                return false;
+            }
+        }
         const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (fd >= 0) {
+            set_sock_timeouts(fd, 5);
             sockaddr_in sa{};
             sa.sin_family      = AF_INET;
             sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -125,21 +192,23 @@ bool wait_port_ready(uint16_t port) {
 }
 
 struct RealFtpServer {
-    pid_t    pid  = -1;
-    uint16_t port = 0;
+    ChildGuard child_guard;
+    uint16_t   port = 0;
 
     bool start() {
         port = pick_free_port();
         std::fflush(nullptr);
-        const pid_t child = ::fork();
+        const pid_t parent_pid = ::getpid();
+        const pid_t child      = ::fork();
         assert(child >= 0);
         if (child == 0) {
+            arm_child_watchdog(parent_pid, 30);
             ::signal(SIGPIPE, SIG_IGN);
             ftp_serve(port, 0);
             _exit(0);
         }
-        pid = child;
-        if (!wait_port_ready(port)) {
+        child_guard.pid = child;
+        if (!wait_port_ready(port, child_guard.pid)) {
             stop();
             return false;
         }
@@ -147,12 +216,7 @@ struct RealFtpServer {
     }
 
     void stop() {
-        if (pid > 0) {
-            ::kill(pid, SIGTERM);
-            int st = 0;
-            ::waitpid(pid, &st, 0);
-            pid = -1;
-        }
+        child_guard.kill_and_reap(SIGKILL);
         port = 0;
     }
 
@@ -408,65 +472,81 @@ void test_concurrent_two_channel_tsan() {
 void test_fault_injection_enobufs_oom_enospc() {
     // 1. ENOBUFS over 512 KiB + malloc OOM on 2nd 4 MiB slot -> transfers still succeed cleanly.
     {
-        pid_t pid = ::fork();
+        std::fflush(nullptr);
+        const pid_t parent_pid = ::getpid();
+        const pid_t pid        = ::fork();
         assert(pid >= 0);
         if (pid == 0) {
+            arm_child_watchdog(parent_pid, 30);
             ::setenv("PS5LM_TEST_ENOBUFS_OVER", "524288", 1);
             ::setenv("PS5LM_TEST_OOM_EXACT", "4194304", 1);
-            RealFtpServer srv;
-            assert(srv.start());
-            const std::string dir  = make_temp_dir();
-            const std::string path = dir + "/fallback.bin";
-            ps5lm::FtpWriter  ftp("127.0.0.1", srv.port);
-            ftp.enable_fast_stream(true);
-            std::string error;
-            const auto  data = make_pattern(9u * 1024u * 1024u + 321u, 0x55u);
-            assert(ftp.write_at(path, 0, reinterpret_cast<const char *>(data.data()), data.size(), error));
-            ftp.close();
-            const auto got = read_file_all(path);
-            assert(got == data);
-            cleanup_dir(dir, { "fallback.bin" });
-            _exit(0);
+            {
+                RealFtpServer srv;
+                assert(srv.start());
+                const std::string dir  = make_temp_dir();
+                const std::string path = dir + "/fallback.bin";
+                ps5lm::FtpWriter  ftp("127.0.0.1", srv.port);
+                ftp.set_timeout(15);
+                ftp.enable_fast_stream(true);
+                std::string error;
+                const auto  data = make_pattern(9u * 1024u * 1024u + 321u, 0x55u);
+                assert(ftp.write_at(path, 0, reinterpret_cast<const char *>(data.data()), data.size(), error));
+                ftp.close();
+                srv.stop();
+                const auto got = read_file_all(path);
+                assert(got == data);
+                cleanup_dir(dir, { "fallback.bin" });
+            }
+            ::_exit(0);
         }
-        int st = 0;
-        assert(::waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        ChildGuard  fork_guard(pid);
+        const int   st = fork_guard.wait_reap();
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     }
 
     // 2. ENOSPC during async double-buffered FTP STOR and PS5W -> propagates disk-full error cleanly.
     for (const bool use_ps5w : { false, true }) {
-        pid_t pid = ::fork();
+        std::fflush(nullptr);
+        const pid_t parent_pid = ::getpid();
+        const pid_t pid        = ::fork();
         assert(pid >= 0);
         if (pid == 0) {
+            arm_child_watchdog(parent_pid, 30);
             ::setenv("PS5LM_TEST_ENOSPC_BYTES", "2", 1);
-            RealFtpServer srv;
-            assert(srv.start());
-            const std::string dir  = make_temp_dir();
-            const std::string path = dir + "/full.bin";
-            ps5lm::FtpWriter  ftp("127.0.0.1", srv.port);
-            ftp.enable_fast_stream(use_ps5w);
-            std::string error;
-            const auto  data = make_pattern(16u * 1024u * 1024u, 0x22u);
-            bool        ok   = ftp.begin(path, 0, error);
-            if (ok) {
-                for (size_t off = 0; off < data.size(); off += (1u << 20)) {
-                    if (!ftp.send(reinterpret_cast<const char *>(data.data() + off),
-                                  std::min<size_t>(1u << 20, data.size() - off), error)) {
-                        ok = false;
-                        break;
+            {
+                RealFtpServer srv;
+                assert(srv.start());
+                const std::string dir  = make_temp_dir();
+                const std::string path = dir + "/full.bin";
+                ps5lm::FtpWriter  ftp("127.0.0.1", srv.port);
+                ftp.set_timeout(15);
+                ftp.enable_fast_stream(use_ps5w);
+                std::string error;
+                const auto  data = make_pattern(16u * 1024u * 1024u, 0x22u);
+                bool        ok   = ftp.begin(path, 0, error);
+                if (ok) {
+                    for (size_t off = 0; off < data.size(); off += (1u << 20)) {
+                        if (!ftp.send(reinterpret_cast<const char *>(data.data() + off),
+                                      std::min<size_t>(1u << 20, data.size() - off), error)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        ok = ftp.end(error);
                     }
                 }
-                if (ok) {
-                    ok = ftp.end(error);
-                }
+                assert(!ok);
+                assert(ps5lm::ftp_disk_full(error));
+                ftp.close();
+                srv.stop();
+                cleanup_dir(dir, { "full.bin" });
             }
-            assert(!ok);
-            assert(ps5lm::ftp_disk_full(error));
-            ftp.close();
-            cleanup_dir(dir, { "full.bin" });
-            _exit(0);
+            ::_exit(0);
         }
-        int st = 0;
-        assert(::waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        ChildGuard  fork_guard(pid);
+        const int   st = fork_guard.wait_reap();
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     }
 }
 #endif
