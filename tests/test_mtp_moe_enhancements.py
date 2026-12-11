@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""Host regression tests for patches/0047-0050 (MTP, MoE streaming, Vulkan & parallel direct load).
+
+Uses deterministic untrained synthetic GGUFs (qwen35+MTP and qwen4exp+MTP+QSA+MoE),
+CPU and Lavapipe Vulkan backends, plus CPU RPC verify mode. Zero external weights needed.
+"""
+from contextlib import ExitStack
+from pathlib import Path
+import argparse
+import os
+import re
+import shutil
+import sys
+import urllib.request
+import json
+
+from fleet_rpc_smoke import free_ports, spawn, wait_ready
+from make_fleet_fixture import ROOT, add_tokenizer
+
+STATS_RE = re.compile(
+    r"backend sampling with host checks: (\d+) tokens from the backend's top-k, (\d+) from the full logits "
+    r"\((\d+) forced by the reasoning budget, (\d+) for the grammar, (\d+) equal logits, (\d+) other\)"
+)
+VERIFIED_RE = re.compile(
+    r"backend sampling with host checks: (\d+) of those tokens chosen again on the full logits, (\d+) differed"
+)
+DISABLING = "backend sampling is not compatible with"
+
+
+def make_qwen35_mtp_fixture(path: Path, markers=("<think>", "</think>")) -> Path:
+    """Minimal 3-layer qwen35 + 1-layer NextN MTP GGUF:
+    blk.0 = GDN recurrent, blk.1 = full attention, blk.2 = NextN MTP full attention.
+    """
+    import gguf
+    import numpy as np
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    writer = gguf.GGUFWriter(path, "qwen35")
+    writer.add_name("PS5LM deterministic qwen35+MTP fixture; untrained")
+    writer.add_context_length(512)
+    writer.add_embedding_length(128)
+    writer.add_block_count(3)
+    writer.add_nextn_predict_layers(1)
+    writer.add_feed_forward_length(256)
+    writer.add_head_count(4)
+    writer.add_head_count_kv(2)
+    writer.add_key_length(32)
+    writer.add_value_length(32)
+    writer.add_layer_norm_rms_eps(1e-5)
+    writer.add_rope_dimension_count(32)
+    writer.add_rope_freq_base(10000.0)
+    writer.add_rope_dimension_sections([8, 4, 4, 0])
+    writer.add_full_attention_interval(2)
+    writer.add_ssm_conv_kernel(4)
+    writer.add_ssm_inner_size(128)
+    writer.add_ssm_state_size(16)
+    writer.add_ssm_time_step_rank(8)
+    writer.add_ssm_group_count(2)
+    tokens = add_tokenizer(writer, markers=markers)
+
+    rng = np.random.default_rng(20261211)
+
+    def wt(name: str, shape):
+        writer.add_tensor(name, (rng.standard_normal(shape) * 0.08).astype(np.float32))
+
+    def ones(name: str, shape):
+        writer.add_tensor(name, np.ones(shape, dtype=np.float32))
+
+    wt("token_embd.weight", (len(tokens), 128))
+    ones("output_norm.weight", (128,))
+    wt("output.weight", (len(tokens), 128))
+
+    # blk.0: GDN recurrent trunk layer (key_dim=32, value_dim=128, conv_dim=192)
+    ones("blk.0.attn_norm.weight", (128,))
+    ones("blk.0.post_attention_norm.weight", (128,))
+    wt("blk.0.attn_qkv.weight", (192, 128))
+    wt("blk.0.attn_gate.weight", (128, 128))
+    wt("blk.0.ssm_conv1d.weight", (192, 4))
+    wt("blk.0.ssm_dt.bias", (8,))
+    writer.add_tensor("blk.0.ssm_a", -np.exp(rng.standard_normal((8,)) * 0.1).astype(np.float32))
+    wt("blk.0.ssm_beta.weight", (8, 128))
+    wt("blk.0.ssm_alpha.weight", (8, 128))
+    ones("blk.0.ssm_norm.weight", (16,))
+    wt("blk.0.ssm_out.weight", (128, 128))
+    wt("blk.0.ffn_gate.weight", (256, 128))
+    wt("blk.0.ffn_up.weight", (256, 128))
+    wt("blk.0.ffn_down.weight", (128, 256))
+
+    # blk.1 (trunk full attention) and blk.2 (NextN MTP full attention)
+    for il in (1, 2):
+        ones(f"blk.{il}.attn_norm.weight", (128,))
+        ones(f"blk.{il}.post_attention_norm.weight", (128,))
+        wt(f"blk.{il}.attn_q.weight", (256, 128))
+        wt(f"blk.{il}.attn_k.weight", (64, 128))
+        wt(f"blk.{il}.attn_v.weight", (64, 128))
+        wt(f"blk.{il}.attn_output.weight", (128, 128))
+        ones(f"blk.{il}.attn_q_norm.weight", (32,))
+        ones(f"blk.{il}.attn_k_norm.weight", (32,))
+        wt(f"blk.{il}.ffn_gate.weight", (256, 128))
+        wt(f"blk.{il}.ffn_up.weight", (256, 128))
+        wt(f"blk.{il}.ffn_down.weight", (128, 256))
+
+    wt("blk.2.nextn.eh_proj.weight", (128, 256))
+    ones("blk.2.nextn.enorm.weight", (128,))
+    ones("blk.2.nextn.hnorm.weight", (128,))
+
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    return path
+
+
+def make_qwen4exp_mtp_moe_fixture(path: Path) -> Path:
+    """Minimal 3-layer qwen4exp + 1-layer MTP + QSA + Q4_K MoE GGUF (~2.5 MiB):
+    blk.0 = GDN recurrent, blk.1 = full attention + QSA, blk.2 = NextN MTP + QSA.
+    """
+    import gguf
+    import numpy as np
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    writer = gguf.GGUFWriter(path, "qwen4exp")
+    writer.add_name("PS5LM deterministic qwen4exp+MTP+MoE fixture; untrained")
+    n_embd = 256
+    hc = 2
+    hc_dim = hc * n_embd
+    hc_lr = 32
+    n_head = 8
+    n_head_kv = 2
+    head_dim = 32
+    idx_dim = 32
+    n_idx_head = 2
+    n_expert = 12
+    n_expert_used = 2
+    n_ff_exp = 256
+    n_ff_shexp = 64
+
+    writer.add_context_length(512)
+    writer.add_embedding_length(n_embd)
+    writer.add_block_count(3)
+    writer.add_nextn_predict_layers(1)
+    writer.add_feed_forward_length(128)
+    writer.add_uint32("qwen4exp.expert_feed_forward_length", n_ff_exp)
+    writer.add_uint32("qwen4exp.expert_shared_feed_forward_length", n_ff_shexp)
+    writer.add_uint32("qwen4exp.expert_count", n_expert)
+    writer.add_uint32("qwen4exp.expert_used_count", n_expert_used)
+    writer.add_head_count(n_head)
+    writer.add_head_count_kv(n_head_kv)
+    writer.add_key_length(head_dim)
+    writer.add_value_length(head_dim)
+    writer.add_layer_norm_rms_eps(1e-5)
+    writer.add_rope_dimension_count(head_dim)
+    writer.add_rope_freq_base(10000.0)
+    writer.add_rope_dimension_sections([8, 4, 4, 0])
+    writer.add_full_attention_interval(2)
+    writer.add_ssm_conv_kernel(4)
+    writer.add_ssm_inner_size(n_embd)
+    writer.add_ssm_state_size(16)
+    writer.add_ssm_time_step_rank(16)
+    writer.add_ssm_group_count(4)
+    writer.add_uint32("qwen4exp.hyper_connection.count", hc)
+    writer.add_uint32("qwen4exp.hyper_connection.low_rank", hc_lr)
+    writer.add_uint32("qwen4exp.attention.indexer.head_count", n_idx_head)
+    writer.add_uint32("qwen4exp.attention.indexer.key_length", idx_dim)
+    writer.add_uint32("qwen4exp.attention.indexer.top_k", 8)
+    writer.add_array("qwen4exp.attention.compress_ratios", [0, 4, 4])
+    tokens = add_tokenizer(writer)
+
+    rng = np.random.default_rng(20261212)
+
+    def wt(name: str, shape):
+        writer.add_tensor(name, (rng.standard_normal(shape) * 0.05).astype(np.float32))
+
+    def wt_q8_0(name: str, shape):
+        arr = (rng.standard_normal(shape) * 0.05).astype(np.float32)
+        q = gguf.quants.quantize(arr, gguf.GGMLQuantizationType.Q8_0)
+        writer.add_tensor(name, q, raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+
+    def ones(name: str, shape):
+        writer.add_tensor(name, np.ones(shape, dtype=np.float32))
+
+    wt("token_embd.weight", (len(tokens), n_embd))
+    wt("output.weight", (len(tokens), n_embd))
+    ones("output_hc_norm.weight", (hc, n_embd))
+    wt("output_hc_down.weight", (hc_lr, hc_dim))
+    wt("output_hc_up.weight", (hc_dim, hc_lr))
+
+    for il in range(3):
+        for kind in ("attn", "ffn"):
+            ones(f"blk.{il}.hc_{kind}_norm.weight", (hc, n_embd))
+            wt(f"blk.{il}.hc_{kind}_down.weight", (hc_lr, hc_dim))
+            wt(f"blk.{il}.hc_{kind}_up.weight", (hc_dim, hc_lr))
+            wt(f"blk.{il}.hc_{kind}_inject.weight", (hc, hc_dim))
+
+        if il == 0:
+            # GDN recurrent layer: key_dim = 4*16 = 64, value_dim = 16*16 = 256, conv_dim = 384
+            wt(f"blk.{il}.attn_qkv.weight", (384, n_embd))
+            wt(f"blk.{il}.attn_gate.weight", (256, n_embd))
+            wt(f"blk.{il}.ssm_conv1d.weight", (384, 4))
+            wt(f"blk.{il}.ssm_dt.bias", (16,))
+            writer.add_tensor(f"blk.{il}.ssm_a", -np.exp(rng.standard_normal((16,)) * 0.1).astype(np.float32))
+            wt(f"blk.{il}.ssm_beta.weight", (16, n_embd))
+            wt(f"blk.{il}.ssm_alpha.weight", (16, n_embd))
+            ones(f"blk.{il}.ssm_norm.weight", (16,))
+            wt(f"blk.{il}.ssm_out.weight", (n_embd, 256))
+        else:
+            # Full attention + QSA indexer
+            wt(f"blk.{il}.attn_q.weight", (head_dim * n_head * 2, n_embd))
+            wt(f"blk.{il}.attn_k.weight", (head_dim * n_head_kv, n_embd))
+            wt(f"blk.{il}.attn_v.weight", (head_dim * n_head_kv, n_embd))
+            wt(f"blk.{il}.attn_output.weight", (head_dim * n_head, n_embd))
+            ones(f"blk.{il}.attn_q_norm.weight", (head_dim,))
+            ones(f"blk.{il}.attn_k_norm.weight", (head_dim,))
+            wt(f"blk.{il}.indexer.q_proj.weight", (n_idx_head * idx_dim, n_embd))
+            wt(f"blk.{il}.indexer.k_proj.weight", (idx_dim, n_embd))
+            ones(f"blk.{il}.indexer.q_norm.weight", (idx_dim,))
+            ones(f"blk.{il}.indexer.k_norm.weight", (idx_dim,))
+
+        # MoE + shared expert (quantized Q8_0 experts to exercise streaming + eviction)
+        wt(f"blk.{il}.ffn_gate_inp.weight", (n_expert, n_embd))
+        wt(f"blk.{il}.ffn_gate_inp_shexp.weight", (n_embd,))
+        wt_q8_0(f"blk.{il}.ffn_down_exps.weight", (n_expert, n_embd, n_ff_exp))
+        wt_q8_0(f"blk.{il}.ffn_gate_exps.weight", (n_expert, n_ff_exp, n_embd))
+        wt_q8_0(f"blk.{il}.ffn_up_exps.weight", (n_expert, n_ff_exp, n_embd))
+        wt(f"blk.{il}.ffn_gate_shexp.weight", (n_ff_shexp, n_embd))
+        wt(f"blk.{il}.ffn_up_shexp.weight", (n_ff_shexp, n_embd))
+        wt(f"blk.{il}.ffn_down_shexp.weight", (n_embd, n_ff_shexp))
+
+    wt("blk.2.nextn.eh_proj.weight", (n_embd, 2 * n_embd))
+    ones("blk.2.nextn.enorm.weight", (n_embd,))
+    ones("blk.2.nextn.hnorm.weight", (hc, n_embd))
+    ones("blk.2.nextn.hc_head_norm.weight", (hc, n_embd))
+    wt("blk.2.nextn.hc_head_down.weight", (hc_lr, hc_dim))
+    wt("blk.2.nextn.hc_head_up.weight", (hc_dim, hc_lr))
+
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    return path
+
+
+def post_json(port: int, path: str, body: dict):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        return json.load(resp)
+
+
+def complete_tokens(port: int, prompt, n_predict: int = 36, slot: int = 0, cache_prompt: bool = False, min_tokens: int = 0, **kwargs):
+    body = {
+        "prompt": prompt,
+        "n_predict": n_predict,
+        "seed": 42,
+        "id_slot": slot,
+        "cache_prompt": cache_prompt,
+        "ignore_eos": True,
+        "return_tokens": True,
+    }
+    body.update(kwargs)
+    res = post_json(port, "/completion", body)
+    toks = res.get("tokens", [])
+    if body.get("ignore_eos", True):
+        assert len(toks) == n_predict, (len(toks), res)
+    else:
+        assert len(toks) >= max(1, min_tokens), (len(toks), res)
+    return toks, res.get("timings", {})
+
+
+def common_server_args(binary: Path, model: Path, port: int, slots: int = 1, load_mode: str = "none"):
+    return [
+        str(binary),
+        "--model", str(model),
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--ctx-size", str(512 * slots),
+        "--batch-size", "64",
+        "--ubatch-size", "16",
+        "--parallel", str(slots),
+        "--threads", "2",
+        "--threads-batch", "2",
+        "--fit", "off",
+        "--no-warmup",
+        "--no-op-offload",
+        "--no-context-shift",
+        "--cache-ram", "0",
+        "--ctx-checkpoints", "2",
+        "--slots",
+        "--load-mode", load_mode,
+        "--lazy-mode", "off",
+        "--log-verbosity", "5",
+    ]
+
+
+def check_qwen35_mtp_suite(label: str, server_bin: Path, fixture: Path, out: Path, extra_args, env: dict):
+    print(f"\n=== [qwen35+MTP:{label}] parity + probabilistic + parallel-load ===")
+    p_init = "alpha beta gamma delta epsilon "
+    p_shared = "alpha beta gamma delta epsilon zeta eta "
+    p_other = "completely different prompt string "
+
+    def run_cfg(tag: str, args_extra: list, cfg_env: dict, requests: list):
+        (port,) = free_ports(1)
+        log = out / f"q35_{label}_{tag}.log"
+        cmd = common_server_args(server_bin, fixture, port) + extra_args + args_extra
+        with ExitStack() as stack:
+            srv = spawn(stack, cmd, log, cfg_env)
+            wait_ready(srv, port, http=True)
+            results = []
+            for r in requests:
+                results.append(complete_tokens(port, **r))
+        return results, log.read_text(errors="replace")
+
+    # 1. No-MTP baseline vs MTP greedy (backend-sampling + inherited -ctk/-ctv)
+    reqs_greedy = [
+        {"prompt": p_init, "n_predict": 36, "temperature": 0.0, "cache_prompt": True},
+        {"prompt": p_shared, "n_predict": 36, "temperature": 0.0, "cache_prompt": True},
+        {"prompt": p_other, "n_predict": 36, "temperature": 0.0, "cache_prompt": True},
+    ]
+    base_args = ["-ctk", "q8_0", "-ctv", "q8_0", "--backend-sampling"]
+    mtp_args = base_args + ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--spec-draft-backend-sampling", "--spec-draft-sampling", "greedy"]
+
+    base_res, base_log = run_cfg("no_mtp", base_args, env, reqs_greedy)
+    mtp_res, mtp_log = run_cfg("mtp_greedy", mtp_args, env, reqs_greedy)
+    for idx, ((btok, _), (mtok, _)) in enumerate(zip(base_res, mtp_res)):
+        assert btok == mtok, f"[{label}] greedy mismatch on request {idx}:\n  base={btok}\n  mtp ={mtok}"
+    assert "greedy_argmax=1" in mtp_log, f"[{label}] missing greedy_argmax=1 in log"
+    assert "cache_k=same as target" in mtp_log and "cache_v=same as target" in mtp_log, f"[{label}] missing inherited -ctkd/-ctvd log"
+    print(f"  [PASS] qwen35+{label} greedy MTP parity across 3 sequential prompts (cache reuse + slot reset)")
+
+    # 2. Probabilistic MTP + temp=0.6
+    mtp_prob_args = base_args + ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--spec-draft-backend-sampling", "--spec-draft-sampling", "probabilistic"]
+    prob_res, _ = run_cfg("mtp_prob", mtp_prob_args, env, [{"prompt": p_init, "n_predict": 32, "temperature": 0.6, "top_k": 20, "top_p": 0.95}])
+    assert len(prob_res[0][0]) == 32
+    print(f"  [PASS] qwen35+{label} probabilistic MTP completed 32 tokens")
+
+    # 3. 0050 LLAMA_PARALLEL_LOAD=1 vs 0 parity under MTP + --load-mode none
+    par_env = dict(env, LLAMA_PARALLEL_LOAD="1")
+    ser_env = dict(env, LLAMA_PARALLEL_LOAD="0")
+    par_res, _ = run_cfg("par1", mtp_args, par_env, [reqs_greedy[0]])
+    ser_res, _ = run_cfg("par0", mtp_args, ser_env, [reqs_greedy[0]])
+    assert par_res[0][0] == ser_res[0][0], f"[{label}] LLAMA_PARALLEL_LOAD=1 vs 0 mismatch"
+    print(f"  [PASS] qwen35+{label} LLAMA_PARALLEL_LOAD=1 vs 0 parity")
+
+
+def check_mtp_backend_sampling_verify(build: Path, fixture: Path, out: Path, env_base: dict):
+    print("\n=== [qwen35+MTP:B2] LLAMA_BACKEND_SAMPLING_CHECKS=verify under RPC+MTP ===")
+    rpc_bin = build / "bin/ggml-rpc-server"
+    srv_bin = build / "bin/llama-server"
+    rpc_port, api_port = free_ports(2)
+    env = dict(env_base, GGML_RPC_NO_RDMA="1", GGML_RPC_NO_COMM="1", LLAMA_BACKEND_SAMPLING_CHECKS="verify")
+    srv_log = out / "q35_b2_verify.log"
+    wrk_log = out / "q35_b2_worker.log"
+    cmd_worker = [str(rpc_bin), "--host", "127.0.0.1", "--port", str(rpc_port), "--device", "CPU", "--threads", "2"]
+    cmd_srv = (
+        common_server_args(srv_bin, fixture, api_port)
+        + [
+            "--rpc", f"127.0.0.1:{rpc_port}",
+            "--device", "RPC0",
+            "--gpu-layers", "all",
+            "--backend-sampling",
+            "--spec-type", "draft-mtp",
+            "--spec-draft-n-max", "3",
+            "--spec-draft-backend-sampling",
+            "--spec-draft-sampling", "greedy",
+        ]
+    )
+    budget = {"reasoning_budget_start_tag": "<think>", "reasoning_budget_end_tags": ["</think>"], "reasoning_budget_message": ""}
+    hot = {"temperature": 2.5, "top_k": 20, "top_p": 1.0, "min_p": 0.0, "repeat_penalty": 1.0, "ignore_eos": False}
+    warm = {"temperature": 1.0, "top_k": 20, "top_p": 0.95, "min_p": 0.0, "repeat_penalty": 1.0, "ignore_eos": False}
+    with ExitStack() as stack:
+        w = spawn(stack, cmd_worker, wrk_log, env)
+        wait_ready(w, rpc_port)
+        s = spawn(stack, cmd_srv, srv_log, env)
+        wait_ready(s, api_port, http=True)
+        tok_think = post_json(api_port, "/tokenize", {"content": "what is a ledger <think>", "add_special": False, "parse_special": True})["tokens"]
+        tok_plain = post_json(api_port, "/tokenize", {"content": "name a colour ", "add_special": False, "parse_special": True})["tokens"]
+        requests = [
+            {"prompt": tok_think, "n_predict": 40, "min_tokens": 10, "reasoning_budget_tokens": 5, **warm, **budget},
+            {"prompt": tok_plain, "n_predict": 32, "min_tokens": 10, "grammar": "root ::= [a-j]+", **hot},
+        ]
+        for req in requests:
+            complete_tokens(api_port, **req)
+
+    # Wait briefly for per-request verify stats to flush to log
+    import time
+    deadline = time.monotonic() + 10.0
+    txt = ""
+    while time.monotonic() < deadline:
+        txt = srv_log.read_text(errors="replace")
+        if len(VERIFIED_RE.findall(txt)) >= len(requests) and len(STATS_RE.findall(txt)) >= len(requests):
+            break
+        time.sleep(0.1)
+
+    assert DISABLING not in txt, f"B2 disabled backend sampling under MTP!\n{txt}"
+    stats = STATS_RE.findall(txt)
+    verified = VERIFIED_RE.findall(txt)
+    assert len(stats) == len(requests), (len(stats), txt)
+    assert len(verified) == len(requests), (len(verified), txt)
+    n_topk = sum(int(x[0]) for x in stats)
+    n_ver = sum(int(x[0]) for x in verified)
+    n_diff = sum(int(x[1]) for x in verified)
+    assert n_topk > 0 and n_ver > 0 and n_diff == 0, (stats, verified)
+    print(f"  [PASS] B2 MTP verify: topk={n_topk}, verified={n_ver}, differed={n_diff}, disabling=0")
+
+
+def check_qwen4exp_suite(label: str, server_bin: Path, fixture: Path, out: Path, extra_args, env: dict, use_moe_stream: bool = True):
+    print(f"\n=== [qwen4exp+MTP+MoE:{label}] compact_kpool + moe-stream={use_moe_stream} + MTP + 0050 ===")
+    prompts = [
+        {"prompt": "alpha beta gamma delta ", "n_predict": 24, "temperature": 0.0, "cache_prompt": True},
+        {"prompt": "alpha beta gamma delta epsilon ", "n_predict": 24, "temperature": 0.0, "cache_prompt": True},
+        {"prompt": "epsilon zeta eta theta ", "n_predict": 24, "temperature": 0.0, "cache_prompt": False},
+    ]
+    moe_env = dict(env, LLAMA_STREAM_ROWS="1", LLAMA_STREAM_TOK_EMBD="1", LLAMA_PARALLEL_LOAD="1")
+    nokpool_env = dict(moe_env, LLAMA_COMPACT_KPOOL="0")
+    zck0_env = dict(moe_env, LLAMA_ZERO_COPY_KPOOL="0")
+
+    def run_cfg(tag: str, args_extra: list, cfg_env: dict, reqs: list):
+        (port,) = free_ports(1)
+        log = out / f"q4_{label}_{tag}.log"
+        base_args = common_server_args(server_bin, fixture, port) + extra_args + ["--backend-sampling"]
+        if use_moe_stream:
+            base_args += ["--ubatch-size", "8", "--moe-stream", "--moe-cache-mib", "6"]
+        cmd = base_args + args_extra
+        with ExitStack() as stack:
+            srv = spawn(stack, cmd, log, cfg_env)
+            wait_ready(srv, port, http=True)
+            res = [complete_tokens(port, **r)[0] for r in reqs]
+        return res, log.read_text(errors="replace")
+
+    base_res, base_log = run_cfg("no_mtp", [], moe_env, prompts)
+    nokpool_res, _ = run_cfg("no_kpool", [], nokpool_env, prompts)
+    zck0_res, _ = run_cfg("zck0", [], zck0_env, prompts)
+    mtp_args = ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--spec-draft-backend-sampling", "--spec-draft-sampling", "greedy"]
+    mtp_res, mtp_log = run_cfg("mtp_greedy", mtp_args, moe_env, prompts)
+
+    for idx, (bt, nt, zt, mt) in enumerate(zip(base_res, nokpool_res, zck0_res, mtp_res)):
+        assert bt == nt == zt == mt, (
+            f"[qwen4exp:{label}] compact_kpool / MTP parity mismatch on prompt {idx}:\n"
+            f"  base   ={bt}\n  nokpool={nt}\n  zck0   ={zt}\n  mtp    ={mt}"
+        )
+
+    # 0047 compact_kpool under MTP: confirm draft context created compact QSA indexer cache (>0 layers)
+    assert "compact_kpool" in mtp_log, f"[qwen4exp:{label}] expected compact_kpool in log"
+    assert "compact QSA indexer cache: 0 layers" not in mtp_log, f"[qwen4exp:{label}] regression: 0-layer QSA cache under MTP!"
+
+    # Also test LLAMA_PARALLEL_LOAD=0 parity on qwen4exp+MTP
+    ser_env = dict(moe_env, LLAMA_PARALLEL_LOAD="0")
+    ser_res, _ = run_cfg("mtp_par0", mtp_args, ser_env, [prompts[0]])
+    assert mtp_res[0] == ser_res[0], f"[qwen4exp:{label}] LLAMA_PARALLEL_LOAD=1 vs 0 mismatch"
+    print(f"  [PASS] qwen4exp+{label} compact_kpool + zck0 + MTP parity, compact_kpool>0, and LLAMA_PARALLEL_LOAD parity")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build", type=Path, default=ROOT / "build/fleet-host")
+    parser.add_argument("--vk-build", type=Path, default=None)
+    parser.add_argument("--output", type=Path, default=ROOT / "build/test-mtp-moe")
+    args = parser.parse_args()
+
+    shutil.rmtree(args.output, ignore_errors=True)
+    args.output.mkdir(parents=True, exist_ok=True)
+
+    q35_gguf = make_qwen35_mtp_fixture(args.output / "tiny-qwen35-mtp.gguf")
+    q4_gguf = make_qwen4exp_mtp_moe_fixture(args.output / "tiny-qwen4exp-mtp-moe.gguf")
+    print(f"Generated fixtures: {q35_gguf} ({q35_gguf.stat().st_size} B), {q4_gguf} ({q4_gguf.stat().st_size} B)")
+
+    cpu_env = dict(os.environ, GGML_RPC_NO_RDMA="1", GGML_RPC_NO_COMM="1", CUDA_VISIBLE_DEVICES="-1")
+    cpu_srv = args.build / "bin/llama-server"
+    assert cpu_srv.is_file(), f"Missing {cpu_srv}"
+
+    check_qwen35_mtp_suite("cpu", cpu_srv, q35_gguf, args.output, ["--device", "none", "--gpu-layers", "0"], cpu_env)
+    check_mtp_backend_sampling_verify(args.build, q35_gguf, args.output, cpu_env)
+    check_qwen4exp_suite("cpu", cpu_srv, q4_gguf, args.output, ["--device", "none", "--gpu-layers", "0", "--no-repack"], cpu_env, use_moe_stream=False)
+
+    if args.vk_build is not None:
+        vk_srv = args.vk_build / "bin/llama-server"
+        assert vk_srv.is_file(), f"Missing {vk_srv}"
+        vk_env = dict(
+            cpu_env,
+            VK_ICD_FILENAMES="/usr/share/vulkan/icd.d/lvp_icd.json",
+            GGML_VK_VISIBLE_DEVICES="0",
+        )
+        check_qwen35_mtp_suite("vk", vk_srv, q35_gguf, args.output, ["-ngl", "999", "--device", "Vulkan0"], vk_env)
+        check_qwen4exp_suite("vk", vk_srv, q4_gguf, args.output, ["-ngl", "999", "--device", "Vulkan0"], vk_env, use_moe_stream=True)
+
+    print("\nALL_MTP_MOE_ENHANCEMENT_TESTS_PASSED")
+
+
+if __name__ == "__main__":
+    main()
