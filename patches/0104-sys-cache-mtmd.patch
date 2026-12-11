@@ -1,0 +1,63 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3169,15 +3169,27 @@
+         return data;
+     }
+ 
++    // The disk cache keys a prefix by its text tokens: media chunks are LLAMA_TOKEN_NULL
++    // placeholders and are not part of that list, so a prefix that contains one cannot be
++    // stored (its KV state would not match the token list it is saved under). A prompt with
++    // --mmproj still reaches this path; only the prefixes that are pure text are cached.
++    static bool sys_prefix_has_media(const server_tokens & tokens, size_t n) {
++        const auto next = tokens.find_next_media_chunk(0);
++        return next.first != nullptr && next.second < n;
++    }
++
+     // PS5LM: a learned anchor is a prefix shared by prompts that diverge later. It only
+     // lives on disk; keeping it in RAM would cost a pinned checkpoint per prompt.
+     void save_sys_anchor(server_slot & slot, const int64_t n_tokens_cur) {
+         if (!sys_cache) {
+             return;
+         }
+-        const auto & all = slot.prompt.tokens.get_tokens();
+-        const size_t n = (size_t) std::min<int64_t>((int64_t) all.size(), (int64_t) (slot.prompt.n_tokens() - n_tokens_cur));
+-        if (n == 0) {
++        const size_t n = (size_t) (slot.prompt.n_tokens() - n_tokens_cur);
++        if (n == 0 || sys_prefix_has_media(slot.prompt.tokens, n)) {
++            return;
++        }
++        const llama_tokens all = slot.prompt.tokens.get_text_tokens();
++        if (all.size() < n) {
+             return;
+         }
+         const llama_tokens prefix(all.begin(), all.begin() + n);
+@@ -3267,11 +3279,13 @@
+         const bool near_boundary = first_user_pos >= 0 && cur.n_tokens < first_user_pos &&
+                                    first_user_pos - cur.n_tokens < 64;
+         if (sys_boundary && sys_cache && !near_boundary) {
+-            const auto & all = slot.prompt.tokens.get_tokens();
+-            const size_t n = (size_t) std::min<int64_t>((int64_t) all.size(), (int64_t) cur.n_tokens);
+-            const llama_tokens prefix(all.begin(), all.begin() + n);
+-            // the checkpoint already captured the speculative state, reuse it
+-            sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id, /*anchor=*/false, cur.data_spec.empty() ? nullptr : &cur.data_spec);
++            const size_t n = (size_t) cur.n_tokens;
++            const llama_tokens all = slot.prompt.tokens.get_text_tokens();
++            if (!sys_prefix_has_media(slot.prompt.tokens, n) && all.size() >= n) {
++                const llama_tokens prefix(all.begin(), all.begin() + n);
++                // the checkpoint already captured the speculative state, reuse it
++                sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id, /*anchor=*/false, cur.data_spec.empty() ? nullptr : &cur.data_spec);
++            }
+         }
+     }
+ 
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1855,7 +1855,7 @@
+ }
+ 
+ bool server_sys_cache::anchor_blocked(const server_tokens & tokens, size_t n) const {
+-    const llama_tokens & all = tokens.get_tokens();
++    const llama_tokens all = tokens.get_text_tokens();
+     n = std::min(n, all.size());
+     // the failed save stored the prefix [0, n), not the whole prompt
+     const llama_tokens prefix(all.begin(), all.begin() + n);
