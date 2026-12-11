@@ -70,18 +70,6 @@ std::mutex        g_log_mu;
 bool              g_said_used = false;
 Clock::time_point g_said_none{};
 
-// On standalone origin/main, connect_ftp_writer takes 2 args; when combined with
-// PR B's coalesced ftpsrv (prefer_own parameter), automatically prefer PS5LM's
-// bundled 4 MiB-coalesced ps5lm-ftpsrv on 127.0.0.1:2123.
-template <typename Ftp>
-bool connect_prompt_ftp(Ftp & ftp, std::string & error) {
-    if constexpr (requires { ps5lm::connect_ftp_writer(ftp, error, true); }) {
-        return ps5lm::connect_ftp_writer(ftp, error, true);
-    } else {
-        return ps5lm::connect_ftp_writer(ftp, error);
-    }
-}
-
 template <typename Ftp>
 void abort_prompt_ftp(Ftp & ftp, bool & connected) {
     if constexpr (requires { ftp.abort(); ftp.is_connected(); }) {
@@ -141,7 +129,7 @@ extern "C" int ps5lm_prompt_cache_write_ex(int channel, int op, const char * pat
         bool began_ok = false;
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (!ftp_connected) {
-                ftp_connected = connect_prompt_ftp(ch.ftp, error);
+                ftp_connected = ps5lm::connect_ftp_writer(ch.ftp, error, /*prefer_own=*/true);
                 if (!ftp_connected) {
                     bool should_log = false;
                     {

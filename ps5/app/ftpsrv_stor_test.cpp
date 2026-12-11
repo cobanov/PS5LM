@@ -21,6 +21,8 @@ extern "C" {
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
+#include <fcntl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -410,6 +412,8 @@ void test_ps5w_persistent_stream_real_ftpsrv() {
     const std::vector<char> dead(5u * 1024u * 1024u, 'Q');
     assert(ftp.send(dead.data(), dead.size(), error));
     ftp.abort();
+    uint64_t abort_sz = 0;
+    assert(!ftp.size(abort_part, abort_sz, error));
     struct stat st{};
     assert(::stat(abort_part.c_str(), &st) != 0);
 
@@ -551,6 +555,7 @@ void test_fault_injection_enobufs_oom_enospc() {
 }
 #endif
 
+#ifndef FTPSRV_FAULT_INJECT
 void test_ps5w_error_recovery_real_ftpsrv() {
     RealFtpServer srv;
     assert(srv.start());
@@ -596,6 +601,234 @@ void test_ps5w_error_recovery_real_ftpsrv() {
     cleanup_dir(dir, { "recovered.bin" });
 }
 
+void test_ps5w_flags_validation_high_fd_and_idle_trim() {
+    RealFtpServer srv;
+    assert(srv.start());
+    const std::string dir      = make_temp_dir();
+    const std::string keep_fn  = dir + "/keep_resume.bin";
+    const std::string bye_fn   = dir + "/bye_abort.part";
+    const std::string ovf_fn   = dir + "/overflow.part";
+    const std::string big1_fn  = dir + "/big1.bin";
+    const std::string big2_fn  = dir + "/big2.bin";
+    const std::string high_fn  = dir + "/high_fd.bin";
+
+    // 1. Directory size keeps PS5W alive; resume abort (flags=1 / offset>0) preserves existing file.
+    {
+        ps5lm::FtpWriter ftp("127.0.0.1", srv.port);
+        ftp.set_timeout(15);
+        ftp.enable_fast_stream(true);
+        std::string error;
+
+        const std::string base(2048, 'K');
+        assert(ftp.write_at(keep_fn, 0, base.data(), base.size(), error));
+        assert(ftp.fast_stream_active());
+
+        uint64_t dsz = 0;
+        assert(!ftp.size(dir, dsz, error));
+        assert(ftp.fast_stream_active());
+
+        assert(ftp.begin(keep_fn, 1024, error));
+        assert(ftp.send("PARTIAL", 7, error));
+        ftp.abort();
+        uint64_t got_sz = 0;
+        assert(ftp.size(keep_fn, got_sz, error));
+        struct stat st{};
+        assert(::stat(keep_fn.c_str(), &st) == 0);
+        ftp.close();
+    }
+
+    // 2. Raw PS5W protocol validation: embedded NUL path, OP_SIZE len2 != 0, OP_BYE mid-xfer unlink, OP_DATA overflow.
+    {
+        auto connect_raw_ps5w = [&](int & ctrl_fd_out) -> int {
+            ctrl_fd_out = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(ctrl_fd_out >= 0);
+            set_sock_timeouts(ctrl_fd_out, 5);
+            sockaddr_in sa{};
+            sa.sin_family      = AF_INET;
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sa.sin_port        = htons(srv.port);
+            assert(::connect(ctrl_fd_out, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) == 0);
+            std::string inbox;
+            char        buf[512];
+            auto        is_dig = [](char c) { return c >= '0' && c <= '9'; };
+            auto        read_rep = [&]() -> std::string {
+                std::string code;
+                for (;;) {
+                    size_t eol = std::string::npos;
+                    while ((eol = inbox.find('\n')) == std::string::npos) {
+                        ssize_t k = 0;
+                        do {
+                            k = ::recv(ctrl_fd_out, buf, sizeof(buf), 0);
+                        } while (k < 0 && errno == EINTR);
+                        assert(k > 0);
+                        inbox.append(buf, static_cast<size_t>(k));
+                    }
+                    std::string line = inbox.substr(0, eol);
+                    inbox.erase(0, eol + 1);
+                    if (!line.empty() && line.back() == '\r') {
+                        line.pop_back();
+                    }
+                    if (code.empty()) {
+                        assert(line.size() >= 3 && is_dig(line[0]) && is_dig(line[1]) && is_dig(line[2]));
+                        code = line.substr(0, 3);
+                    }
+                    if (line.size() >= 4 && line.compare(0, 3, code) == 0 && line[3] == ' ') {
+                        return line;
+                    }
+                    if (line.size() == 3 && line == code) {
+                        return line;
+                    }
+                }
+            };
+            auto send_cmd = [&](const std::string & cmd) {
+                const std::string line = cmd + "\r\n";
+                ssize_t off = 0;
+                while (off < static_cast<ssize_t>(line.size())) {
+                    const ssize_t k = ::send(ctrl_fd_out, line.data() + off, line.size() - off, 0);
+                    assert(k > 0);
+                    off += k;
+                }
+                return read_rep();
+            };
+            assert(read_rep().rfind("220 ", 0) == 0);
+            assert(send_cmd("USER anonymous").find("230") != std::string::npos);
+            const std::string ps5w = send_cmd("SITE PS5W");
+            const size_t      pos  = ps5w.find("port=");
+            assert(pos != std::string::npos);
+            const int p = std::atoi(ps5w.c_str() + pos + 5);
+            const int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(sfd >= 0);
+            set_sock_timeouts(sfd, 5);
+            sa.sin_port = htons(static_cast<uint16_t>(p));
+            assert(::connect(sfd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) == 0);
+            return sfd;
+        };
+        struct Req {
+            uint32_t magic;
+            uint8_t  ver, op;
+            uint16_t flags;
+            uint32_t len1, len2;
+            uint64_t val64;
+        };
+        struct Rsp {
+            uint32_t magic;
+            int32_t  status;
+            uint64_t val64;
+        };
+
+        // 2a. Embedded NUL in path rejected with EINVAL, val64=1.
+        int cfd = -1;
+        int sfd = connect_raw_ps5w(cfd);
+        const std::string nul_path = dir + std::string("/a\0b", 4);
+        Req               r1{ 0x57355350u, 1u, 6u, 0u, static_cast<uint32_t>(nul_path.size()), 0u, 0u };
+        assert(::send(sfd, &r1, sizeof(r1), 0) == sizeof(r1));
+        assert(::send(sfd, nul_path.data(), nul_path.size(), 0) == static_cast<ssize_t>(nul_path.size()));
+        Rsp rsp{};
+        assert(::recv(sfd, &rsp, sizeof(rsp), MSG_WAITALL) == sizeof(rsp));
+        assert(rsp.magic == 0x52355350u && rsp.status == EINVAL && rsp.val64 == 1u);
+        ::close(sfd);
+        ::close(cfd);
+
+        // 2b. OP_SIZE with len2 != 0 rejected with EINVAL, val64=1.
+        sfd = connect_raw_ps5w(cfd);
+        Req r2{ 0x57355350u, 1u, 6u, 0u, static_cast<uint32_t>(keep_fn.size()), 7u, 0u };
+        assert(::send(sfd, &r2, sizeof(r2), 0) == sizeof(r2));
+        assert(::recv(sfd, &rsp, sizeof(rsp), MSG_WAITALL) == sizeof(rsp));
+        assert(rsp.magic == 0x52355350u && rsp.status == EINVAL && rsp.val64 == 1u);
+        ::close(sfd);
+        ::close(cfd);
+
+        // 2c. OP_BYE mid-xfer unlinks partial offset=0 file.
+        sfd = connect_raw_ps5w(cfd);
+        Req rb{ 0x57355350u, 1u, 1u, 0u, static_cast<uint32_t>(bye_fn.size()), 0u, 0u };
+        assert(::send(sfd, &rb, sizeof(rb), 0) == sizeof(rb));
+        assert(::send(sfd, bye_fn.data(), bye_fn.size(), 0) == static_cast<ssize_t>(bye_fn.size()));
+        Req rd{ 0x57355350u, 1u, 2u, 0u, 4u, 0u, 0u };
+        assert(::send(sfd, &rd, sizeof(rd), 0) == sizeof(rd));
+        assert(::send(sfd, "test", 4, 0) == 4);
+        Req rbye{ 0x57355350u, 1u, 7u, 0u, 0u, 0u, 0u };
+        assert(::send(sfd, &rbye, sizeof(rbye), 0) == sizeof(rbye));
+        assert(::recv(sfd, &rsp, sizeof(rsp), MSG_WAITALL) == sizeof(rsp));
+        assert(rsp.status == 0);
+        ::close(sfd);
+        ::close(cfd);
+        struct stat st{};
+        assert(::stat(bye_fn.c_str(), &st) != 0);
+
+        // 2d. OP_DATA signed off_t overflow rejected cleanly & unlinks file.
+        sfd = connect_raw_ps5w(cfd);
+        rb.len1 = static_cast<uint32_t>(ovf_fn.size());
+        assert(::send(sfd, &rb, sizeof(rb), 0) == sizeof(rb));
+        assert(::send(sfd, ovf_fn.data(), ovf_fn.size(), 0) == static_cast<ssize_t>(ovf_fn.size()));
+        Req rovf{ 0x57355350u, 1u, 2u, 0u, 0u, 0u, static_cast<uint64_t>(INT64_MAX) + 1ull };
+        assert(::send(sfd, &rovf, sizeof(rovf), 0) == sizeof(rovf));
+        assert(::recv(sfd, &rsp, sizeof(rsp), MSG_WAITALL) == sizeof(rsp));
+        assert(rsp.status != 0);
+        ::close(sfd);
+        ::close(cfd);
+        assert(::stat(ovf_fn.c_str(), &st) != 0);
+    }
+
+    srv.stop();
+
+    // 3. High-FD (>= 1030) poll() safety + 5.3 s idle stor_buf2 trim & multi-block reuse.
+    {
+        std::vector<int> dummy_fds;
+        rlimit           rl{};
+        if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 2048 && rl.rlim_max >= 1200) {
+            rl.rlim_cur = std::min<rlim_t>(rl.rlim_max, 2048);
+            (void) ::setrlimit(RLIMIT_NOFILE, &rl);
+        }
+        if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur >= 1100) {
+            const int dev_null = ::open("/dev/null", O_RDONLY);
+            if (dev_null >= 0) {
+                dummy_fds.push_back(dev_null);
+                while (dummy_fds.back() < 1030) {
+                    const int d = ::dup(dev_null);
+                    if (d < 0) {
+                        break;
+                    }
+                    dummy_fds.push_back(d);
+                }
+                assert(dummy_fds.back() >= 1030);
+            }
+        }
+
+        RealFtpServer srv_high;
+        assert(srv_high.start());
+
+        ps5lm::FtpWriter ftp("127.0.0.1", srv_high.port);
+        ftp.set_timeout(15);
+        ftp.enable_fast_stream(true);
+        std::string error;
+
+        const auto big1 = make_pattern(5u * 1024u * 1024u + 111u, 0x11u);
+        assert(ftp.write_at(big1_fn, 0, reinterpret_cast<const char *>(big1.data()), big1.size(), error));
+        assert(ftp.fast_stream_active());
+
+        // Trigger 5 s idle poll() timeout -> stor_buf2 freed; stream MUST stay open.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5300));
+        assert(ftp.write_at(big2_fn, 0, reinterpret_cast<const char *>(big1.data()), big1.size(), error));
+        assert(ftp.fast_stream_active());
+        assert(read_file_all(big2_fn) == big1);
+
+        // Also test non-PS5W FTP fallback at high FDs (> 1024).
+        ps5lm::FtpWriter ftp_legacy("127.0.0.1", srv_high.port);
+        ftp_legacy.enable_fast_stream(false);
+        assert(ftp_legacy.write_at(high_fn, 0, "highfd", 6, error));
+        ftp_legacy.close();
+        ftp.close();
+
+        srv_high.stop();
+        for (int dfd : dummy_fds) {
+            ::close(dfd);
+        }
+    }
+
+    cleanup_dir(dir, { "keep_resume.bin", "bye_abort.part", "overflow.part", "big1.bin", "big2.bin", "high_fd.bin" });
+}
+#endif
+
 }  // namespace
 
 namespace ps5lm {
@@ -619,6 +852,7 @@ int main() {
     test_ps5w_persistent_stream_real_ftpsrv();
     test_concurrent_two_channel_tsan();
     test_ps5w_error_recovery_real_ftpsrv();
+    test_ps5w_flags_validation_high_fd_and_idle_trim();
     std::puts("ftpsrv_stor_test: ok");
 #endif
     return 0;

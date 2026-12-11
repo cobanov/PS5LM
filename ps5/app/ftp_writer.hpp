@@ -59,8 +59,10 @@ public:
     bool fast_stream_active() const { return ps5w_fd_ >= 0; }
     bool is_connected() const { return ctrl_ >= 0; }
     void set_timeout(int seconds) { timeout_ = seconds; }
-    // Only while not connected.
     void set_port(int port) {
+        if (ctrl_ >= 0 && port_ != port) {
+            close();
+        }
         port_             = port;
         pasv_             = false;
         ps5w_unsupported_ = false;
@@ -79,6 +81,7 @@ private:
     bool sendv2_all(int fd, const void * hdr, size_t hdr_n, const void * p1, size_t n1, const void * p2, size_t n2,
                     std::string & error);
     bool ensure_ps5w(std::string & error);
+    bool ensure_ps5w_live(std::string & error);
     void close_ps5w();
     bool ps5w_read_exact(void * dst, size_t n, std::string & error);
     bool ps5w_check_early_reply(bool blocking, std::string & error);
@@ -91,6 +94,8 @@ private:
     bool        ps5w_allowed_     = false;
     bool        ps5w_unsupported_ = false;
     bool        ps5w_in_xfer_ = false;
+    uint64_t    ps5w_bytes_sent_      = 0;
+    uint64_t    ps5w_last_peek_bytes_ = 0;
     int         ctrl_         = -1;
     int         data_         = -1;
     int         ps5w_fd_      = -1;

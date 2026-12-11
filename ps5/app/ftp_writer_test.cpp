@@ -14,7 +14,10 @@
 #include <sys/stat.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <chrono>
+#include <thread>
 #include <sys/time.h>
 #include <sys/wait.h>
 #ifdef __linux__
@@ -170,6 +173,9 @@ struct MockFtpServer {
     ChildGuard child_guard;
     uint16_t   port       = 0;
     int        accept_rfd = -1;  // child writes 1 byte per accepted control connection
+    int        ps5w_bad_port_once    = 0;
+    bool       ps5w_close_after_tx   = false;
+    bool       ps5w_drop_ctrl_after  = false;
 
     bool start(uint16_t requested_port, const std::string & capture_path = "", bool support_ps5w = false) {
         int ready_pipe[2]  = { -1, -1 };
@@ -221,6 +227,7 @@ struct MockFtpServer {
                 std::string inbox;
                 int         pasv_fd  = -1;
                 uint64_t    rest_off = 0;
+                int         tx_num   = 0;
                 if (!send_str(cfd, "220 mock-ftpsrv ready\r\n")) {
                     ::close(cfd);
                     continue;
@@ -304,6 +311,12 @@ struct MockFtpServer {
                         rest_off = 0;
                         send_str(cfd, ok ? "226 Data transfer complete\r\n" : "451 Write failed\r\n");
                     } else if (support_ps5w && line == "SITE PS5W") {
+                        if (ps5w_bad_port_once > 0) {
+                            const int bp = ps5w_bad_port_once;
+                            ps5w_bad_port_once = 0;
+                            send_str(cfd, "200 PS5W v1 port=" + std::to_string(bp) + "\r\n");
+                            continue;
+                        }
                         uint16_t s_port = 0;
                         const int slfd = listen_loopback(0, s_port);
                         if (slfd < 0) {
@@ -342,11 +355,23 @@ struct MockFtpServer {
                             }
                             return true;
                         };
+                        auto drain_err = [&]() {
+                            ::shutdown(sfd, SHUT_WR);
+                            char trash[4096];
+                            for (int i = 0; i < 4; ++i) {
+                                pollfd pfd{ sfd, POLLIN, 0 };
+                                if (::poll(&pfd, 1, 10) <= 0) break;
+                                if (::recv(sfd, trash, sizeof(trash), 0) <= 0) break;
+                            }
+                        };
                         FILE *      fp = nullptr;
                         std::string cur_path;
-                        uint64_t    written = 0;
-                        bool        tx_open = false;
-                        int         tx_err  = 0;
+                        uint64_t    written      = 0;
+                        uint64_t    tx_off_start = 0;
+                        uint16_t    tx_flags     = 0;
+                        bool        tx_open      = false;
+                        int         tx_err       = 0;
+                        bool        drop_ctrl    = false;
                         for (;;) {
                             Ps5wReqHdr hdr{};
                             if (!read_exact(&hdr, sizeof(hdr))) {
@@ -358,23 +383,23 @@ struct MockFtpServer {
                             if (hdr.op == 1) {  // BEGIN
                                 std::string path(hdr.len1, '\0');
                                 if (hdr.len1 > 0 && !read_exact(&path[0], hdr.len1)) break;
-                                cur_path = path;
-                                written  = 0;
-                                tx_err   = 0;
-                                tx_open  = true;
+                                cur_path     = path;
+                                written      = 0;
+                                tx_off_start = hdr.val64;
+                                tx_flags     = hdr.flags;
+                                tx_err       = 0;
                                 if (fp) std::fclose(fp);
                                 fp = std::fopen(cur_path.c_str(), hdr.val64 == 0 && (hdr.flags & 1u) == 0 ? "wb" : "r+b");
-                                if (!fp && (hdr.val64 > 0 || (hdr.flags & 1u) != 0)) {
+                                if (!fp) {
                                     tx_err = errno;
-                                } else if (!fp) {
-                                    tx_err = errno;
-                                } else if (hdr.val64 > 0) {
-                                    std::fseek(fp, static_cast<long>(hdr.val64), SEEK_SET);
-                                }
-                                if (tx_err != 0) {
                                     Ps5wRspHdr rsp{ 0x52355350u, tx_err, 0 };
                                     send_all_raw(sfd, reinterpret_cast<const char *>(&rsp), sizeof(rsp));
+                                    drain_err();
                                     break;
+                                }
+                                tx_open = true;
+                                if (hdr.val64 > 0) {
+                                    std::fseek(fp, static_cast<long>(hdr.val64), SEEK_SET);
                                 }
                             } else if (hdr.op == 2) {  // DATA
                                 std::vector<char> buf(hdr.len1);
@@ -399,14 +424,19 @@ struct MockFtpServer {
                                     fp = nullptr;
                                 }
                                 tx_open = false;
+                                ++tx_num;
                                 Ps5wRspHdr rsp{ 0x52355350u, st, written };
                                 if (!send_all_raw(sfd, reinterpret_cast<const char *>(&rsp), sizeof(rsp))) break;
+                                if (ps5w_close_after_tx && tx_num == 1) {
+                                    if (ps5w_drop_ctrl_after) drop_ctrl = true;
+                                    break;
+                                }
                             } else if (hdr.op == 4) {  // ABORT
                                 if (fp) {
                                     std::fclose(fp);
                                     fp = nullptr;
                                 }
-                                if (tx_open && !cur_path.empty()) {
+                                if (tx_open && tx_off_start == 0 && !(tx_flags & 1u) && !cur_path.empty()) {
                                     ::unlink(cur_path.c_str());
                                 }
                                 tx_open = false;
@@ -423,7 +453,10 @@ struct MockFtpServer {
                                 std::string path(hdr.len1, '\0');
                                 if (hdr.len1 > 0 && !read_exact(&path[0], hdr.len1)) break;
                                 struct stat st{};
-                                int err = ::stat(path.c_str(), &st) == 0 ? 0 : errno;
+                                int         err = ::stat(path.c_str(), &st) == 0 ? 0 : errno;
+                                if (err == 0 && !S_ISREG(st.st_mode)) {
+                                    err = EINVAL;
+                                }
                                 Ps5wRspHdr rsp{ 0x52355350u, err, err == 0 ? static_cast<uint64_t>(st.st_size) : 0 };
                                 if (!send_all_raw(sfd, reinterpret_cast<const char *>(&rsp), sizeof(rsp))) break;
                             } else {
@@ -431,7 +464,13 @@ struct MockFtpServer {
                             }
                         }
                         if (fp) std::fclose(fp);
+                        if (tx_open && tx_off_start == 0 && !(tx_flags & 1u) && !cur_path.empty()) {
+                            ::unlink(cur_path.c_str());
+                        }
                         ::close(sfd);
+                        if (drop_ctrl) {
+                            break;
+                        }
                     } else if (line == "QUIT") {
                         send_str(cfd, "221 Bye\r\n");
                         break;
@@ -822,10 +861,12 @@ void test_ps5w_persistent_stream_and_abort() {
     assert(ftp.size(final_path, got_sz, error));
     assert(got_sz == sz1);
 
-    // 2. Abort mid-transfer MUST keep persistent socket open and clean up part_path.
+    // 2. Abort mid-transfer MUST send RST quickly (< 10 ms), serialize cleanup via ctrl_, and unlink part_path.
     assert(ftp.begin(part_path, 0, error));
     assert(ftp.send("aborted-bytes", 13, error));
     ftp.abort();
+    uint64_t aborted_sz = 0;
+    assert(!ftp.size(part_path, aborted_sz, error));
     struct stat st{};
     assert(::stat(part_path.c_str(), &st) != 0);
 
@@ -887,6 +928,142 @@ void test_ps5w_abort_nonzero_and_reestablish() {
     assert(got.size() == 14 && std::memcmp(got.data(), "recovered-ps5w", 14) == 0);
 }
 
+void test_ps5w_size_dir_zero_abort_and_set_port() {
+    char dir_tmpl[] = "/tmp/ftp_writer_test_dir.XXXXXX";
+    char * dir_c    = ::mkdtemp(dir_tmpl);
+    assert(dir_c != nullptr);
+    const std::string dir_path(dir_c);
+    const std::string part_path  = dir_path + "/zero.part";
+    const std::string final_path = dir_path + "/ok.bin";
+
+    MockFtpServer srv1;
+    MockFtpServer srv2;
+    assert(srv1.start(0, "", /*support_ps5w=*/true));
+    assert(srv2.start(0, "", /*support_ps5w=*/true));
+
+    ps5lm::FtpWriter ftp("127.0.0.1", srv1.port);
+    ftp.enable_fast_stream(true);
+    std::string error;
+
+    // 1. Coalesced small write_at establishes PS5W.
+    assert(ftp.write_at(final_path, 0, "abc", 3, error));
+    assert(ftp.fast_stream_active());
+
+    // 2. size() on directory returns EINVAL with val64=0 -> MUST keep PS5W open.
+    uint64_t sz = 0;
+    error.clear();
+    assert(!ftp.size(dir_path, sz, error));
+    assert(ftp.fast_stream_active());
+
+    // 3. 0-byte abort sends graceful OP_ABORT -> keeps PS5W open and unlinks part_path.
+    assert(ftp.begin(part_path, 0, error));
+    ftp.abort();
+    assert(ftp.fast_stream_active());
+    struct stat st{};
+    assert(::stat(part_path.c_str(), &st) != 0);
+
+    // 4. set_port() to different port MUST disconnect old ctrl_ + ps5w_fd_.
+    ftp.set_port(srv2.port);
+    assert(!ftp.is_connected());
+    assert(!ftp.fast_stream_active());
+    assert(ftp.write_at(final_path, 0, "srv2", 4, error));
+    assert(ftp.fast_stream_active());
+    ftp.close();
+
+    const auto got = read_file_all(final_path.c_str());
+    assert(got.size() == 4 && std::memcmp(got.data(), "srv2", 4) == 0);
+    ::unlink(final_path.c_str());
+    ::rmdir(dir_path.c_str());
+}
+
+void test_ps5w_dial_failure_and_stale_recovery() {
+    char      tmp_path[] = "/tmp/ftp_writer_test_stale.XXXXXX";
+    const int tmp_fd     = ::mkstemp(tmp_path);
+    assert(tmp_fd >= 0);
+    ::close(tmp_fd);
+    ::unlink(tmp_path);
+
+    // Pick a closed port for simulated stream dial failure.
+    uint16_t dead_port = 0;
+    {
+        const int lfd = listen_loopback(0, dead_port);
+        assert(lfd >= 0);
+        ::close(lfd);
+    }
+
+    // 1. Dial failure after 200 PS5W must close() cleanly and NOT latch ps5w_unsupported_.
+    {
+        MockFtpServer srv;
+        srv.ps5w_bad_port_once = dead_port;
+        assert(srv.start(0, "", /*support_ps5w=*/true));
+        ps5lm::FtpWriter ftp("127.0.0.1", srv.port);
+        ftp.enable_fast_stream(true);
+        std::string error;
+        assert(!ftp.write_at(tmp_path, 0, "fail", 4, error));
+        assert(!ftp.is_connected());
+        assert(ftp.write_at(tmp_path, 0, "recovered", 9, error));
+        assert(ftp.fast_stream_active());
+        ftp.close();
+        const auto got = read_file_all(tmp_path);
+        ::unlink(tmp_path);
+        assert(got.size() == 9 && std::memcmp(got.data(), "recovered", 9) == 0);
+    }
+
+    // 2. Idle FIN on ps5w_fd_ alone auto-recovers on same ctrl_ (accepted_count == 1).
+    {
+        MockFtpServer srv;
+        srv.ps5w_close_after_tx = true;
+        assert(srv.start(0, "", /*support_ps5w=*/true));
+        ps5lm::FtpWriter ftp("127.0.0.1", srv.port);
+        ftp.enable_fast_stream(true);
+        std::string error;
+        assert(ftp.write_at(tmp_path, 0, "one", 3, error));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        assert(ftp.write_at(tmp_path, 0, "two", 3, error));
+        assert(ftp.fast_stream_active());
+        assert(srv.accepted_count() == 1);
+        ftp.close();
+        ::unlink(tmp_path);
+    }
+
+    // 3. Idle FIN on BOTH ps5w_fd_ and ctrl_ auto-recovers via reconnect.
+    {
+        MockFtpServer srv;
+        srv.ps5w_close_after_tx  = true;
+        srv.ps5w_drop_ctrl_after = true;
+        assert(srv.start(0, "", /*support_ps5w=*/true));
+        ps5lm::FtpWriter ftp("127.0.0.1", srv.port);
+        ftp.enable_fast_stream(true);
+        std::string error;
+        assert(ftp.write_at(tmp_path, 0, "one", 3, error));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        assert(ftp.write_at(tmp_path, 0, "reconn", 6, error));
+        assert(ftp.fast_stream_active());
+        assert(srv.accepted_count() == 2);
+        ftp.close();
+        const auto got = read_file_all(tmp_path);
+        ::unlink(tmp_path);
+        assert(got.size() == 6 && std::memcmp(got.data(), "reconn", 6) == 0);
+    }
+}
+
+void test_try_own_ftpsrv_cooldown_after_repeated_failures() {
+    int launch_calls    = 0;
+    g_send_payload_hook = [&](const char *, int) {
+        ++launch_calls;
+        return false;
+    };
+    ps5lm::FtpWriter f1, f2, f3;
+    std::string      e1, e2, e3;
+    assert(!ps5lm::connect_ftp_writer(f1, e1, /*prefer_own=*/true));
+    assert(launch_calls == 1);
+    assert(!ps5lm::connect_ftp_writer(f2, e2, /*prefer_own=*/true));
+    assert(launch_calls == 2);
+    assert(!ps5lm::connect_ftp_writer(f3, e3, /*prefer_own=*/true));
+    assert(launch_calls == 2);
+    assert(e3.find("cooldown") != std::string::npos);
+}
+
 }  // namespace
 
 namespace ps5lm {
@@ -915,5 +1092,9 @@ int main() {
     run_isolated("ps5w_falls_back_to_ftp_when_502", test_ps5w_falls_back_to_ftp_when_502);
     run_isolated("ps5w_persistent_stream_and_abort", test_ps5w_persistent_stream_and_abort);
     run_isolated("ps5w_abort_nonzero_and_reestablish", test_ps5w_abort_nonzero_and_reestablish);
+    run_isolated("ps5w_size_dir_zero_abort_and_set_port", test_ps5w_size_dir_zero_abort_and_set_port);
+    run_isolated("ps5w_dial_failure_and_stale_recovery", test_ps5w_dial_failure_and_stale_recovery);
+    run_isolated("try_own_ftpsrv_cooldown_after_repeated_failures",
+                 test_try_own_ftpsrv_cooldown_after_repeated_failures);
     std::puts("ftp_writer_test: ok");
 }

@@ -12,7 +12,7 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -266,7 +266,9 @@ void FtpWriter::close_ps5w() {
         ::close(ps5w_fd_);
         ps5w_fd_ = -1;
     }
-    ps5w_in_xfer_ = false;
+    ps5w_in_xfer_         = false;
+    ps5w_bytes_sent_      = 0;
+    ps5w_last_peek_bytes_ = 0;
 }
 
 void FtpWriter::close() {
@@ -304,11 +306,22 @@ bool FtpWriter::ps5w_check_early_reply(bool blocking, std::string & error) {
     if (ps5w_fd_ < 0) {
         return true;
     }
+    if (blocking) {
+        pollfd pfd{};
+        pfd.fd     = ps5w_fd_;
+        pfd.events = POLLIN;
+        int pr     = 0;
+        do {
+            pr = ::poll(&pfd, 1, 200);
+        } while (pr < 0 && errno == EINTR);
+        if (pr <= 0) {
+            return false;
+        }
+    }
     uint8_t peek_byte = 0;
-    const int flags = blocking ? MSG_PEEK : (MSG_PEEK | MSG_DONTWAIT);
-    ssize_t k = 0;
+    ssize_t k         = 0;
     for (;;) {
-        k = ::recv(ps5w_fd_, &peek_byte, 1, flags);
+        k = ::recv(ps5w_fd_, &peek_byte, 1, MSG_PEEK | MSG_DONTWAIT);
         if (k < 0 && errno == EINTR) {
             continue;
         }
@@ -355,7 +368,10 @@ bool FtpWriter::ensure_ps5w(std::string & error) {
     std::string text;
     if (!command("SITE PS5W", code, text, error)) {
         close();
-        return false;
+        if (!connect(error) || !command("SITE PS5W", code, text, error)) {
+            close();
+            return false;
+        }
     }
     if (code == 500 || code == 502 || code == 504) {
         ps5w_unsupported_ = true;
@@ -373,12 +389,29 @@ bool FtpWriter::ensure_ps5w(std::string & error) {
     }
     std::string dial_err;
     const int sfd = dial(stream_port, dial_err, /*is_data=*/true);
-    if (sfd >= 0) {
-        ps5w_fd_ = sfd;
-    } else {
-        ps5w_unsupported_ = true;
+    if (sfd < 0) {
+        close();
+        error = dial_err;
+        return false;
     }
+    ps5w_fd_ = sfd;
     return true;
+}
+
+bool FtpWriter::ensure_ps5w_live(std::string & error) {
+    if (ps5w_fd_ >= 0 && !ps5w_in_xfer_) {
+        pollfd pfd{};
+        pfd.fd     = ps5w_fd_;
+        pfd.events = POLLIN;
+        int pr     = 0;
+        do {
+            pr = ::poll(&pfd, 1, 0);
+        } while (pr < 0 && errno == EINTR);
+        if (pr != 0) {
+            close_ps5w();
+        }
+    }
+    return ensure_ps5w(error);
 }
 
 bool FtpWriter::connect(std::string & error) {
@@ -461,7 +494,7 @@ bool FtpWriter::open_data(std::string & error) {
 }
 
 bool FtpWriter::begin(const std::string & path, uint64_t offset, std::string & error) {
-    if (refuse_line_break(path, error) || !connect(error) || !ensure_ps5w(error)) {
+    if (refuse_line_break(path, error) || !connect(error) || !ensure_ps5w_live(error)) {
         return false;
     }
     if (ps5w_fd_ >= 0) {
@@ -490,7 +523,9 @@ bool FtpWriter::begin(const std::string & path, uint64_t offset, std::string & e
             close_ps5w();
             return false;
         }
-        ps5w_in_xfer_ = true;
+        ps5w_in_xfer_         = true;
+        ps5w_bytes_sent_      = 0;
+        ps5w_last_peek_bytes_ = 0;
         return true;
     }
     int         code = 0;
@@ -520,9 +555,13 @@ bool FtpWriter::send(const char * data, size_t n, std::string & error) {
             error = "ftpsrv: no transfer";
             return false;
         }
-        if (!ps5w_check_early_reply(false, error)) {
-            close_ps5w();
-            return false;
+        constexpr uint64_t kPeekInterval = 4ull * 1024ull * 1024ull;
+        if (ps5w_bytes_sent_ == 0 || (ps5w_bytes_sent_ - ps5w_last_peek_bytes_) >= kPeekInterval) {
+            if (!ps5w_check_early_reply(false, error)) {
+                close_ps5w();
+                return false;
+            }
+            ps5w_last_peek_bytes_ = ps5w_bytes_sent_;
         }
         constexpr size_t kMaxChunk = 64u * 1024u * 1024u;
         size_t off = 0;
@@ -543,6 +582,7 @@ bool FtpWriter::send(const char * data, size_t n, std::string & error) {
                 close_ps5w();
                 return false;
             }
+            ps5w_bytes_sent_ += chunk;
             off += chunk;
         }
         return true;
@@ -556,13 +596,12 @@ bool FtpWriter::send(const char * data, size_t n, std::string & error) {
         if (ctrl_ >= 0) {
             bool readable = !inbox_.empty();
             if (!readable) {
-                fd_set rfds;
-                timeval tv{ 0, 200000 };
-                FD_ZERO(&rfds);
-                FD_SET(ctrl_, &rfds);
-                int sel = 0;
+                pollfd pfd{};
+                pfd.fd     = ctrl_;
+                pfd.events = POLLIN;
+                int sel    = 0;
                 do {
-                    sel = ::select(ctrl_ + 1, &rfds, nullptr, nullptr, &tv);
+                    sel = ::poll(&pfd, 1, 200);
                 } while (sel < 0 && errno == EINTR);
                 readable = sel > 0;
             }
@@ -588,10 +627,6 @@ bool FtpWriter::end(std::string & error) {
             error = "ftpsrv: no transfer";
             return false;
         }
-        if (!ps5w_check_early_reply(false, error)) {
-            close_ps5w();
-            return false;
-        }
         Ps5wReqHdr hdr{};
         hdr.magic = kPs5wReqMagic;
         hdr.ver   = kPs5wVer;
@@ -607,8 +642,10 @@ bool FtpWriter::end(std::string & error) {
             return false;
         }
         Ps5wRspHdr rsp{};
-        const bool ok = ps5w_read_exact(&rsp, sizeof(rsp), error);
-        ps5w_in_xfer_ = false;
+        const bool ok         = ps5w_read_exact(&rsp, sizeof(rsp), error);
+        ps5w_in_xfer_         = false;
+        ps5w_bytes_sent_      = 0;
+        ps5w_last_peek_bytes_ = 0;
         if (!ok || rsp.magic != kPs5wRspMagic) {
             if (error.empty()) {
                 error = "ftpsrv: bad PS5W reply";
@@ -644,18 +681,40 @@ bool FtpWriter::end(std::string & error) {
 void FtpWriter::abort() {
     if (ps5w_fd_ >= 0) {
         if (ps5w_in_xfer_) {
+            if (ps5w_bytes_sent_ > 0) {
+                struct linger lg{};
+                lg.l_onoff  = 1;
+                lg.l_linger = 0;
+                (void) setsockopt(ps5w_fd_, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+                close_ps5w();
+                return;
+            }
+            std::string err;
+            if (!ps5w_check_early_reply(false, err)) {
+                close_ps5w();
+                return;
+            }
             Ps5wReqHdr hdr{};
             hdr.magic = kPs5wReqMagic;
             hdr.ver   = kPs5wVer;
             hdr.op    = kPs5wAbort;
-            std::string err;
-            Ps5wRspHdr  rsp{};
+            Ps5wRspHdr rsp{};
             if (!send_all(ps5w_fd_, reinterpret_cast<const char *>(&hdr), sizeof(hdr), err) ||
-                !ps5w_read_exact(&rsp, sizeof(rsp), err) || rsp.magic != kPs5wRspMagic || rsp.status != 0) {
+                !ps5w_read_exact(&rsp, sizeof(rsp), err) || rsp.magic != kPs5wRspMagic) {
+                struct linger lg{};
+                lg.l_onoff  = 1;
+                lg.l_linger = 0;
+                (void) setsockopt(ps5w_fd_, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+                close();
+                return;
+            }
+            if (rsp.status != 0) {
                 close_ps5w();
                 return;
             }
-            ps5w_in_xfer_ = false;
+            ps5w_in_xfer_         = false;
+            ps5w_bytes_sent_      = 0;
+            ps5w_last_peek_bytes_ = 0;
         }
         return;
     }
@@ -672,11 +731,93 @@ void FtpWriter::abort() {
 
 bool FtpWriter::write_at(const std::string & path, uint64_t offset, const char * data, size_t n,
                          std::string & error) {
-    return !refuse_line_break(path, error) && begin(path, offset, error) && send(data, n, error) && end(error);
+    if (refuse_line_break(path, error)) {
+        return false;
+    }
+    constexpr size_t kPs5wCoalesceMax = 4u * 1024u * 1024u;
+    if (n <= kPs5wCoalesceMax) {
+        if (!connect(error) || !ensure_ps5w_live(error)) {
+            return false;
+        }
+        if (ps5w_fd_ >= 0) {
+            if (ps5w_in_xfer_) {
+                error = "ftpsrv: transfer already active";
+                return false;
+            }
+            if (path.empty() || path.size() > UINT32_MAX) {
+                error = "ftpsrv: invalid path length";
+                return false;
+            }
+            Ps5wReqHdr begin_hdr{};
+            begin_hdr.magic = kPs5wReqMagic;
+            begin_hdr.ver   = kPs5wVer;
+            begin_hdr.op    = kPs5wBegin;
+            begin_hdr.flags = offset > 0 ? 1u : 0u;
+            begin_hdr.len1  = static_cast<uint32_t>(path.size());
+            begin_hdr.val64 = offset;
+
+            Ps5wReqHdr data_hdr{};
+            data_hdr.magic = kPs5wReqMagic;
+            data_hdr.ver   = kPs5wVer;
+            data_hdr.op    = kPs5wData;
+            data_hdr.len1  = static_cast<uint32_t>(n);
+
+            Ps5wReqHdr end_hdr{};
+            end_hdr.magic = kPs5wReqMagic;
+            end_hdr.ver   = kPs5wVer;
+            end_hdr.op    = kPs5wEnd;
+
+            struct iovec iov[5];
+            int          cnt = 0;
+            iov[cnt].iov_base = &begin_hdr;
+            iov[cnt].iov_len  = sizeof(begin_hdr);
+            cnt++;
+            iov[cnt].iov_base = const_cast<char *>(path.data());
+            iov[cnt].iov_len  = path.size();
+            cnt++;
+            if (n > 0) {
+                iov[cnt].iov_base = &data_hdr;
+                iov[cnt].iov_len  = sizeof(data_hdr);
+                cnt++;
+                iov[cnt].iov_base = const_cast<char *>(data);
+                iov[cnt].iov_len  = n;
+                cnt++;
+            }
+            iov[cnt].iov_base = &end_hdr;
+            iov[cnt].iov_len  = sizeof(end_hdr);
+            cnt++;
+
+            if (!send_iovecs(ps5w_fd_, iov, cnt, error)) {
+                std::string reply_err;
+                if (!ps5w_check_early_reply(true, reply_err) && !reply_err.empty()) {
+                    error = reply_err;
+                } else {
+                    error = "ftpsrv: " + error;
+                }
+                close_ps5w();
+                return false;
+            }
+            Ps5wRspHdr rsp{};
+            if (!ps5w_read_exact(&rsp, sizeof(rsp), error) || rsp.magic != kPs5wRspMagic) {
+                if (error.empty()) {
+                    error = "ftpsrv: bad PS5W reply";
+                }
+                close_ps5w();
+                return false;
+            }
+            if (rsp.status != 0) {
+                error = format_ps5w_status(rsp.status);
+                close_ps5w();
+                return false;
+            }
+            return true;
+        }
+    }
+    return begin(path, offset, error) && send(data, n, error) && end(error);
 }
 
 bool FtpWriter::rename(const std::string & from, const std::string & to, std::string & error) {
-    if (refuse_line_break(from, error) || refuse_line_break(to, error) || !connect(error) || !ensure_ps5w(error)) {
+    if (refuse_line_break(from, error) || refuse_line_break(to, error) || !connect(error) || !ensure_ps5w_live(error)) {
         return false;
     }
     if (ps5w_fd_ >= 0) {
@@ -706,7 +847,7 @@ bool FtpWriter::rename(const std::string & from, const std::string & to, std::st
             return false;
         }
         if (rsp.status != 0) {
-            if (rsp.val64 != 0 || rsp.status == EINVAL || rsp.status == ENAMETOOLONG) {
+            if (rsp.val64 != 0) {
                 close_ps5w();
             }
             error = format_ps5w_status(rsp.status);
@@ -728,7 +869,7 @@ bool FtpWriter::rename(const std::string & from, const std::string & to, std::st
 }
 
 bool FtpWriter::size(const std::string & path, uint64_t & out, std::string & error) {
-    if (refuse_line_break(path, error) || !connect(error) || !ensure_ps5w(error)) {
+    if (refuse_line_break(path, error) || !connect(error) || !ensure_ps5w_live(error)) {
         return false;
     }
     if (ps5w_fd_ >= 0) {
@@ -757,7 +898,7 @@ bool FtpWriter::size(const std::string & path, uint64_t & out, std::string & err
             return false;
         }
         if (rsp.status != 0) {
-            if (rsp.val64 != 0 || rsp.status == EINVAL || rsp.status == ENAMETOOLONG) {
+            if (rsp.val64 != 0) {
                 close_ps5w();
             }
             error = format_ps5w_status(rsp.status);
@@ -820,8 +961,10 @@ bool try_user_ftpsrv(FtpWriter & ftp, std::string & error) {
 }
 
 bool try_own_ftpsrv(FtpWriter & ftp, std::string & error) {
-    static std::mutex m;
-    static bool       sent = false;
+    static std::mutex                              m;
+    static bool                                    sent = false;
+    static int                                     fail_streak = 0;
+    static std::chrono::steady_clock::time_point   cooldown_until{};
     ftp.set_port(kOwnFtpsrvPort);
     ftp.enable_fast_stream(true);
     if (ftp.connect(error)) {
@@ -832,18 +975,27 @@ bool try_own_ftpsrv(FtpWriter & ftp, std::string & error) {
         // Sent by this run already, maybe by another thread a moment ago.
         return ftp.connect(error);
     }
+    if (fail_streak >= 2 && std::chrono::steady_clock::now() < cooldown_until) {
+        error += "; elfldr retry cooldown active";
+        return false;
+    }
     if (!ftp.refused()) {
         // Something listens on 2123 and does not answer: a copy that is busy,
         // not one to start again on top of it.
         return false;
     }
     // The ELF loader runs what it read once the connection ends. Only latch sent
-    // after send_payload() succeeds so transient elfldr races can retry.
+    // after send_payload() succeeds, and back off for 30 s after repeated failures.
     if (!send_payload(kOwnFtpsrvElf, kElfLoaderPort)) {
+        ++fail_streak;
+        if (fail_streak >= 2) {
+            cooldown_until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        }
         ps5lm::log_line("ftpsrv: could not send %s to elfldr on %d\n", kOwnFtpsrvElf, kElfLoaderPort);
         error += "; not started: no elfldr on " + std::to_string(kElfLoaderPort) + " took it";
         return false;
     }
+    fail_streak = 0;
     sent = true;
     ps5lm::log_line("ftpsrv: sent %s to the ELF loader on %d\n", kOwnFtpsrvElf, kElfLoaderPort);
     const auto t0 = std::chrono::steady_clock::now();
