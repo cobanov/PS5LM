@@ -12,20 +12,20 @@ diff --git a/common/common.h b/common/common.h
 diff --git a/common/arg.cpp b/common/arg.cpp
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1750,6 +1750,13 @@
+@@ -1749,6 +1749,13 @@
+             params.sys_cache_entries = value;
          }
      ).set_env("LLAMA_ARG_SYS_CACHE_ENTRIES").set_examples({LLAMA_EXAMPLE_SERVER}));
-     add_opt(common_arg(
++    add_opt(common_arg(
 +        {"--sys-cache-anchors"}, "N",
 +        string_format("set the maximum number of learned shared-prefix anchors kept on disk (default: %d, 0 - disable learning)", params.sys_cache_anchors),
 +        [](common_params & params, int value) {
 +            params.sys_cache_anchors = value;
 +        }
 +    ).set_env("LLAMA_ARG_SYS_CACHE_ANCHORS").set_examples({LLAMA_EXAMPLE_SERVER}));
-+    add_opt(common_arg(
+     add_opt(common_arg(
          {"-kvu", "--kv-unified"},
          {"-no-kvu", "--no-kv-unified"},
-         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
 diff --git a/common/speculative.h b/common/speculative.h
 --- a/common/speculative.h
 +++ b/common/speculative.h
@@ -181,7 +181,7 @@ diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
    private:
      uint64_t next_use_seq_ = 1;
 +    std::string in_use_path; // the entry the slot is using, never evicted while it is in use
-+    std::unordered_set<uint64_t> failed_anchor_saves; // tokens hashes that already failed once
++    std::unordered_set<uint64_t> failed_anchor_saves; // tokens hashes whose save failed permanently (budget)
  };
  
  // what the scheduler needs to know about a slot
@@ -473,7 +473,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
  
          // keep the on-disk order in sync: a restart starts from the header mtime.
          // last_write_time() does not update it on the console's filesystem, so
-@@ -1768,42 +1908,72 @@
+@@ -1768,42 +1908,74 @@
              continue;
          }
          path_hdr.replace(path_hdr.size() - 4, 4, ".hdr");
@@ -510,13 +510,15 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
 +
 +    const uint64_t tok_hash = sys_hash_tokens(tokens);
 +
-+    // a save that already failed (disk full, state larger than the budget) is not retried on
-+    // every request: the same prefix would fail again
++    // a save that already failed for a permanent reason (the state is larger than the
++    // budget) is not retried on every request: the same prefix would fail again. A
++    // transient I/O error is retried on the next conversation instead: one bad write
++    // must not disable this divergence until the server restarts.
 +    if (anchor && failed_anchor_saves.count(tok_hash) != 0) {
 +        return false;
 +    }
-+    const auto fail = [&]() -> bool {
-+        if (anchor) {
++    const auto fail = [&](bool permanent) -> bool {
++        if (anchor && permanent) {
 +            failed_anchor_saves.insert(tok_hash);
 +        }
 +        return false;
@@ -536,7 +538,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
 +                const size_t entry_bytes = e.size_seq + e.size_dft + e.size_spec;
 +                if (limit_anchor_bytes > 0 && entry_bytes > limit_anchor_bytes) {
 +                    // promoting it would make enforce_limits evict this valid leaf
-+                    return fail();
++                    return fail(true);
 +                }
 +                e.anchor = true;
 +                std::string path_hdr = e.path_seq;
@@ -553,7 +555,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
 +            // the promotion may push the anchor count/bytes over their caps
 +            enforce_limits(&promoted);
 +            if (std::none_of(entries.begin(), entries.end(), [&](const auto & x) { return x.path_seq == promoted; })) {
-+                return fail();
++                return fail(true);
 +            }
 +        }
          return true;
@@ -571,7 +573,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
      const llama_token dummy_tok = 0;
  
      auto stream_write_cb = [](const void * data, size_t size, void * ud) -> bool {
-@@ -1824,6 +1994,9 @@
+@@ -1824,6 +1996,9 @@
          if (!path_dft.empty()) {
              std::filesystem::remove(path_dft, ec);
          }
@@ -581,12 +583,12 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
      };
  
      const auto t_start = std::chrono::steady_clock::now();
-@@ -1834,14 +2007,14 @@
+@@ -1834,14 +2009,14 @@
          disk_stream_writer writer(2u << 20);
          if (!writer.open(path_seq)) {
              SRV_WRN("system cache: cannot open %s\n", path_seq.c_str());
 -            return false;
-+            return fail();
++            return fail(false);
          }
          const size_t n = llama_state_seq_save_stream(ctx_tgt, id_slot, &dummy_tok, 0, stream_write_cb, &writer);
          if (n == 0 || n != writer.bytes_written() || !writer.finish()) {
@@ -594,16 +596,16 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
              remove_files();
              SRV_WRN("system cache: failed to write %s\n", path_seq.c_str());
 -            return false;
-+            return fail();
++            return fail(false);
          }
          size_tgt = n;
          hash_tgt = writer.checksum();
-@@ -1854,67 +2027,121 @@
+@@ -1854,67 +2029,121 @@
          if (!writer.open(path_dft)) {
              remove_files();
              SRV_WRN("system cache: cannot open %s\n", path_dft.c_str());
 -            return false;
-+            return fail();
++            return fail(false);
          }
          const size_t n = llama_state_seq_save_stream(ctx_dft, id_slot, &dummy_tok, 0, stream_write_cb, &writer);
          if (n == 0 || n != writer.bytes_written() || !writer.finish()) {
@@ -611,7 +613,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
              remove_files();
              SRV_WRN("system cache: failed to write %s\n", path_dft.c_str());
 -            return false;
-+            return fail();
++            return fail(false);
          }
          size_dft = n;
          hash_dft = writer.checksum();
@@ -646,7 +648,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
 -            SRV_WRN("system cache: failed to write %s\n", path_hdr.c_str());
 -            return false;
 +            SRV_WRN("system cache: failed to write %s\n", path_spec.c_str());
-+            return fail();
++            return fail(false);
          }
 +        size_spec = spec->size();
 +        hash_spec = sys_fnv1a(kSysFnvOffset, spec->data(), spec->size());
@@ -658,7 +660,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
 +        SRV_WRN("system cache: state is %.1f MiB, larger than the whole limit %.1f MiB; not caching\n",
 +                total / (1024.0 * 1024.0), limit_bytes / (1024.0 * 1024.0));
 +        remove_files();
-+        return fail();
++        return fail(true);
 +    }
 +    if (anchor && limit_anchor_bytes > 0 && total > limit_anchor_bytes) {
 +        // the anchor budget is half of the total: reject it here (the files just written
@@ -666,7 +668,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
 +        SRV_WRN("system cache: anchor is %.1f MiB, larger than the anchor budget %.1f MiB; not caching\n",
 +                total / (1024.0 * 1024.0), limit_anchor_bytes / (1024.0 * 1024.0));
 +        remove_files();
-+        return fail();
++        return fail(true);
      }
  
      server_sys_cache_entry e;
@@ -695,7 +697,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
 +    if (!sys_write_hdr(path_hdr, fp, e)) {
 +        remove_files();
 +        SRV_WRN("system cache: failed to write %s\n", path_hdr.c_str());
-+        return fail();
++        return fail(false);
 +    }
 +    std::error_code ec_time;
 +    e.last_write = std::filesystem::last_write_time(path_hdr, ec_time);
@@ -709,7 +711,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
 +    enforce_limits(&path_seq);
 +    // the eviction may still have taken it (everything else protected): do not claim a hit
 +    if (std::none_of(entries.begin(), entries.end(), [&](const auto & x) { return x.path_seq == path_seq; })) {
-+        return fail();
++        return fail(true);
 +    }
 +    failed_anchor_saves.erase(tok_hash);
  
@@ -753,7 +755,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
      auto stream_read_cb = [](void * data, size_t size, void * ud) -> bool {
          return static_cast<disk_stream_reader *>(ud)->read(data, size);
      };
-@@ -1960,17 +2187,78 @@
+@@ -1960,17 +2189,78 @@
      return true;
  }
  
@@ -841,7 +843,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
  
          std::error_code ec;
          std::filesystem::remove(it->path_seq, ec);
-@@ -1978,12 +2266,48 @@
+@@ -1978,12 +2268,48 @@
          if (!it->path_dft.empty()) {
              std::filesystem::remove(it->path_dft, ec);
          }
@@ -891,7 +893,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
              break;
          }
      }
-@@ -1994,9 +2318,9 @@
+@@ -1994,9 +2320,9 @@
      while (!entries.empty()) {
          size_t total = 0;
          for (const auto & e : entries) {
