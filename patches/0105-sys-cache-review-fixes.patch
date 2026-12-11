@@ -1,0 +1,175 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index c612441..b908057 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4775,59 +4775,6 @@ private:
+                                 n_past = 0;
+                             }
+ 
+-                            // the live slot may hold a short, unrelated prompt (a title request,
+-                            // another harness) that only shares the template header: when the
+-                            // stored system/tools prefix is longer than what the slot can reuse,
+-                            // restore it and start from there
+-                            if (sys_cache && slot.task->params.cache_prompt) {
+-                                // every stored prefix of this prompt is a valid fallback, and
+-                                // find() may skip them when the slot already covers more: mark
+-                                // the whole chain as used so eviction keeps it
+-                                sys_cache->touch(slot.task->tokens);
+-                                if (const auto * e = sys_cache->find(slot.task->tokens)) {
+-                                    if ((int32_t) e->tokens.size() > n_past) {
+-                                        bool sys_ok = false;
+-                                        try {
+-                                            sys_ok = sys_cache->load(*e, ctx_tgt, ctx_dft, slot.id);
+-                                        } catch (const std::exception & err) {
+-                                            SLT_WRN(slot, "system cache: cannot restore the prefix state: %s\n", err.what());
+-                                        } catch (...) {
+-                                            SLT_WRN(slot, "%s", "system cache: cannot restore the prefix state\n");
+-                                        }
+-                                        if (sys_ok) {
+-                                            slot.prompt.tokens    = server_tokens(e->tokens, false);
+-                                            slot.prompt.checkpoints.clear();
+-                                            n_past = (int32_t) e->tokens.size();
+-
+-                                            // the speculative pending state travels with the prefix;
+-                                            // without it the draft acceptance drops on the restore
+-                                            if (spec) {
+-                                                std::vector<uint8_t> spec_state;
+-                                                if (sys_cache->load_spec(*e, spec_state)) {
+-                                                    common_speculative_set_state(spec.get(), slot.id, spec_state);
+-                                                } else {
+-                                                    // no stored state: drop a stale deferred boundary
+-                                                    common_speculative_clear_state(spec.get(), slot.id);
+-                                                }
+-                                            }
+-
+-                                            SLT_INF(slot, "system cache: restored %d tokens of system/tools prefix\n", n_past);
+-                                        } else {
+-                                            // the snapshot was made by another build: drop the partial
+-                                            // restore and prefill from scratch, the next save replaces it
+-                                            if (auto * mem = llama_get_memory(ctx_tgt)) {
+-                                                llama_memory_seq_rm(mem, slot.id, -1, -1);
+-                                            }
+-                                            if (ctx_dft) {
+-                                                if (auto * mem = llama_get_memory(ctx_dft)) {
+-                                                    llama_memory_seq_rm(mem, slot.id, -1, -1);
+-                                                }
+-                                            }
+-                                        }
+-                                    }
+-                                }
+-                            }
+-
+                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
+ 
+                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
+@@ -4929,6 +4876,67 @@ private:
+                                     }
+                                 }
+                             }
++
++                            // the slot may hold a short, unrelated prompt (a title request, another
++                            // harness) or have reused nothing at all on a hybrid/recurrent model:
++                            // when a stored prefix is longer than what the slot could reuse, restore
++                            // it now and start from there. This must run after get_reuse(), which
++                            // would otherwise reset n_past to 0 and throw the restored state away.
++                            if (sys_cache && slot.task->params.cache_prompt) {
++                                // every stored prefix of this prompt is a valid fallback, and
++                                // find() may skip them when the slot already covers more: mark
++                                // the whole chain as used so eviction keeps it
++                                sys_cache->touch(slot.task->tokens);
++                                if (const auto * e = sys_cache->find(slot.task->tokens)) {
++                                    if ((int32_t) e->tokens.size() > n_past) {
++                                        bool sys_ok = false;
++                                        try {
++                                            sys_ok = sys_cache->load(*e, ctx_tgt, ctx_dft, slot.id);
++                                        } catch (const std::exception & err) {
++                                            SLT_WRN(slot, "system cache: cannot restore the prefix state: %s\n", err.what());
++                                        } catch (...) {
++                                            SLT_WRN(slot, "%s", "system cache: cannot restore the prefix state\n");
++                                        }
++                                        if (sys_ok) {
++                                            slot.prompt.tokens    = server_tokens(e->tokens, mctx != nullptr);
++                                            slot.prompt.checkpoints.clear();
++                                            n_past   = (int32_t) e->tokens.size();
++                                            pos_next = slot.prompt.tokens.pos_next(n_past);
++
++                                            // the speculative pending state travels with the prefix;
++                                            // without it the draft acceptance drops on the restore
++                                            if (spec) {
++                                                std::vector<uint8_t> spec_state;
++                                                if (sys_cache->load_spec(*e, spec_state)) {
++                                                    common_speculative_set_state(spec.get(), slot.id, spec_state);
++                                                } else {
++                                                    // no stored state: drop a stale deferred boundary
++                                                    common_speculative_clear_state(spec.get(), slot.id);
++                                                }
++                                            }
++
++                                            SLT_INF(slot, "system cache: restored %d tokens of system/tools prefix\n", n_past);
++                                        } else {
++                                            // the snapshot is unusable: drop it and prefill from scratch,
++                                            // leaving no partial state behind (the next save replaces it)
++                                            sys_cache->remove(*e);
++                                            if (auto * mem = llama_get_memory(ctx_tgt)) {
++                                                llama_memory_seq_rm(mem, slot.id, -1, -1);
++                                            }
++                                            if (ctx_dft) {
++                                                if (auto * mem = llama_get_memory(ctx_dft)) {
++                                                    llama_memory_seq_rm(mem, slot.id, -1, -1);
++                                                }
++                                            }
++                                            slot.prompt.tokens.clear();
++                                            slot.prompt.checkpoints.clear();
++                                            n_past   = 0;
++                                            pos_next = 0;
++                                        }
++                                    }
++                                }
++                            }
++
+                         }
+ 
+                         // [TAG_PROMPT_LOGITS]
+@@ -4950,8 +4958,10 @@ private:
+                         // differs only later (another cwd, another project memory path) then
+                         // restores everything before the divergence instead of re-prefilling it.
+                         slot.anchor_pos = -1;
+-                        if (sys_cache && slot.task->params.cache_prompt && sys_cache->limit_anchors > 0 &&
+-                                !slot.task->tokens.has_mtmd) {
++                        // a media chunk inside the prefix makes it uncacheable, but --mmproj alone
++                        // must not disable anchors: lcp_scan() stops before the first placeholder
++                        // and save()/anchor_blocked() check has_media_before().
++                        if (sys_cache && slot.task->params.cache_prompt && sys_cache->limit_anchors > 0) {
+                             constexpr size_t kAnchorMinPos  = 2048; // below this the pre-tail pays less
+                             constexpr size_t kAnchorMinGain = 1024; // must beat the current restore by this much
+                             constexpr size_t kAnchorSnap    = 256;  // snap back to a line start within this window
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 606404b..f11ae0e 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1723,8 +1723,8 @@ void server_sys_cache::scan() {
+             continue;
+         }
+         if (hdr.fp != fp) {
+-            // made for another model/context (or an old build): never restorable here
+-            discard(base);
++            // made for another model/context (or an old build): leave it for that build, a
++            // shared --sys-cache-dir must not lose one model's cache when another starts
+             continue;
+         }
+         if (hdr.n_tokens == 0 || hdr.n_tokens > (1u << 20)) {
+@@ -2124,7 +2124,13 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
+ bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+     llama_token dummy_tok = 0;
+ 
+-    // the slot is about to use this state: keep it out of eviction while it does
++    // the slot is about to use this state: keep it out of eviction while it loads. The
++    // state is in RAM when load() returns, so the guard releases it here; leaving it
++    // pinned would make the last restored entry un-evictable for the whole process.
++    struct in_use_guard {
++        std::string & path;
++        ~in_use_guard() { path.clear(); }
++    } in_use_guard_ { in_use_path };
+     in_use_path = entry.path_seq;
+ 
+     // the state loader aborts the process on a truncated/mismatched state; check the
