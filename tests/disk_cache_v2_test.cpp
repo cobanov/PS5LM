@@ -45,22 +45,24 @@
 
 namespace {
 
-// ---- Mock 2-channel ps5lm_prompt_cache_write_ex hook (overrides weak symbol) ----
+// ---- Mock 3-channel ps5lm_prompt_cache_write_ex hook (overrides weak symbol) ----
+
+constexpr int kMockHookChannels = 3;
 
 struct HookState {
     std::mutex mu;
     std::condition_variable cv;
     bool enabled = false;        // false -> returns -1 (POSIX fallback)
-    int  require_parallel = 0;   // >1 -> barrier in op=1 proving ch0 & ch1 overlap
+    int  require_parallel = 0;   // >1 -> barrier in op=1 proving channels overlap
     int  in_flight = 0;
     int  max_parallel = 0;
     bool parallel_met = false;
     int  fail_channel = -1;      // inject error on op=1 for this channel
     size_t fail_after_bytes = 0;
-    int  ch_fds[2] = { -1, -1 };
-    size_t ch_written[2] = { 0, 0 };
-    std::string ch_paths[2];
-    int calls_per_channel[2] = { 0, 0 };
+    int  ch_fds[kMockHookChannels] = { -1, -1, -1 };
+    size_t ch_written[kMockHookChannels] = { 0, 0, 0 };
+    std::string ch_paths[kMockHookChannels];
+    int calls_per_channel[kMockHookChannels] = { 0, 0, 0 };
     int op1_delay_us = 0;
     std::atomic<int> total_op1_calls{ 0 };
 };
@@ -69,7 +71,7 @@ HookState g_hook;
 
 void reset_hook(bool enabled) {
     std::lock_guard<std::mutex> lock(g_hook.mu);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMockHookChannels; ++i) {
         if (g_hook.ch_fds[i] >= 0) {
             ::close(g_hook.ch_fds[i]);
             g_hook.ch_fds[i] = -1;
@@ -159,7 +161,7 @@ void test_lazy_writer_zero_alloc_on_aligned_slabs(const TempDir & tmp) {
 }  // namespace
 
 extern "C" int ps5lm_prompt_cache_write_ex(int channel, int op, const char * path, const void * data, size_t size) {
-    if (channel < 0 || channel >= 2) {
+    if (channel < 0 || channel >= kMockHookChannels) {
         return 0;
     }
     bool enabled = false;
@@ -381,6 +383,12 @@ void test_compact_buffers_and_wc_safe_reader(const TempDir & tmp) {
     }
     assert(std::filesystem::exists(path));
     assert(!std::filesystem::exists(path + ".part"));
+
+    // 0. Default constructor sets dst_is_cached=false (WC-safe by default).
+    {
+        disk_stream_reader r_def;
+        assert(!r_def.dst_is_cached());
+    }
 
     // 1. dst_is_cached=true (host RAM .chk path): residual drain + direct-read bypass (>= 1 MiB).
     {
@@ -1092,6 +1100,174 @@ void test_async_disk_stream_writer_ring(const TempDir & tmp) {
 
     std::puts("  [ok] async_disk_stream_writer <=2 MiB transient ring, 0 B idle, error/abort & POSIX fallback");
 }
+
+void test_finish_preserves_existing_final_and_nt_copy(const TempDir & tmp) {
+    // 1. Failing finish() on both sync and async writers preserves pre-existing final_path_.
+    for (int mode = 0; mode < 2; ++mode) {
+        const std::string p = (tmp.path / (mode == 0 ? "keep_sync.seq" : "keep_async.seq")).string();
+        {
+            std::ofstream pre(p, std::ios::binary);
+            pre << "prior-good-cache";
+        }
+        reset_hook(true);
+        {
+            std::lock_guard<std::mutex> lock(g_hook.mu);
+            g_hook.fail_channel     = 0;
+            g_hook.fail_after_bytes = 128;
+        }
+        const auto garbage = make_pattern(256u << 10, 0xCAFEBABEULL + mode);
+        if (mode == 0) {
+            disk_stream_writer w(64u << 10, 0);
+            assert(w.open(p));
+            const bool w_ok = w.write(garbage.data(), garbage.size());
+            const bool f_ok = w.finish();
+            assert(!(w_ok && f_ok));
+        } else {
+            async_disk_stream_writer aw(512u << 10, 2, 0);
+            assert(aw.open(p));
+            bool w_ok = true;
+            for (size_t off = 0; w_ok && off < garbage.size(); off += (64u << 10)) {
+                w_ok = aw.write(garbage.data() + off, std::min<size_t>(64u << 10, garbage.size() - off));
+            }
+            const bool f_ok = aw.finish();
+            assert(!(w_ok && f_ok));
+        }
+        assert(!std::filesystem::exists(p + ".part"));
+        assert(std::filesystem::exists(p));
+        std::ifstream verify(p, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(verify)), std::istreambuf_iterator<char>());
+        assert(content == "prior-good-cache");
+    }
+
+    // 2. async_disk_stream_writer zero-copy acquire_write_buf/commit_write_buf + producer checksum race test.
+    {
+        reset_hook(true);
+        {
+            std::lock_guard<std::mutex> lock(g_hook.mu);
+            g_hook.op1_delay_us = 10000;
+        }
+        const auto data = make_pattern((3u << 20) + 12345, 0x4242424242ULL);
+        const std::string p = (tmp.path / "async_zerocopy.seq").string();
+        async_disk_stream_writer aw(512u << 10, 2, 2);
+        assert(aw.open(p));
+        size_t off = 0;
+        while (off < data.size()) {
+            const size_t chunk = std::min<size_t>((off % 3 == 0) ? (300u << 10) : 77777, data.size() - off);
+            size_t avail = 0;
+            void * dst = aw.acquire_write_buf(chunk, &avail);
+            if (dst && avail >= chunk) {
+                std::memcpy(dst, data.data() + off, chunk);
+                assert(aw.commit_write_buf(chunk));
+            } else {
+                assert(aw.write(data.data() + off, chunk));
+            }
+            if (off > (1u << 20) && off < (2u << 20)) {
+                const uint64_t mid = aw.checksum();
+                assert(mid == fast_hash64(data.data(), off + chunk));
+            }
+            off += chunk;
+        }
+        assert(aw.finish());
+        assert(aw.ring_capacity_bytes() == 0);
+        assert(aw.checksum() == fast_hash64(data.data(), data.size()));
+        assert(g_hook.calls_per_channel[2] > 0);
+    }
+
+    // 3. copy_to_dst AVX2 NT vs cached memcpy across alignments 0..63 and sizes 0..65537.
+    {
+        const std::vector<size_t> sizes = { 0, 1, 7, 31, 32, 63, 64, 511, 4095, 4096, 4097, 8209, 65537 };
+        for (size_t align = 0; align < 64; align += 7) {
+            for (const size_t sz : sizes) {
+                const auto src_pat = make_pattern(sz + 128, 0xA11CE500ULL + sz + align);
+                std::vector<uint8_t> dst(sz + 128, 0x5A);
+                server_disk_io_detail::copy_to_dst(
+                    dst.data() + 32 + align,
+                    src_pat.data() + (align % 19),
+                    sz,
+                    /*dst_is_cached=*/false,
+                    /*allow_nt=*/true);
+                for (size_t k = 0; k < 32 + align; ++k) {
+                    assert(dst[k] == 0x5A);
+                }
+                assert(std::memcmp(dst.data() + 32 + align, src_pat.data() + (align % 19), sz) == 0);
+                for (size_t k = 32 + align + sz; k < dst.size(); ++k) {
+                    assert(dst[k] == 0x5A);
+                }
+            }
+        }
+    }
+
+    // 4. prefetch_disk_stream_reader: 2x1M & 4x512K <= 2 MiB transient ring, 0 B after close, pipes & EISDIR.
+    {
+        reset_hook(false);
+        const size_t total = (5u << 20) + 12345;
+        const auto data = make_pattern(total, 0x7777666655554444ULL);
+        const uint64_t expected = fast_hash64(data.data(), data.size());
+        const std::string p = (tmp.path / "prefetch.seq").string();
+        {
+            disk_stream_writer w(1u << 20);
+            assert(w.open(p) && w.write(data.data(), data.size()) && w.finish());
+        }
+        for (auto cfg : std::vector<std::pair<size_t, size_t>>{ {1u << 20, 2}, {512u << 10, 4} }) {
+            prefetch_disk_stream_reader pr(cfg.first, cfg.second, /*dst_is_cached=*/false);
+            assert(pr.ring_capacity_bytes() == 0);
+            assert(pr.open(p));
+            std::vector<uint8_t> got(total);
+            size_t off = 0;
+            while (off < total) {
+                const size_t step = std::min<size_t>((off == 0) ? 13 : 262145, total - off);
+                assert(pr.read(got.data() + off, step));
+                off += step;
+                assert(pr.ring_capacity_bytes() <= (2u << 20));
+            }
+            assert(pr.at_eof());
+            assert(!pr.has_error());
+            assert(pr.bytes_read() == total);
+            assert(pr.checksum() == expected);
+            assert(got == data);
+            pr.close();
+            assert(pr.ring_capacity_bytes() == 0);
+        }
+
+        // Pipe short-read via open_fd()
+        int pfd[2] = { -1, -1 };
+        assert(::pipe(pfd) == 0);
+        const auto pdata = make_pattern((200u << 10) + 77, 0x3333ULL);
+        std::thread pw([wfd = pfd[1], &pdata]() {
+            size_t off = 0;
+            while (off < pdata.size()) {
+                const size_t n = std::min<size_t>(111, pdata.size() - off);
+                ssize_t w = ::write(wfd, pdata.data() + off, n);
+                assert(w > 0);
+                off += static_cast<size_t>(w);
+            }
+            ::close(wfd);
+        });
+        prefetch_disk_stream_reader pr_pipe(512u << 10, 2, false);
+        assert(pr_pipe.open_fd(pfd[0]));
+        std::vector<uint8_t> pgot(pdata.size());
+        assert(pr_pipe.read(pgot.data(), pgot.size()));
+        assert(pr_pipe.at_eof());
+        assert(!pr_pipe.has_error());
+        assert(pr_pipe.checksum() == fast_hash64(pdata.data(), pdata.size()));
+        assert(pgot == pdata);
+        pr_pipe.close();
+        assert(pr_pipe.ring_capacity_bytes() == 0);
+        pw.join();
+
+        // EISDIR error on directory
+        prefetch_disk_stream_reader pr_dir;
+        if (pr_dir.open(tmp.path.string())) {
+            uint8_t b = 0;
+            assert(!pr_dir.read(&b, 1));
+            assert(pr_dir.has_error());
+            pr_dir.close();
+        }
+        assert(pr_dir.ring_capacity_bytes() == 0);
+    }
+
+    std::puts("  [ok] finish preserves final_path_, zero-copy async writer, AVX2 NT copy, prefetch reader");
+}
 }  // namespace
 
 int main() {
@@ -1105,6 +1281,7 @@ int main() {
     test_deferred_unlink_queue(tmp);
     test_slab_hash_and_zero_idle_retention(tmp);
     test_async_disk_stream_writer_ring(tmp);
+    test_finish_preserves_existing_final_and_nt_copy(tmp);
     std::puts("disk_cache_v2_test: ALL PASSED");
     return 0;
 }

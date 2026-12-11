@@ -18,6 +18,11 @@ struct MockVkBufCtx {
     bool host_accessible = true;
     bool host_cached = false;
     int  host_ptr_calls = 0;
+    int  sync_host_read_calls = 0;
+    int  sync_host_read_seq = 0;
+    int  last_host_ptr_seq = 0;
+    int  last_sync_seq = 0;
+    int  event_seq = 0;
     int  get_tensor_calls = 0;
     int  get_tensor_2d_calls = 0;
     int  get_tensor_n_calls = 0;
@@ -63,11 +68,17 @@ static void mock_get_tensor_n(ggml_backend_buffer_t buffer, const ggml_tensor * 
 static void * mock_get_host_ptr(ggml_backend_buffer_t buffer, const ggml_tensor * tensor) {
     auto * ctx = static_cast<MockVkBufCtx *>(buffer->context);
     ++ctx->host_ptr_calls;
+    ctx->last_host_ptr_seq = ++ctx->event_seq;
     if (!ctx->host_accessible || !tensor->data) return nullptr;
     return tensor->data;
 }
 static bool mock_is_host_cached(ggml_backend_buffer_t buffer, const ggml_tensor *) {
     return static_cast<MockVkBufCtx *>(buffer->context)->host_cached;
+}
+static void mock_sync_host_read(ggml_backend_buffer_t buffer) {
+    auto * ctx = static_cast<MockVkBufCtx *>(buffer->context);
+    ++ctx->sync_host_read_calls;
+    ctx->last_sync_seq = ++ctx->event_seq;
 }
 
 static ggml_backend_buffer_i make_mock_buf_iface() {
@@ -80,6 +91,7 @@ static ggml_backend_buffer_i make_mock_buf_iface() {
     iface.get_tensor_n   = mock_get_tensor_n;
     iface.get_host_ptr   = mock_get_host_ptr;
     iface.is_host_cached = mock_is_host_cached;
+    iface.sync_host_read = mock_sync_host_read;
     return iface;
 }
 static const ggml_backend_buffer_i g_mock_iface = make_mock_buf_iface();
@@ -184,9 +196,10 @@ int main() {
         assert(mctx->get_tensor_calls == 0);
         assert(mctx->get_tensor_n_calls > 0 && mctx->get_tensor_n_calls <= 8);
 
-        // Cached UMA: 0 DMA calls, reads straight from host_ptr.
+        // Cached UMA: 0 DMA calls, sync_host_read is invoked before host_ptr reads.
         mctx->get_tensor_n_calls = 0;
         mctx->get_tensor_calls = 0;
+        mctx->sync_host_read_calls = 0;
         mctx->host_cached = true;
         std::vector<uint8_t> out_cached;
         {
@@ -195,6 +208,61 @@ int main() {
         }
         assert(out_cached == expected);
         assert(mctx->get_tensor_n_calls == 0 && mctx->get_tensor_calls == 0);
+        assert(mctx->sync_host_read_calls == static_cast<int>(kSlices));
+
+        // ggml_backend_tensor_host_read_sync null safety + write_tensor() sync.
+        ggml_backend_tensor_host_read_sync(nullptr);
+        ggml_tensor unbound{};
+        ggml_backend_tensor_host_read_sync(&unbound);
+        mctx->sync_host_read_calls = 0;
+        std::vector<uint8_t> out_single;
+        {
+            auto io = llama_make_io_write_stream(vec_write_cb, &out_single);
+            io->write_tensor(&tensor, 0, kSliceSz);
+        }
+        assert(out_single.size() == kSliceSz);
+        assert(std::memcmp(out_single.data(), mctx->storage.data(), kSliceSz) == 0);
+        assert(mctx->sync_host_read_calls == 1);
+
+        // 4. Zero-staging acquire_cb/commit_cb direct DMA into caller 512 KiB slot ring.
+        mctx->host_cached = false;
+        mctx->get_tensor_n_calls = 0;
+        mctx->get_tensor_calls = 0;
+        struct RingMock {
+            std::vector<uint8_t> slot;
+            std::vector<uint8_t> out;
+            int acq_calls = 0;
+            int cmt_calls = 0;
+            int fallback_writes = 0;
+        } ring;
+        ring.slot.resize(512u << 10);
+        auto acq_cb = [](size_t min_bytes, size_t * out_avail, void * ud) -> void * {
+            auto * r = static_cast<RingMock *>(ud);
+            ++r->acq_calls;
+            if (out_avail) *out_avail = r->slot.size();
+            if (min_bytes == 0 || min_bytes <= r->slot.size()) return r->slot.data();
+            return nullptr;
+        };
+        auto cmt_cb = [](size_t written, void * ud) -> bool {
+            auto * r = static_cast<RingMock *>(ud);
+            ++r->cmt_calls;
+            r->out.insert(r->out.end(), r->slot.data(), r->slot.data() + written);
+            return true;
+        };
+        auto fb_write_cb = [](const void * data, size_t size, void * ud) -> bool {
+            auto * r = static_cast<RingMock *>(ud);
+            ++r->fallback_writes;
+            const auto * p = static_cast<const uint8_t *>(data);
+            r->out.insert(r->out.end(), p, p + size);
+            return true;
+        };
+        {
+            auto io = llama_make_io_write_stream(fb_write_cb, &ring, acq_cb, cmt_cb);
+            io->write_tensor_n(tensors.data(), offsets.data(), sizes.data(), kSlices);
+        }
+        assert(ring.out == expected);
+        assert(ring.cmt_calls >= 8);
+        assert(ring.fallback_writes == 0);
         delete mctx;
     }
 

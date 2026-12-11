@@ -105,7 +105,7 @@ if [[ ${1:-} == --rpc ]]; then
     if [[ -f tests/disk_cache_v2_test.cpp && -f third_party/llama.cpp/tools/server/server-disk-io.h ]]; then
         dc_v2_darwin=()
         if [[ $(uname -s) == Darwin ]]; then
-            dc_v2_darwin=(-Wl,-U,_ps5lm_prompt_cache_write)
+            dc_v2_darwin=(-Wl,-U,_ps5lm_prompt_cache_write -Wl,-U,_ps5lm_prompt_cache_write_ex)
         fi
         "$cxx" -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I third_party/llama.cpp/tools/server \
             tests/disk_cache_v2_test.cpp "${dc_v2_darwin[@]}" -o build/fleet-tests/disk-cache-v2-test
@@ -116,7 +116,7 @@ if [[ ${1:-} == --rpc ]]; then
         [[ -f "$out/ggml/src/ggml-rpc/libggml-rpc.a" ]] && io_libs+=("$out/ggml/src/ggml-rpc/libggml-rpc.a")
         io_libs+=("$out/ggml/src/libggml-base.a")
         if [[ $(uname -s) == Darwin ]]; then
-            io_link=("${io_libs[@]}" -lpthread -ldl -lm)
+            io_link=("${io_libs[@]}" -Wl,-U,_ps5lm_rpc_cache_write -Wl,-U,_ps5lm_rpc_park_write -lpthread -ldl -lm)
         else
             io_link=(-Wl,--start-group "${io_libs[@]}" -Wl,--end-group -lpthread -ldl -lm)
         fi

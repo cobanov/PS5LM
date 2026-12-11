@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Full native cross-build and static package validation, NOT console execution.
 set -euo pipefail
+export LC_ALL=C
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 output="$root/build/native-ci"

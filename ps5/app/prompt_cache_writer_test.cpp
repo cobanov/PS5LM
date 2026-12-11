@@ -1,4 +1,4 @@
-// Host TDD test for ps5/app/prompt_cache_writer.cpp (2-channel concurrent FTP writer).
+// Host TDD test for ps5/app/prompt_cache_writer.cpp (3-channel concurrent FTP writer).
 // Build & run on host Linux:
 //   c++ -std=c++20 -O2 -Wall -Wextra -Werror -Dconnect_ftp_writer=real_connect_ftp_writer -c ps5/app/ftp_writer.cpp -o /tmp/ftp_w.o
 //   c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread ps5/app/prompt_cache_writer_test.cpp ps5/app/prompt_cache_writer.cpp /tmp/ftp_w.o -o /tmp/pcw_test
@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -124,11 +125,29 @@ public:
     }
 
 private:
+    static void tune_socket(int fd) {
+        if (fd < 0) {
+            return;
+        }
+#ifdef SO_NOSIGPIPE
+        int one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+        timeval tv{ 5, 0 };
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+
     static bool send_str(int fd, const std::string & s) {
+#ifdef MSG_NOSIGNAL
+        constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+        constexpr int kSendFlags = 0;
+#endif
         const char * p = s.data();
         size_t left = s.size();
         while (left > 0) {
-            ssize_t n = ::send(fd, p, left, MSG_NOSIGNAL);
+            ssize_t n = ::send(fd, p, left, kSendFlags);
             if (n <= 0) {
                 return false;
             }
@@ -162,6 +181,7 @@ private:
             if (cfd < 0) {
                 break;
             }
+            tune_socket(cfd);
             std::lock_guard<std::mutex> lock(clients_mu_);
             client_fds_.push_back(cfd);
             client_threads_.emplace_back([this, cfd]() { handle_client(cfd); });
@@ -213,6 +233,7 @@ private:
                 int dfd = ::accept(data_listen, nullptr, nullptr);
                 ::close(data_listen);
                 data_listen = -1;
+                tune_socket(dfd);
                 if (dfd < 0) {
                     send_str(cfd, "425 accept failed\r\n");
                     continue;
@@ -338,9 +359,9 @@ int main() {
     assert(server.start());
     g_mock_port.store(server.port());
 
-    // 1. Out-of-range channel indices and null/empty paths must fail safely with 0.
+    // 1. Out-of-range channel indices (valid: 0, 1, 2) and null/empty paths must fail safely with 0.
     assert(ps5lm_prompt_cache_write_ex(-1, 0, "/tmp/a", nullptr, 0) == 0);
-    assert(ps5lm_prompt_cache_write_ex(2, 0, "/tmp/a", nullptr, 0) == 0);
+    assert(ps5lm_prompt_cache_write_ex(3, 0, "/tmp/a", nullptr, 0) == 0);
     assert(ps5lm_prompt_cache_write_ex(99, 1, "/tmp/a", "x", 1) == 0);
     assert(ps5lm_prompt_cache_write_ex(0, 0, nullptr, nullptr, 0) == 0);
     assert(ps5lm_prompt_cache_write_ex(0, 0, "", nullptr, 0) == 0);
@@ -349,6 +370,7 @@ int main() {
     g_mock_available.store(false);
     assert(ps5lm_prompt_cache_write_ex(0, 0, "/cache/fallback.seq", nullptr, 0) == -1);
     assert(ps5lm_prompt_cache_write_ex(1, 0, "/cache/fallback.chk", nullptr, 0) == -1);
+    assert(ps5lm_prompt_cache_write_ex(2, 0, "/cache/fallback.presave", nullptr, 0) == -1);
     g_mock_available.store(true);
 
     // 3. Legacy single-channel ps5lm_prompt_cache_write forwards to channel 0 cleanly.
@@ -361,20 +383,24 @@ int main() {
         assert(server.file_bytes("/cache/legacy.seq") == payload);
     }
 
-    // 4. True 2-channel concurrency: channel 0 (.seq) and channel 1 (.chk) stream simultaneously
-    //    over two independent FtpWriter connections. Mock server enforces overlap via barrier.
+    // 4. True 3-channel concurrency: ch0 (.seq), ch1 (.chk), and ch2 (.presave) stream
+    //    simultaneously over three independent FtpWriter connections. Mock server enforces overlap.
     {
         std::string seq_data(2u << 20, '\0');
         std::string chk_data(1u << 20, '\0');
+        std::string pre_data(768u << 10, '\0');
         for (size_t i = 0; i < seq_data.size(); ++i) {
             seq_data[i] = static_cast<char>((i * 131u + 7u) & 0xFFu);
         }
         for (size_t i = 0; i < chk_data.size(); ++i) {
             chk_data[i] = static_cast<char>((i * 197u + 3u) & 0xFFu);
         }
+        for (size_t i = 0; i < pre_data.size(); ++i) {
+            pre_data[i] = static_cast<char>((i * 223u + 11u) & 0xFFu);
+        }
 
-        server.set_require_parallel(2);
-        std::atomic<bool> ok0{ false }, ok1{ false };
+        server.set_require_parallel(3);
+        std::atomic<bool> ok0{ false }, ok1{ false }, ok2{ false };
 
         std::thread t0([&]() {
             bool ok = (ps5lm_prompt_cache_write_ex(0, 0, "/cache/par.seq", nullptr, 0) == 1);
@@ -396,12 +422,24 @@ int main() {
             ok1.store(ok);
         });
 
+        std::thread t2([&]() {
+            bool ok = (ps5lm_prompt_cache_write_ex(2, 0, "/cache/par.presave", nullptr, 0) == 1);
+            for (size_t off = 0; ok && off < pre_data.size(); off += 65536) {
+                const size_t n = std::min<size_t>(65536, pre_data.size() - off);
+                ok = (ps5lm_prompt_cache_write_ex(2, 1, "/cache/par.presave", pre_data.data() + off, n) == 1);
+            }
+            ok = ok && (ps5lm_prompt_cache_write_ex(2, 2, "/cache/par.presave", nullptr, 0) == 1);
+            ok2.store(ok);
+        });
+
         t0.join();
         t1.join();
-        assert(ok0.load() && ok1.load());
-        assert(server.max_parallel() == 2);
+        t2.join();
+        assert(ok0.load() && ok1.load() && ok2.load());
+        assert(server.max_parallel() == 3);
         assert(server.file_bytes("/cache/par.seq") == seq_data);
         assert(server.file_bytes("/cache/par.chk") == chk_data);
+        assert(server.file_bytes("/cache/par.presave") == pre_data);
         server.set_require_parallel(0);
     }
 
@@ -434,9 +472,41 @@ int main() {
         assert(server.file_bytes("/cache/recovered.chk") == "recovered");
     }
 
+    // 6b. Channel contention returns -1 (POSIX fallback) after bounded 50 ms wait without
+    //     clobbering or deadlocking the owner's in-flight transfer.
+    {
+        assert(ps5lm_prompt_cache_write_ex(2, 0, "/cache/owner.seq", nullptr, 0) == 1);
+        assert(ps5lm_prompt_cache_write_ex(2, 1, "/cache/owner.seq", "head-", 5) == 1);
+
+        std::atomic<int> contender_r{ -99 };
+        std::atomic<int> contender_send_r{ -99 };
+        std::atomic<int> contender_abort_r{ -99 };
+        std::thread contender([&]() {
+            contender_r.store(ps5lm_prompt_cache_write_ex(2, 0, "/cache/contender.seq", nullptr, 0));
+            contender_send_r.store(ps5lm_prompt_cache_write_ex(2, 1, "/cache/contender.seq", "bad", 3));
+            contender_abort_r.store(ps5lm_prompt_cache_write_ex(2, 3, "/cache/contender.seq", nullptr, 0));
+        });
+        contender.join();
+        assert(contender_r.load() == -1);
+        assert(contender_send_r.load() == 0);
+        assert(contender_abort_r.load() == 0);
+
+        assert(ps5lm_prompt_cache_write_ex(2, 1, "/cache/owner.seq", "tail", 4) == 1);
+        assert(ps5lm_prompt_cache_write_ex(2, 2, "/cache/owner.seq", nullptr, 0) == 1);
+        assert(server.file_bytes("/cache/owner.seq") == "head-tail");
+        assert(!server.has_file("/cache/contender.seq"));
+
+        // Once owner finishes, the next request immediately reuses channel 2 cleanly.
+        assert(ps5lm_prompt_cache_write_ex(2, 0, "/cache/after_owner.seq", nullptr, 0) == 1);
+        assert(ps5lm_prompt_cache_write_ex(2, 1, "/cache/after_owner.seq", "ok", 2) == 1);
+        assert(ps5lm_prompt_cache_write_ex(2, 2, "/cache/after_owner.seq", nullptr, 0) == 1);
+        assert(server.file_bytes("/cache/after_owner.seq") == "ok");
+    }
+
     // Cleanly drop connections before stopping mock server.
     assert(ps5lm_prompt_cache_write_ex(0, 3, nullptr, nullptr, 0) == 1);
     assert(ps5lm_prompt_cache_write_ex(1, 3, nullptr, nullptr, 0) == 1);
+    assert(ps5lm_prompt_cache_write_ex(2, 3, nullptr, nullptr, 0) == 1);
 
     // 7. Sandbox /download0 and /mnt/sandbox paths must return -1 immediately without dialing ftpsrv.
     {

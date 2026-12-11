@@ -12,6 +12,7 @@
 #   PS5LM_PREBUILT_UI=OFF ...       omit the optional downloaded browser UI
 # CMAKE_BUILD_PARALLEL_LEVEL also bounds the native dashboard compilers.
 set -euo pipefail
+export LC_ALL=C
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 vk=${PS5_VULKAN_ROOT:-$root/.deps/src/PS5_Vulkan}

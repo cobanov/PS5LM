@@ -3,6 +3,7 @@
 # PS5LM_FLEET_GPU=metal|cuda|vulkan adds that GPU backend, so ggml-rpc-server can
 # serve this PC's GPU as a worker next to the consoles (docs/FLEET.md).
 set -euo pipefail
+export LC_ALL=C
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 llama="$root/third_party/llama.cpp"
 out="${PS5LM_FLEET_BUILD:-$root/build/fleet-host}"

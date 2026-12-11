@@ -4,6 +4,7 @@
 #   scripts/build-llama.sh                 configure and build into build/llama-ps5
 #   scripts/build-llama.sh ps5lm           build one target
 set -euo pipefail
+export LC_ALL=C
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=env.sh
