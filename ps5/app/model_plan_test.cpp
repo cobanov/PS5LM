@@ -312,6 +312,38 @@ int main(int argc, char ** argv) {
         rmdir(dir);
     }
 
+    // Disk cache spillover modes: "off" matches main, "on" always adds flags for chat models
+    // (never decision models or zero limit), "auto" triggers only when headroom < 0.75 GiB.
+    {
+        const ps5lm::Plan p_default = ps5lm::plan_model(c, budget);
+        const ps5lm::Plan p_off     = ps5lm::plan_model(c, budget, 65536, nullptr, ps5lm::kPromptUbatchAuto, "off", 4096, "/data/PS5LM/cache/prompts");
+        assert(p_off.args == p_default.args && p_off.why == p_default.why);
+        assert(std::find(p_off.args.begin(), p_off.args.end(), "--cache-disk") == p_off.args.end());
+
+        const ps5lm::Plan p_on = ps5lm::plan_model(c, budget, 65536, nullptr, ps5lm::kPromptUbatch, "on", 8192, "/data/PS5LM/cache/prompts");
+        assert(has_args(p_on, "--cache-disk", "/data/PS5LM/cache/prompts"));
+        assert(has_args(p_on, "--cache-disk-mib", "8192"));
+        assert(p_on.why.find(" + disk") != std::string::npos);
+
+        const ps5lm::Plan p_zero = ps5lm::plan_model(c, budget, 65536, nullptr, ps5lm::kPromptUbatch, "on", 0, "/data/PS5LM/cache/prompts");
+        assert(std::find(p_zero.args.begin(), p_zero.args.end(), "--cache-disk") == p_zero.args.end());
+        const ps5lm::Plan p_nodir = ps5lm::plan_model(c, budget, 65536, nullptr, ps5lm::kPromptUbatch, "on", 4096, "");
+        assert(std::find(p_nodir.args.begin(), p_nodir.args.end(), "--cache-disk") == p_nodir.args.end());
+
+        const ps5lm::Plan dp_on = ps5lm::plan_model(d, budget, 65536, nullptr, ps5lm::kPromptUbatch, "on", 4096, "/data/PS5LM/cache/prompts");
+        assert(std::find(dp_on.args.begin(), dp_on.args.end(), "--cache-disk") == dp_on.args.end());
+
+        const ps5lm::Plan p_auto_loose = ps5lm::plan_model(c, budget, 65536, nullptr, ps5lm::kPromptUbatch, "auto", 4096, "/data/PS5LM/cache/prompts");
+        assert(budget - p_auto_loose.total_gib >= 0.75);
+        assert(std::find(p_auto_loose.args.begin(), p_auto_loose.args.end(), "--cache-disk") == p_auto_loose.args.end());
+
+        const double tight_budget = p_auto_loose.total_gib + 0.30;
+        const ps5lm::Plan p_auto_tight = ps5lm::plan_model(c, tight_budget, 65536, nullptr, ps5lm::kPromptUbatch, "auto", 4096, "/data/PS5LM/cache/prompts");
+        assert(p_auto_tight.fits && (tight_budget - p_auto_tight.total_gib) < 0.75);
+        assert(has_args(p_auto_tight, "--cache-disk", "/data/PS5LM/cache/prompts"));
+        assert(has_args(p_auto_tight, "--cache-disk-mib", "4096"));
+    }
+
     if (argc < 2) {
         std::puts("model_plan_test: ok (synthetic only)");
         return 0;
