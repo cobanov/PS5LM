@@ -1,0 +1,110 @@
+diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
+index 200c65d..7fd1cba 100644
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -984,6 +984,17 @@ static void test_server_sys_cache_lru(testing & t) {
+         t.assert_equal("newest survives the byte limit", (uint64_t) 2, c.entries[0].use_seq);
+     }
+ 
++    {
++        server_sys_cache c(dir.string(), /*fp=*/1, /*limit_mib=*/0, /*limit_entries=*/0);
++        add(c, "a.seq", {1, 2},    10, 1);
++        add(c, "b.seq", {1, 2, 3}, 10, 2);
++
++        const server_tokens prompt(llama_tokens{1, 2, 3, 4}, false);
++        t.assert_true("find takes the longest prefix", c.find(prompt) == &c.entries[1]);
++        t.assert_true("find honours the caller cap",   c.find(prompt, 2) == &c.entries[0]);
++        t.assert_true("find under every prefix",       c.find(prompt, 1) == nullptr);
++    }
++
+     fs::remove_all(dir, ec);
+ }
+ 
+diff --git a/tools/server/server-chat.cpp b/tools/server/server-chat.cpp
+index fe603ce..d3418c2 100644
+--- a/tools/server/server-chat.cpp
++++ b/tools/server/server-chat.cpp
+@@ -1,6 +1,7 @@
+ #include "server-chat.h"
+ #include "server-common.h"
+ 
++#include <atomic>
+ #include <sstream>
+ 
+ json server_chat_convert_responses_tools(const json & tools) {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index b908057..7576d87 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4882,12 +4882,26 @@ private:
+                             // when a stored prefix is longer than what the slot could reuse, restore
+                             // it now and start from there. This must run after get_reuse(), which
+                             // would otherwise reset n_past to 0 and throw the restored state away.
+-                            if (sys_cache && slot.task->params.cache_prompt) {
++                            if (sys_cache && slot.task->params.cache_prompt && !slot.task->is_stateless()) {
++                                // a shared-prefix parent, a decision request and an alora
++                                // invocation each read their own boundary inside the prompt:
++                                // restoring past it skips a required position
++                                int32_t n_past_max = slot.task->n_tokens();
++                                if (slot.task->n_tokens_shared > 0) {
++                                    n_past_max = std::min(n_past_max, slot.task->n_tokens_shared);
++                                }
++                                if (n_decision_first >= 0) {
++                                    n_past_max = std::min(n_past_max, n_decision_first);
++                                }
++                                if (slot.alora_invocation_start > 0) {
++                                    n_past_max = std::min(n_past_max, slot.alora_invocation_start - 1);
++                                }
++
+                                 // every stored prefix of this prompt is a valid fallback, and
+                                 // find() may skip them when the slot already covers more: mark
+                                 // the whole chain as used so eviction keeps it
+                                 sys_cache->touch(slot.task->tokens);
+-                                if (const auto * e = sys_cache->find(slot.task->tokens)) {
++                                if (const auto * e = sys_cache->find(slot.task->tokens, (size_t) std::max<int32_t>(0, n_past_max))) {
+                                     if ((int32_t) e->tokens.size() > n_past) {
+                                         bool sys_ok = false;
+                                         try {
+@@ -4928,6 +4942,11 @@ private:
+                                                     llama_memory_seq_rm(mem, slot.id, -1, -1);
+                                                 }
+                                             }
++                                            if (spec) {
++                                                // drop the speculative pending state that a
++                                                // reused checkpoint left behind with the KV
++                                                common_speculative_clear_state(spec.get(), slot.id);
++                                            }
+                                             slot.prompt.tokens.clear();
+                                             slot.prompt.checkpoints.clear();
+                                             n_past   = 0;
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index f11ae0e..be7ad6a 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1813,10 +1813,10 @@ bool server_sys_cache::has(const llama_tokens & tokens) const {
+     return false;
+ }
+ 
+-const server_sys_cache_entry * server_sys_cache::find(const server_tokens & tokens) const {
++const server_sys_cache_entry * server_sys_cache::find(const server_tokens & tokens, size_t max_len) const {
+     const server_sys_cache_entry * best = nullptr;
+     for (const auto & e : entries) {
+-        if (e.tokens.size() >= tokens.size()) {
++        if (e.tokens.size() >= tokens.size() || e.tokens.size() > max_len) {
+             continue;
+         }
+         if (best != nullptr && e.tokens.size() <= best->tokens.size()) {
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index d8c80f5..af1fe8e 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -192,7 +192,8 @@ struct server_sys_cache {
+     bool has(const llama_tokens & tokens) const;
+ 
+     // the longest stored prefix that is a prefix of tokens, or nullptr
+-    const server_sys_cache_entry * find(const server_tokens & tokens) const;
++    // max_len limits the prefix length a caller may restore (the rest of the state is dropped)
++    const server_sys_cache_entry * find(const server_tokens & tokens, size_t max_len = (size_t) -1) const;
+ 
+     // the longest prefix shared with ANY stored entry, including the entries that
+     // continue past the divergence (find() returns none of those). 0 when nothing matches.

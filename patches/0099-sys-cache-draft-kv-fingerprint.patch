@@ -1,0 +1,15 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2060,6 +2060,12 @@
+         mix_u64((uint64_t) params_base.cache_type_k);
+         mix_u64((uint64_t) params_base.cache_type_v);
+         mix_u64(ctx_dft != nullptr ? 1 : 0);
++        if (ctx_dft != nullptr) {
++            // the draft KV cache is stored in the same state file: restoring a state
++            // made with another type aborts in state_read_data (mismatched key type)
++            mix_u64((uint64_t) params_base.speculative.draft.cache_type_k);
++            mix_u64((uint64_t) params_base.speculative.draft.cache_type_v);
++        }
+         return h;
+     }
+ 

@@ -1,0 +1,15 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5304,8 +5304,10 @@
+                     if (do_checkpoint) {
+                         const bool sys_ckpt = sys_ckpt_min_tokens > 0 && first_user_pos >= sys_ckpt_min_tokens &&
+                             n_tokens_start <= first_user_pos && n_tokens_start + n_batch >= first_user_pos;
+-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, sys_ckpt,
+-                                first_user_pos >= 0 && n_tokens_start == first_user_pos);
++                        // both pinned checkpoints are worth keeping on disk: the boundary for a
++                        // new conversation with the same system, the one before it as the fallback
++                        // when the date or the <env> block changed
++                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, sys_ckpt, sys_ckpt);
+                     }
+                 }
+ 

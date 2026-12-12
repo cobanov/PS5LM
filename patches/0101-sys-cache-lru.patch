@@ -1,0 +1,378 @@
+--- a/common/common.h
++++ b/common/common.h
+@@ -678,6 +678,7 @@
+     // optional directory that keeps the system/tools prefix state across restarts
+     std::string sys_cache_dir   = "";
+     int32_t sys_cache_mib       = 1024;  // 0 = no limit, -1 = disable, >0 = MiB budget on disk
++    int32_t sys_cache_entries   = 8;     // 0 = no limit, >0 = max prefix states kept on disk
+ 
+     // llama-connect params
+     bool        server_connect      = false;
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1743,6 +1743,13 @@
+         }
+     ).set_env("LLAMA_ARG_SYS_CACHE_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
++        {"--sys-cache-entries"}, "N",
++        string_format("set the maximum number of system prefix states kept on disk (default: %d, 0 - no limit)", params.sys_cache_entries),
++        [](common_params & params, int value) {
++            params.sys_cache_entries = value;
++        }
++    ).set_env("LLAMA_ARG_SYS_CACHE_ENTRIES").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
+         {"-kvu", "--kv-unified"},
+         {"-no-kvu", "--no-kv-unified"},
+         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1996,7 +1996,8 @@
+         // the system/tools prefix cache, independent of the prompt cache: it survives restarts
+         if (!params_base.sys_cache_dir.empty() && params_base.sys_cache_mib >= 0) {
+             sys_cache = std::make_unique<server_sys_cache>(
+-                    params_base.sys_cache_dir, sys_cache_fingerprint(), params_base.sys_cache_mib);
++                    params_base.sys_cache_dir, sys_cache_fingerprint(), params_base.sys_cache_mib,
++                    params_base.sys_cache_entries > 0 ? (size_t) params_base.sys_cache_entries : 0);
+         }
+         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+ 
+@@ -4731,6 +4732,10 @@
+                             // stored system/tools prefix is longer than what the slot can reuse,
+                             // restore it and start from there
+                             if (sys_cache && slot.task->params.cache_prompt) {
++                                // every stored prefix of this prompt is a valid fallback, and
++                                // find() may skip them when the slot already covers more: mark
++                                // the whole chain as used so eviction keeps it
++                                sys_cache->touch(slot.task->tokens);
+                                 if (const auto * e = sys_cache->find(slot.task->tokens)) {
+                                     if ((int32_t) e->tokens.size() > n_past) {
+                                         bool sys_ok = false;
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1613,13 +1613,14 @@
+ 
+ } // namespace
+ 
+-server_sys_cache::server_sys_cache(std::string dir_, uint64_t fp_, int32_t limit_mib) :
++server_sys_cache::server_sys_cache(std::string dir_, uint64_t fp_, int32_t limit_mib, size_t limit_entries) :
+     dir(std::move(dir_)), fp(fp_) {
+     if (limit_mib < 0 || dir.empty()) {
+         dir.clear();
+         return;
+     }
+     limit_bytes = limit_mib > 0 ? (size_t) limit_mib * 1024 * 1024 : 0;
++    limit_count = limit_entries;
+ 
+     std::error_code ec;
+     std::filesystem::create_directories(dir, ec);
+@@ -1629,6 +1630,7 @@
+         return;
+     }
+     scan();
++    enforce_limits();
+     SRV_INF("system cache: %zu prefix state(s) in %s for fp %s\n", entries.size(), dir.c_str(), sys_hex64(fp).c_str());
+ }
+ 
+@@ -1677,14 +1679,26 @@
+         e.size_dft = (size_t) hdr.size_dft;
+         e.hash_seq = hdr.hash_tgt;
+         e.hash_dft = hdr.hash_dft;
++        // the header is written last and is what touch() updates: its mtime is the last use
++        std::error_code ec_time;
++        e.last_write = std::filesystem::last_write_time(path, ec_time);
++        if (ec_time) {
++            e.last_write = std::filesystem::last_write_time(e.path_seq, ec_time);
++        }
++        if (ec_time) {
++            e.last_write = {};
++        }
+         entries.push_back(std::move(e));
+     }
+ 
+-    // oldest first, the limits drop from the front
++    // least recently used first; use_seq keeps the order in memory and across restarts
+     std::sort(entries.begin(), entries.end(), [](const auto & a, const auto & b) {
+-        std::error_code ec0, ec1;
+-        return std::filesystem::last_write_time(a.path_seq, ec0) < std::filesystem::last_write_time(b.path_seq, ec1);
++        return a.last_write < b.last_write;
+     });
++    for (size_t i = 0; i < entries.size(); ++i) {
++        entries[i].use_seq = i + 1;
++    }
++    next_use_seq_ = entries.size() + 1;
+ }
+ 
+ bool server_sys_cache::has(const llama_tokens & tokens) const {
+@@ -1720,11 +1734,69 @@
+     return best;
+ }
+ 
++void server_sys_cache::touch(const server_tokens & tokens) {
++    if (entries.empty() || tokens.empty()) {
++        return;
++    }
++
++    for (const auto & e : entries) {
++        next_use_seq_ = std::max(next_use_seq_, e.use_seq + 1);
++    }
++
++    for (auto & e : entries) {
++        if (e.tokens.size() > tokens.size()) {
++            continue;
++        }
++        bool match = true;
++        for (size_t i = 0; i < e.tokens.size(); ++i) {
++            if (e.tokens[i] != tokens[i]) {
++                match = false;
++                break;
++            }
++        }
++        if (!match) {
++            continue;
++        }
++
++        e.use_seq = next_use_seq_++;
++
++        // keep the on-disk order in sync: a restart starts from the header mtime.
++        // last_write_time() does not update it on the console's filesystem, so
++        // rewrite the small header instead - the write itself advances the mtime.
++        std::string path_hdr = e.path_seq;
++        if (path_hdr.size() < 4) {
++            continue;
++        }
++        path_hdr.replace(path_hdr.size() - 4, 4, ".hdr");
++
++        const sys_hdr hdr = {
++            /*.magic    =*/ kSysMagic,
++            /*.version  =*/ kSysVersion,
++            /*.fp       =*/ fp,
++            /*.tok_hash =*/ sys_hash_tokens(e.tokens),
++            /*.n_tokens =*/ (uint32_t) e.tokens.size(),
++            /*.flags    =*/ (uint32_t) (e.path_dft.empty() ? 0 : 1),
++            /*.size_tgt =*/ (uint64_t) e.size_seq,
++            /*.size_dft =*/ (uint64_t) e.size_dft,
++            /*.hash_tgt =*/ e.hash_seq,
++            /*.hash_dft =*/ e.hash_dft,
++        };
++        disk_stream_writer writer(64 * 1024);
++        if (!writer.open(path_hdr) ||
++            !writer.write(&hdr, sizeof(hdr)) ||
++            !writer.write(e.tokens.data(), e.tokens.size() * sizeof(llama_token)) ||
++            !writer.finish()) {
++            writer.abort();
++        }
++    }
++}
++
+ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+     if (dir.empty() || tokens.empty()) {
+         return false;
+     }
+     if (has(tokens)) {
++        touch(server_tokens(tokens, false));
+         return true;
+     }
+ 
+@@ -1829,6 +1901,7 @@
+     e.size_dft = size_dft;
+     e.hash_seq = hash_tgt;
+     e.hash_dft = hash_dft;
++    e.use_seq = next_use_seq_++;
+     entries.push_back(std::move(e));
+     enforce_limits();
+ 
+@@ -1888,33 +1961,43 @@
+ }
+ 
+ void server_sys_cache::enforce_limits() {
+-    while (entries.size() > limit_count) {
+-        const auto & e = entries.front();
++    const auto evict_lru = [&]() -> bool {
++        if (entries.empty()) {
++            return false;
++        }
++        auto it = std::min_element(entries.begin(), entries.end(), [](const auto & a, const auto & b) {
++            if (a.use_seq != b.use_seq) {
++                return a.use_seq < b.use_seq;
++            }
++            return a.last_write < b.last_write;
++        });
++
+         std::error_code ec;
+-        std::filesystem::remove(e.path_seq, ec);
+-        std::filesystem::remove(std::string(e.path_seq).replace(e.path_seq.size() - 4, 4, ".hdr"), ec);
+-        if (!e.path_dft.empty()) {
+-            std::filesystem::remove(e.path_dft, ec);
++        std::filesystem::remove(it->path_seq, ec);
++        std::filesystem::remove(std::string(it->path_seq).replace(it->path_seq.size() - 4, 4, ".hdr"), ec);
++        if (!it->path_dft.empty()) {
++            std::filesystem::remove(it->path_dft, ec);
++        }
++        entries.erase(it);
++        return true;
++    };
++
++    while (limit_count > 0 && entries.size() > limit_count) {
++        if (!evict_lru()) {
++            break;
+         }
+-        entries.erase(entries.begin());
+     }
+ 
+     if (limit_bytes == 0) {
+         return;
+     }
+-    size_t total = 0;
+-    for (const auto & e : entries) {
+-        total += e.size_seq + e.size_dft;
+-    }
+-    while (total > limit_bytes && !entries.empty()) {
+-        const auto & e = entries.front();
+-        total -= std::min(total, e.size_seq + e.size_dft);
+-        std::error_code ec;
+-        std::filesystem::remove(e.path_seq, ec);
+-        std::filesystem::remove(std::string(e.path_seq).replace(e.path_seq.size() - 4, 4, ".hdr"), ec);
+-        if (!e.path_dft.empty()) {
+-            std::filesystem::remove(e.path_dft, ec);
++    while (!entries.empty()) {
++        size_t total = 0;
++        for (const auto & e : entries) {
++            total += e.size_seq + e.size_dft;
++        }
++        if (total <= limit_bytes || !evict_lru()) {
++            break;
+         }
+-        entries.erase(entries.begin());
+     }
+ }
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -3,6 +3,7 @@
+ #include "server-common.h"
+ #include "server-task.h"
+ 
++#include <filesystem>
+ #include <list>
+ #include <memory>
+ #include <vector>
+@@ -172,10 +173,13 @@
+     size_t   size_dft = 0;
+     uint64_t hash_seq = 0;
+     uint64_t hash_dft = 0;
++
++    std::filesystem::file_time_type last_write {};
++    uint64_t use_seq = 0; // last use, eviction order
+ };
+ 
+ struct server_sys_cache {
+-    server_sys_cache(std::string dir, uint64_t fp, int32_t limit_mib);
++    server_sys_cache(std::string dir, uint64_t fp, int32_t limit_mib, size_t limit_entries = 8);
+ 
+     // reads the headers in dir, keeping the entries made for this model/context
+     void scan();
+@@ -186,21 +190,28 @@
+     // the longest stored prefix that is a prefix of tokens, or nullptr
+     const server_sys_cache_entry * find(const server_tokens & tokens) const;
+ 
++    // mark every entry that is a prefix of tokens as recently used (the best one
++    // and the fallbacks below it), so eviction keeps the chain a prompt can use
++    void touch(const server_tokens & tokens);
++
+     // snapshot the slot state, which covers exactly the tokens
+     bool save(const llama_tokens & tokens, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+ 
+     // restore a snapshot into the slot
+     bool load(const server_sys_cache_entry & entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+ 
++    // drop the least recently used entries until the count/byte limits fit
++    void enforce_limits();
++
+     std::string dir;
+     uint64_t    fp          = 0;
+     size_t      limit_bytes = 0; // 0 = no limit
+-    size_t      limit_count = 4;
++    size_t      limit_count = 8; // 0 = no limit
+ 
+     std::vector<server_sys_cache_entry> entries;
+ 
+   private:
+-    void enforce_limits();
++    uint64_t next_use_seq_ = 1;
+ };
+ 
+ // what the scheduler needs to know about a slot
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -10,6 +10,8 @@
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
++#include <filesystem>
++#include <initializer_list>
+ #include <regex>
+ #include <string>
+ #include <thread>
+@@ -936,6 +938,55 @@
+     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
+ }
+ 
++static void test_server_sys_cache_lru(testing & t) {
++    namespace fs = std::filesystem;
++    const fs::path dir = fs::temp_directory_path() / "ps5lm-sys-cache-lru-test";
++    std::error_code ec;
++    fs::remove_all(dir, ec);
++    fs::create_directories(dir, ec);
++
++    auto add = [&](server_sys_cache & c, const char * name, std::initializer_list<llama_token> toks, size_t size, uint64_t seq) {
++        server_sys_cache_entry e;
++        e.tokens   = llama_tokens(toks);
++        e.path_seq = (dir / name).string();
++        e.size_seq = size;
++        e.use_seq  = seq;
++        c.entries.push_back(std::move(e));
++    };
++
++    {
++        server_sys_cache c(dir.string(), /*fp=*/1, /*limit_mib=*/0, /*limit_entries=*/2);
++        add(c, "a.seq", {1, 2},    10, 1);
++        add(c, "b.seq", {1, 2, 3}, 10, 2);
++        add(c, "c.seq", {1, 9},    10, 3);
++
++        // the prompt touches only the prefixes: a and b, not the divergent c
++        c.touch(server_tokens(llama_tokens{1, 2, 3, 4}, false));
++        t.assert_true("a touched", c.entries[0].use_seq > c.entries[2].use_seq);
++        t.assert_true("b touched", c.entries[1].use_seq > c.entries[2].use_seq);
++        t.assert_true("b is newer than a", c.entries[1].use_seq > c.entries[0].use_seq);
++
++        c.enforce_limits();
++        t.assert_equal("count limit keeps two", (size_t) 2, c.entries.size());
++        bool kept_c = false;
++        for (const auto & e : c.entries) {
++            kept_c = kept_c || e.tokens == llama_tokens({1, 9});
++        }
++        t.assert_true("untouched entry evicted", !kept_c);
++    }
++
++    {
++        server_sys_cache c(dir.string(), /*fp=*/1, /*limit_mib=*/1, /*limit_entries=*/0);
++        add(c, "d.seq", {5}, 700 * 1024, 1);
++        add(c, "e.seq", {6}, 700 * 1024, 2);
++        c.enforce_limits();
++        t.assert_equal("byte limit keeps one", (size_t) 1, c.entries.size());
++        t.assert_equal("newest survives the byte limit", (uint64_t) 2, c.entries[0].use_seq);
++    }
++
++    fs::remove_all(dir, ec);
++}
++
+ int main(int argc, char ** argv) {
+     testing t;
+ 
+@@ -954,6 +1005,7 @@
+     t.test("json_helpers",  test_json_helpers);
+     t.test("lora_helpers",  test_lora_helpers);
+     t.test("server_prompt_reuse", test_server_prompt_reuse);
++    t.test("server_sys_cache_lru", test_server_sys_cache_lru);
+     t.test("server_pipe",   test_server_pipe);
+     t.test("decision_escape", test_decision_escape);
+     t.test("rerank_template", test_rerank_template);

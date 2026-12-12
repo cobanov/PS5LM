@@ -1,0 +1,1092 @@
+diff --git a/common/common.h b/common/common.h
+--- a/common/common.h
++++ b/common/common.h
+@@ -679,6 +679,7 @@
+     std::string sys_cache_dir   = "";
+     int32_t sys_cache_mib       = 1024;  // 0 = no limit, -1 = disable, >0 = MiB budget on disk
+     int32_t sys_cache_entries   = 8;     // 0 = no limit, >0 = max prefix states kept on disk
++    int32_t sys_cache_anchors   = 4;     // 0 = no learned anchors, >0 = max anchors (shared prefixes)
+ 
+     // llama-connect params
+     bool        server_connect      = false;
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1749,6 +1749,13 @@
+             params.sys_cache_entries = value;
+         }
+     ).set_env("LLAMA_ARG_SYS_CACHE_ENTRIES").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sys-cache-anchors"}, "N",
++        string_format("set the maximum number of learned shared-prefix anchors kept on disk (default: %d, 0 - disable learning)", params.sys_cache_anchors),
++        [](common_params & params, int value) {
++            params.sys_cache_anchors = value;
++        }
++    ).set_env("LLAMA_ARG_SYS_CACHE_ANCHORS").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"-kvu", "--kv-unified"},
+         {"-no-kvu", "--no-kv-unified"},
+diff --git a/common/speculative.h b/common/speculative.h
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -99,6 +99,9 @@
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+ 
++// drop any pending state for the sequence (restoring a snapshot that has none)
++void common_speculative_clear_state(common_speculative * spec, llama_seq_id seq_id);
++
+ // print statistics about the speculative decoding
+ void common_speculative_print_stats(const common_speculative * spec);
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -215,6 +215,7 @@
+     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
+     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
+     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
++    virtual void clear_state(llama_seq_id /*seq_id*/) {}
+ };
+ 
+ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -978,6 +979,13 @@
+         pending_g_last[seq_id].resize(n_embd_dec);
+         std::memcpy(pending_g_last[seq_id].data(), data.data() + sizeof(llama_pos), (size_t) n_embd_dec * sizeof(float));
+     }
++
++    void clear_state(llama_seq_id seq_id) override {
++        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++            return;
++        }
++        pending_pos_last[seq_id] = -1;
++    }
+ };
+ 
+ // DFlash: block-diffusion drafting with a draft-side KV cache injection
+@@ -2320,6 +2328,13 @@
+         }
+         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+     }
++
++    void clear_state(llama_seq_id seq_id) override {
++        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++            return;
++        }
++        std::memset(pending_h[seq_id].data(), 0, (size_t) n_embd * sizeof(float));
++    }
+ };
+ 
+ // state of self-speculation (simple implementation, not ngram-map)
+@@ -3583,6 +3598,16 @@
+     }
+ }
+ 
++void common_speculative_clear_state(common_speculative * spec, llama_seq_id seq_id) {
++    if (spec == nullptr) {
++        return;
++    }
++
++    for (auto & impl : spec->impls) {
++        impl->clear_state(seq_id);
++    }
++}
++
+ void common_speculative_print_stats(const common_speculative * spec) {
+     if (spec == nullptr) {
+         return;
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -168,18 +168,22 @@
+ 
+     std::string path_seq;
+     std::string path_dft;
++    std::string path_spec;
+ 
+-    size_t   size_seq = 0;
+-    size_t   size_dft = 0;
+-    uint64_t hash_seq = 0;
+-    uint64_t hash_dft = 0;
++    size_t   size_seq  = 0;
++    size_t   size_dft  = 0;
++    size_t   size_spec = 0;
++    uint64_t hash_seq  = 0;
++    uint64_t hash_dft  = 0;
++    uint64_t hash_spec = 0;
+ 
+     std::filesystem::file_time_type last_write {};
+-    uint64_t use_seq = 0; // last use, eviction order
++    uint64_t use_seq = 0; // last use, eviction order (0 = never used since scan)
++    bool     anchor  = false; // learned divergence prefix, shared by prompts that differ later
+ };
+ 
+ struct server_sys_cache {
+-    server_sys_cache(std::string dir, uint64_t fp, int32_t limit_mib, size_t limit_entries = 8);
++    server_sys_cache(std::string dir, uint64_t fp, int32_t limit_mib, size_t limit_entries = 8, size_t limit_anchors = 4);
+ 
+     // reads the headers in dir, keeping the entries made for this model/context
+     void scan();
+@@ -190,28 +194,52 @@
+     // the longest stored prefix that is a prefix of tokens, or nullptr
+     const server_sys_cache_entry * find(const server_tokens & tokens) const;
+ 
++    // the longest prefix shared with ANY stored entry, including the entries that
++    // continue past the divergence (find() returns none of those). 0 when nothing matches.
++    size_t lcp_scan(const server_tokens & tokens) const;
++
++    // true when a previous save of the first n tokens failed: do not try it again
++    bool anchor_blocked(const server_tokens & tokens, size_t n) const;
++
++    size_t count_anchors() const;
++
+     // mark every entry that is a prefix of tokens as recently used (the best one
+-    // and the fallbacks below it), so eviction keeps the chain a prompt can use
++    // and the fallbacks below it), so eviction keeps the chain that a prompt can
++    // actually fall back to
+     void touch(const server_tokens & tokens);
+ 
+-    // snapshot the slot state, which covers exactly the tokens
+-    bool save(const llama_tokens & tokens, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
++    // snapshot the slot state, which covers exactly the tokens; anchor marks a learned
++    // divergence prefix, kept in preference to the per-prompt leaves when space runs out.
++    // spec, when given, is the speculative/draft pending state to restore with the state
++    bool save(const llama_tokens & tokens, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
++              bool anchor = false, const std::vector<uint8_t> * spec = nullptr);
++
++    // read the speculative state stored with an entry, false when there is none
++    bool load_spec(const server_sys_cache_entry & entry, std::vector<uint8_t> & out) const;
+ 
+     // restore a snapshot into the slot
+     bool load(const server_sys_cache_entry & entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+ 
+-    // drop the least recently used entries until the count/byte limits fit
+-    void enforce_limits();
++    // drop an entry and its files (corrupt state, failed load, stale fingerprint)
++    void remove(const server_sys_cache_entry & entry);
++
++    // drop the least recently used entries until the count/byte limits fit; keep_path
++    // (when given) is the entry just saved and is evicted only as the last resort
++    void enforce_limits(const std::string * keep_path = nullptr);
+ 
+     std::string dir;
+     uint64_t    fp          = 0;
+     size_t      limit_bytes = 0; // 0 = no limit
+     size_t      limit_count = 8; // 0 = no limit
++    size_t      limit_anchors = 4; // 0 = no learned anchors
++    size_t      limit_anchor_bytes = 0; // anchors may use at most this much (half of the budget)
+ 
+     std::vector<server_sys_cache_entry> entries;
+ 
+   private:
+     uint64_t next_use_seq_ = 1;
++    std::string in_use_path; // the entry the slot is using, never evicted while it is in use
++    std::unordered_set<uint64_t> failed_anchor_saves; // tokens hashes whose save failed permanently (budget)
+ };
+ 
+ // what the scheduler needs to know about a slot
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1581,7 +1581,11 @@
+ namespace {
+ 
+ constexpr uint32_t kSysMagic   = 0x4B535953u; // "SYSK"
+-constexpr uint32_t kSysVersion = 1;
++constexpr uint32_t kSysVersion = 2;           // 2 adds the speculative state
++
++constexpr uint32_t kSysFlagDraft  = 1u; // the draft context state is present
++constexpr uint32_t kSysFlagAnchor = 2u; // a learned shared prefix, evicted after the leaves
++constexpr uint32_t kSysFlagSpec   = 4u; // the speculative pending state is present
+ 
+ struct sys_hdr {
+     uint32_t magic;
+@@ -1589,18 +1593,32 @@
+     uint64_t fp;
+     uint64_t tok_hash;
+     uint32_t n_tokens;
+-    uint32_t flags;      // 1 = the draft context state is present
++    uint32_t flags;      // kSysFlagDraft | kSysFlagAnchor | kSysFlagSpec
+     uint64_t size_tgt;
+     uint64_t size_dft;
+     uint64_t hash_tgt;
+     uint64_t hash_dft;
++    uint64_t size_spec;
++    uint64_t hash_spec;
+ };
+ 
++constexpr uint64_t kSysFnvOffset = 14695981039346656037ull;
++constexpr uint64_t kSysFnvPrime  = 1099511628211ull;
++
++uint64_t sys_fnv1a(uint64_t h, const void * data, size_t size) {
++    const uint8_t * p = static_cast<const uint8_t *>(data);
++    for (size_t i = 0; i < size; ++i) {
++        h ^= uint64_t(p[i]);
++        h *= kSysFnvPrime;
++    }
++    return h;
++}
++
+ uint64_t sys_hash_tokens(const llama_tokens & tokens) {
+-    uint64_t h = kFnv1aOffset;
++    uint64_t h = kSysFnvOffset;
+     for (const auto t : tokens) {
+         const uint32_t v = (uint32_t) t;
+-        h = fnv1a_update(h, &v, sizeof(v));
++        h = sys_fnv1a(h, &v, sizeof(v));
+     }
+     return h;
+ }
+@@ -1611,16 +1629,54 @@
+     return buf;
+ }
+ 
++// one place for the header layout: save(), touch() and the anchor promotion must agree
++bool sys_write_hdr(const std::string & path, uint64_t fp, const server_sys_cache_entry & e) {
++    const uint32_t flags = (e.path_dft.empty()  ? 0 : kSysFlagDraft) |
++                           (e.anchor            ? kSysFlagAnchor : 0) |
++                           (e.path_spec.empty() ? 0 : kSysFlagSpec);
++    const sys_hdr hdr = {
++        /*.magic    =*/ kSysMagic,
++        /*.version  =*/ kSysVersion,
++        /*.fp       =*/ fp,
++        /*.tok_hash =*/ sys_hash_tokens(e.tokens),
++        /*.n_tokens =*/ (uint32_t) e.tokens.size(),
++        /*.flags    =*/ flags,
++        /*.size_tgt =*/ (uint64_t) e.size_seq,
++        /*.size_dft =*/ (uint64_t) e.size_dft,
++        /*.hash_tgt =*/ e.hash_seq,
++        /*.hash_dft =*/ e.hash_dft,
++        /*.size_spec=*/ (uint64_t) e.size_spec,
++        /*.hash_spec=*/ e.hash_spec,
++    };
++    disk_stream_writer writer(64 * 1024);
++    if (!writer.open(path) ||
++        !writer.write(&hdr, sizeof(hdr)) ||
++        !writer.write(e.tokens.data(), e.tokens.size() * sizeof(llama_token)) ||
++        !writer.finish()) {
++        writer.abort();
++        return false;
++    }
++    return true;
++}
++
+ } // namespace
+ 
+-server_sys_cache::server_sys_cache(std::string dir_, uint64_t fp_, int32_t limit_mib, size_t limit_entries) :
++server_sys_cache::server_sys_cache(std::string dir_, uint64_t fp_, int32_t limit_mib, size_t limit_entries, size_t limit_anchors_) :
+     dir(std::move(dir_)), fp(fp_) {
+     if (limit_mib < 0 || dir.empty()) {
+         dir.clear();
+         return;
+     }
+-    limit_bytes = limit_mib > 0 ? (size_t) limit_mib * 1024 * 1024 : 0;
+-    limit_count = limit_entries;
++    limit_bytes   = limit_mib > 0 ? (size_t) limit_mib * 1024 * 1024 : 0;
++    limit_count   = limit_entries;
++    limit_anchors = limit_anchors_;
++    if (limit_count > 0 && limit_anchors > limit_count / 2) {
++        // leaves are worth more per hit than the shared anchors; keep at most half
++        limit_anchors = limit_count < 2 ? 0 : limit_count / 2;
++        SRV_WRN("system cache: --sys-cache-anchors capped to %zu, half of --sys-cache-entries (%zu)\n",
++                limit_anchors, limit_count);
++    }
++    limit_anchor_bytes = limit_bytes > 0 ? limit_bytes / 2 : 0;
+ 
+     std::error_code ec;
+     std::filesystem::create_directories(dir, ec);
+@@ -1630,12 +1686,22 @@
+         return;
+     }
+     scan();
++    // a lower limit or a smaller cache directory than last run is enforced now,
++    // not only at the next save
+     enforce_limits();
+     SRV_INF("system cache: %zu prefix state(s) in %s for fp %s\n", entries.size(), dir.c_str(), sys_hex64(fp).c_str());
+ }
+ 
+ void server_sys_cache::scan() {
+     std::error_code ec;
++    const auto discard = [](const std::string & base) {
++        std::error_code e;
++        std::filesystem::remove(base + ".hdr", e);
++        std::filesystem::remove(base + ".seq", e);
++        std::filesystem::remove(base + ".dft.seq", e);
++        std::filesystem::remove(base + ".spec", e);
++    };
++
+     for (const auto & it : std::filesystem::directory_iterator(dir, ec)) {
+         if (ec) {
+             break;
+@@ -1644,43 +1710,79 @@
+         if (path.size() < 5 || path.compare(path.size() - 4, 4, ".hdr") != 0) {
+             continue;
+         }
++        const std::string base = path.substr(0, path.size() - 4);
+ 
+         sys_hdr hdr {};
+         disk_stream_reader reader(64 * 1024);
+         if (!reader.open(path) || !reader.read(&hdr, sizeof(hdr))) {
++            discard(base);
+             continue;
+         }
+         if (hdr.magic != kSysMagic || hdr.version != kSysVersion) {
++            discard(base);
+             continue;
+         }
+         if (hdr.fp != fp) {
+-            // made for another model or context, it can never be restored here
++            // made for another model/context (or an old build): never restorable here
++            discard(base);
+             continue;
+         }
+         if (hdr.n_tokens == 0 || hdr.n_tokens > (1u << 20)) {
++            discard(base);
+             continue;
+         }
+ 
+         llama_tokens tokens(hdr.n_tokens);
+         if (!reader.read(tokens.data(), tokens.size() * sizeof(llama_token))) {
++            discard(base);
+             continue;
+         }
+         if (sys_hash_tokens(tokens) != hdr.tok_hash) {
+-            SRV_WRN("system cache: %s has a bad token hash, ignoring\n", path.c_str());
++            SRV_WRN("system cache: %s has a bad token hash, removing\n", path.c_str());
++            discard(base);
+             continue;
+         }
+ 
+-        const std::string base = path.substr(0, path.size() - 4);
++        // a header with a missing/truncated state is not an entry: the state loader
++        // asserts on a size mismatch, it does not return an error
++        std::error_code ec_seq, ec_dft, ec_time;
++        const auto size_seq = std::filesystem::file_size(base + ".seq", ec_seq);
++        if (ec_seq || size_seq != (uintmax_t) hdr.size_tgt) {
++            SRV_WRN("system cache: %s has no complete .seq, removing\n", path.c_str());
++            discard(base);
++            continue;
++        }
++        if ((hdr.flags & 1) != 0) {
++            const auto size_dft = std::filesystem::file_size(base + ".dft.seq", ec_dft);
++            if (ec_dft || size_dft != (uintmax_t) hdr.size_dft) {
++                SRV_WRN("system cache: %s has no complete .dft.seq, removing\n", path.c_str());
++                discard(base);
++                continue;
++            }
++        }
++
+         server_sys_cache_entry e;
+         e.tokens   = std::move(tokens);
+         e.path_seq = base + ".seq";
+-        e.path_dft = (hdr.flags & 1) ? base + ".dft.seq" : std::string();
++        e.path_dft = (hdr.flags & kSysFlagDraft) ? base + ".dft.seq" : std::string();
+         e.size_seq = (size_t) hdr.size_tgt;
+         e.size_dft = (size_t) hdr.size_dft;
+         e.hash_seq = hdr.hash_tgt;
+         e.hash_dft = hdr.hash_dft;
++        e.anchor   = (hdr.flags & kSysFlagAnchor) != 0;
++        if ((hdr.flags & kSysFlagSpec) != 0) {
++            std::error_code ec_spec;
++            const auto size_spec = std::filesystem::file_size(base + ".spec", ec_spec);
++            if (ec_spec || size_spec != (uintmax_t) hdr.size_spec) {
++                SRV_WRN("system cache: %s has no complete .spec, removing\n", path.c_str());
++                discard(base);
++                continue;
++            }
++            e.path_spec = base + ".spec";
++            e.size_spec = (size_t) hdr.size_spec;
++            e.hash_spec = hdr.hash_spec;
++        }
+         // the header is written last and is what touch() updates: its mtime is the last use
+-        std::error_code ec_time;
+         e.last_write = std::filesystem::last_write_time(path, ec_time);
+         if (ec_time) {
+             e.last_write = std::filesystem::last_write_time(e.path_seq, ec_time);
+@@ -1714,7 +1816,7 @@
+ const server_sys_cache_entry * server_sys_cache::find(const server_tokens & tokens) const {
+     const server_sys_cache_entry * best = nullptr;
+     for (const auto & e : entries) {
+-        if (e.tokens.size() > tokens.size()) {
++        if (e.tokens.size() >= tokens.size()) {
+             continue;
+         }
+         if (best != nullptr && e.tokens.size() <= best->tokens.size()) {
+@@ -1734,15 +1836,52 @@
+     return best;
+ }
+ 
++size_t server_sys_cache::lcp_scan(const server_tokens & tokens) const {
++    size_t best = 0;
++    for (const auto & e : entries) {
++        const size_t n = std::min(e.tokens.size(), tokens.size());
++        size_t i = 0;
++        while (i < n && e.tokens[i] == tokens[i]) {
++            ++i;
++        }
++        if (i == n && n == e.tokens.size()) {
++            // the entry is a prefix of the prompt, not a divergence: find() restores it,
++            // and learning at its end would only duplicate it
++            continue;
++        }
++        best = std::max(best, i);
++    }
++    return best;
++}
++
++bool server_sys_cache::anchor_blocked(const server_tokens & tokens, size_t n) const {
++    const llama_tokens & all = tokens.get_tokens();
++    n = std::min(n, all.size());
++    // the failed save stored the prefix [0, n), not the whole prompt
++    const llama_tokens prefix(all.begin(), all.begin() + n);
++    return failed_anchor_saves.count(sys_hash_tokens(prefix)) != 0;
++}
++
++size_t server_sys_cache::count_anchors() const {
++    size_t n = 0;
++    for (const auto & e : entries) {
++        n += e.anchor ? 1 : 0;
++    }
++    return n;
++}
++
+ void server_sys_cache::touch(const server_tokens & tokens) {
+     if (entries.empty() || tokens.empty()) {
+         return;
+     }
+ 
++    // entries restored by scan() already have a sequence; keep the counter ahead
++    // of them even if a test or a future restore path populated the vector directly
+     for (const auto & e : entries) {
+         next_use_seq_ = std::max(next_use_seq_, e.use_seq + 1);
+     }
+ 
++    const auto now = std::filesystem::file_time_type::clock::now();
+     for (auto & e : entries) {
+         if (e.tokens.size() > tokens.size()) {
+             continue;
+@@ -1759,6 +1898,7 @@
+         }
+ 
+         e.use_seq = next_use_seq_++;
++        e.last_write = now;
+ 
+         // keep the on-disk order in sync: a restart starts from the header mtime.
+         // last_write_time() does not update it on the console's filesystem, so
+@@ -1768,42 +1908,74 @@
+             continue;
+         }
+         path_hdr.replace(path_hdr.size() - 4, 4, ".hdr");
+-
+-        const sys_hdr hdr = {
+-            /*.magic    =*/ kSysMagic,
+-            /*.version  =*/ kSysVersion,
+-            /*.fp       =*/ fp,
+-            /*.tok_hash =*/ sys_hash_tokens(e.tokens),
+-            /*.n_tokens =*/ (uint32_t) e.tokens.size(),
+-            /*.flags    =*/ (uint32_t) (e.path_dft.empty() ? 0 : 1),
+-            /*.size_tgt =*/ (uint64_t) e.size_seq,
+-            /*.size_dft =*/ (uint64_t) e.size_dft,
+-            /*.hash_tgt =*/ e.hash_seq,
+-            /*.hash_dft =*/ e.hash_dft,
+-        };
+-        disk_stream_writer writer(64 * 1024);
+-        if (!writer.open(path_hdr) ||
+-            !writer.write(&hdr, sizeof(hdr)) ||
+-            !writer.write(e.tokens.data(), e.tokens.size() * sizeof(llama_token)) ||
+-            !writer.finish()) {
+-            writer.abort();
+-        }
++        sys_write_hdr(path_hdr, fp, e);
+     }
+ }
+ 
+-bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
++bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
++                            bool anchor, const std::vector<uint8_t> * spec) {
+     if (dir.empty() || tokens.empty()) {
+         return false;
+     }
++
++    const uint64_t tok_hash = sys_hash_tokens(tokens);
++
++    // a save that already failed for a permanent reason (the state is larger than the
++    // budget) is not retried on every request: the same prefix would fail again. A
++    // transient I/O error is retried on the next conversation instead: one bad write
++    // must not disable this divergence until the server restarts.
++    if (anchor && failed_anchor_saves.count(tok_hash) != 0) {
++        return false;
++    }
++    const auto fail = [&](bool permanent) -> bool {
++        if (anchor && permanent) {
++            failed_anchor_saves.insert(tok_hash);
++        }
++        return false;
++    };
++
+     if (has(tokens)) {
++        // an entry with exactly these tokens already exists: promote a leaf to an anchor
++        std::string promoted;
++        if (anchor) {
++            for (auto & e : entries) {
++                if (e.anchor || e.tokens.size() != tokens.size()) {
++                    continue;
++                }
++                if (std::memcmp(e.tokens.data(), tokens.data(), tokens.size() * sizeof(llama_token)) != 0) {
++                    continue;
++                }
++                const size_t entry_bytes = e.size_seq + e.size_dft + e.size_spec;
++                if (limit_anchor_bytes > 0 && entry_bytes > limit_anchor_bytes) {
++                    // promoting it would make enforce_limits evict this valid leaf
++                    return fail(true);
++                }
++                e.anchor = true;
++                std::string path_hdr = e.path_seq;
++                if (path_hdr.size() >= 4) {
++                    path_hdr.replace(path_hdr.size() - 4, 4, ".hdr");
++                    sys_write_hdr(path_hdr, fp, e);
++                }
++                promoted = e.path_seq;
++                break;
++            }
++        }
+         touch(server_tokens(tokens, false));
++        if (!promoted.empty()) {
++            // the promotion may push the anchor count/bytes over their caps
++            enforce_limits(&promoted);
++            if (std::none_of(entries.begin(), entries.end(), [&](const auto & x) { return x.path_seq == promoted; })) {
++                return fail(true);
++            }
++        }
+         return true;
+     }
+ 
+-    const std::string base = (std::filesystem::path(dir) / ("sys_" + sys_hex64(fp) + "_" + sys_hex64(sys_hash_tokens(tokens)))).string();
+-    const std::string path_seq = base + ".seq";
+-    const std::string path_dft = ctx_dft ? base + ".dft.seq" : std::string();
+-    const std::string path_hdr = base + ".hdr";
++    const std::string base = (std::filesystem::path(dir) / ("sys_" + sys_hex64(fp) + "_" + sys_hex64(tok_hash))).string();
++    const std::string path_seq  = base + ".seq";
++    const std::string path_dft  = ctx_dft ? base + ".dft.seq" : std::string();
++    const std::string path_spec = (spec != nullptr && !spec->empty()) ? base + ".spec" : std::string();
++    const std::string path_hdr  = base + ".hdr";
+     const llama_token dummy_tok = 0;
+ 
+     auto stream_write_cb = [](const void * data, size_t size, void * ud) -> bool {
+@@ -1824,6 +1996,9 @@
+         if (!path_dft.empty()) {
+             std::filesystem::remove(path_dft, ec);
+         }
++        if (!path_spec.empty()) {
++            std::filesystem::remove(path_spec, ec);
++        }
+     };
+ 
+     const auto t_start = std::chrono::steady_clock::now();
+@@ -1834,14 +2009,14 @@
+         disk_stream_writer writer(2u << 20);
+         if (!writer.open(path_seq)) {
+             SRV_WRN("system cache: cannot open %s\n", path_seq.c_str());
+-            return false;
++            return fail(false);
+         }
+         const size_t n = llama_state_seq_save_stream(ctx_tgt, id_slot, &dummy_tok, 0, stream_write_cb, &writer);
+         if (n == 0 || n != writer.bytes_written() || !writer.finish()) {
+             writer.abort();
+             remove_files();
+             SRV_WRN("system cache: failed to write %s\n", path_seq.c_str());
+-            return false;
++            return fail(false);
+         }
+         size_tgt = n;
+         hash_tgt = writer.checksum();
+@@ -1854,67 +2029,121 @@
+         if (!writer.open(path_dft)) {
+             remove_files();
+             SRV_WRN("system cache: cannot open %s\n", path_dft.c_str());
+-            return false;
++            return fail(false);
+         }
+         const size_t n = llama_state_seq_save_stream(ctx_dft, id_slot, &dummy_tok, 0, stream_write_cb, &writer);
+         if (n == 0 || n != writer.bytes_written() || !writer.finish()) {
+             writer.abort();
+             remove_files();
+             SRV_WRN("system cache: failed to write %s\n", path_dft.c_str());
+-            return false;
++            return fail(false);
+         }
+         size_dft = n;
+         hash_dft = writer.checksum();
+     }
+ 
+-    const sys_hdr hdr = {
+-        /*.magic    =*/ kSysMagic,
+-        /*.version  =*/ kSysVersion,
+-        /*.fp       =*/ fp,
+-        /*.tok_hash =*/ sys_hash_tokens(tokens),
+-        /*.n_tokens =*/ (uint32_t) tokens.size(),
+-        /*.flags    =*/ (uint32_t) (ctx_dft ? 1 : 0),
+-        /*.size_tgt =*/ size_tgt,
+-        /*.size_dft =*/ size_dft,
+-        /*.hash_tgt =*/ hash_tgt,
+-        /*.hash_dft =*/ hash_dft,
+-    };
+-    {
+-        // the header goes last: a half-written state never looks complete
++    size_t   size_spec = 0;
++    uint64_t hash_spec = 0;
++    if (!path_spec.empty()) {
+         disk_stream_writer writer(64 * 1024);
+-        if (!writer.open(path_hdr) ||
+-            !writer.write(&hdr, sizeof(hdr)) ||
+-            !writer.write(tokens.data(), tokens.size() * sizeof(llama_token)) ||
++        if (!writer.open(path_spec) ||
++            !writer.write(spec->data(), spec->size()) ||
+             !writer.finish()) {
+             writer.abort();
+             remove_files();
+-            SRV_WRN("system cache: failed to write %s\n", path_hdr.c_str());
+-            return false;
++            SRV_WRN("system cache: failed to write %s\n", path_spec.c_str());
++            return fail(false);
+         }
++        size_spec = spec->size();
++        hash_spec = sys_fnv1a(kSysFnvOffset, spec->data(), spec->size());
++    }
++
++    const size_t total = size_tgt + size_dft + size_spec;
++    if (limit_bytes > 0 && total > limit_bytes) {
++        // writing then letting enforce_limits delete it would return true with no cache
++        SRV_WRN("system cache: state is %.1f MiB, larger than the whole limit %.1f MiB; not caching\n",
++                total / (1024.0 * 1024.0), limit_bytes / (1024.0 * 1024.0));
++        remove_files();
++        return fail(true);
++    }
++    if (anchor && limit_anchor_bytes > 0 && total > limit_anchor_bytes) {
++        // the anchor budget is half of the total: reject it here (the files just written
++        // are removed below) so it is not saved and evicted on every request
++        SRV_WRN("system cache: anchor is %.1f MiB, larger than the anchor budget %.1f MiB; not caching\n",
++                total / (1024.0 * 1024.0), limit_anchor_bytes / (1024.0 * 1024.0));
++        remove_files();
++        return fail(true);
+     }
+ 
+     server_sys_cache_entry e;
+-    e.tokens   = tokens;
+-    e.path_seq = path_seq;
+-    e.path_dft = path_dft;
+-    e.size_seq = size_tgt;
+-    e.size_dft = size_dft;
+-    e.hash_seq = hash_tgt;
+-    e.hash_dft = hash_dft;
+-    e.use_seq = next_use_seq_++;
++    e.tokens    = tokens;
++    e.path_seq  = path_seq;
++    e.path_dft  = path_dft;
++    e.path_spec = path_spec;
++    e.size_seq  = size_tgt;
++    e.size_dft  = size_dft;
++    e.size_spec = size_spec;
++    e.hash_seq  = hash_tgt;
++    e.hash_dft  = hash_dft;
++    e.hash_spec = hash_spec;
++    e.anchor    = anchor;
++    e.use_seq   = next_use_seq_++;
++
++    // the header goes last: a half-written state never looks complete
++    if (!sys_write_hdr(path_hdr, fp, e)) {
++        remove_files();
++        SRV_WRN("system cache: failed to write %s\n", path_hdr.c_str());
++        return fail(false);
++    }
++    std::error_code ec_time;
++    e.last_write = std::filesystem::last_write_time(path_hdr, ec_time);
++    if (ec_time) {
++        e.last_write = {};
++    }
+     entries.push_back(std::move(e));
+-    enforce_limits();
++    // never evict the state just written: with a tight budget the only leaf left may be
++    // this one, and returning true with nothing cached is worse than keeping it
++    enforce_limits(&path_seq);
++    // the eviction may still have taken it (everything else protected): do not claim a hit
++    if (std::none_of(entries.begin(), entries.end(), [&](const auto & x) { return x.path_seq == path_seq; })) {
++        return fail(true);
++    }
++    failed_anchor_saves.erase(tok_hash);
+ 
+     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+-    SRV_INF("system cache: saved %zu tokens (%.1f MiB) in %.2f s (%.0f MB/s)\n",
+-            tokens.size(), (size_tgt + size_dft) / (1024.0 * 1024.0), s,
+-            s > 0 ? (size_tgt + size_dft) / 1e6 / s : 0.0);
++    SRV_INF("system cache: saved %s%zu tokens (%.1f MiB, spec %.1f KiB) in %.2f s (%.0f MB/s)\n",
++            anchor ? "anchor " : "", tokens.size(),
++            (size_tgt + size_dft + size_spec) / (1024.0 * 1024.0), size_spec / 1024.0, s,
++            s > 0 ? (size_tgt + size_dft + size_spec) / 1e6 / s : 0.0);
+     return true;
+ }
+ 
+ bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+     llama_token dummy_tok = 0;
+ 
++    // the slot is about to use this state: keep it out of eviction while it does
++    in_use_path = entry.path_seq;
++
++    // the state loader aborts the process on a truncated/mismatched state; check the
++    // files first and drop the entry instead of calling it with bad input
++    std::error_code ec_seq, ec_dft;
++    const auto size_seq = std::filesystem::file_size(entry.path_seq, ec_seq);
++    if (ec_seq || size_seq != entry.size_seq) {
++        // the caller drops the entry: removing it here too would remove whatever entry
++        // erased into its place (load is called with a reference into entries)
++        SRV_WRN("system cache: %s is missing/truncated (%ju != %zu)\n",
++                entry.path_seq.c_str(), (uintmax_t) size_seq, entry.size_seq);
++        return false;
++    }
++    if (!entry.path_dft.empty()) {
++        const auto size_dft = std::filesystem::file_size(entry.path_dft, ec_dft);
++        if (ec_dft || size_dft != entry.size_dft) {
++            SRV_WRN("system cache: %s is missing/truncated (%ju != %zu)\n",
++                    entry.path_dft.c_str(), (uintmax_t) size_dft, entry.size_dft);
++            return false;
++        }
++    }
++
+     auto stream_read_cb = [](void * data, size_t size, void * ud) -> bool {
+         return static_cast<disk_stream_reader *>(ud)->read(data, size);
+     };
+@@ -1960,17 +2189,78 @@
+     return true;
+ }
+ 
+-void server_sys_cache::enforce_limits() {
+-    const auto evict_lru = [&]() -> bool {
+-        if (entries.empty()) {
++bool server_sys_cache::load_spec(const server_sys_cache_entry & entry, std::vector<uint8_t> & out) const {
++    out.clear();
++    if (entry.path_spec.empty() || entry.size_spec == 0) {
++        return false;
++    }
++    disk_stream_reader reader(64 * 1024);
++    if (!reader.open(entry.path_spec)) {
++        return false;
++    }
++    out.resize(entry.size_spec);
++    if (!reader.read(out.data(), out.size())) {
++        out.clear();
++        return false;
++    }
++    if (sys_fnv1a(kSysFnvOffset, out.data(), out.size()) != entry.hash_spec) {
++        SRV_WRN("system cache: %s has a bad checksum\n", entry.path_spec.c_str());
++        out.clear();
++        return false;
++    }
++    return true;
++}
++void server_sys_cache::remove(const server_sys_cache_entry & entry) {
++    // entry may live in entries: copy what we need before erase() moves it
++    const std::string path_seq  = entry.path_seq;
++    const std::string path_dft  = entry.path_dft;
++    const std::string path_spec = entry.path_spec;
++
++    std::error_code ec;
++    std::filesystem::remove(path_seq, ec);
++    if (!path_dft.empty()) {
++        std::filesystem::remove(path_dft, ec);
++    }
++    if (!path_spec.empty()) {
++        std::filesystem::remove(path_spec, ec);
++    }
++    std::string path_hdr = path_seq;
++    if (path_hdr.size() >= 4) {
++        path_hdr.replace(path_hdr.size() - 4, 4, ".hdr");
++        std::filesystem::remove(path_hdr, ec);
++    }
++    entries.erase(std::remove_if(entries.begin(), entries.end(),
++            [&](const auto & e) { return e.path_seq == path_seq; }), entries.end());
++    if (in_use_path == path_seq) {
++        in_use_path.clear();
++    }
++}
++
++void server_sys_cache::enforce_limits(const std::string * keep_path) {
++    // an anchor is shared by every prompt that diverges after it, a leaf belongs to one
++    // prompt: evict a leaf first and keep the anchors while any leaf is left; the entry
++    // just saved (keep_path) is evicted only when nothing else is left
++    const auto evict = [&](bool want_anchor, bool allow_keep) -> bool {
++        auto it = entries.end();
++        for (auto i = entries.begin(); i != entries.end(); ++i) {
++            if (i->anchor != want_anchor) {
++                continue;
++            }
++            if (!allow_keep && keep_path != nullptr && i->path_seq == *keep_path) {
++                continue;
++            }
++            if (!in_use_path.empty() && i->path_seq == in_use_path) {
++                // the slot is still using this state: never evict it under our feet
++                continue;
++            }
++            if (it == entries.end() || i->use_seq < it->use_seq ||
++                    (i->use_seq == it->use_seq && i->last_write < it->last_write)) {
++                it = i;
++            }
++        }
++        if (it == entries.end()) {
+             return false;
+         }
+-        auto it = std::min_element(entries.begin(), entries.end(), [](const auto & a, const auto & b) {
+-            if (a.use_seq != b.use_seq) {
+-                return a.use_seq < b.use_seq;
+-            }
+-            return a.last_write < b.last_write;
+-        });
+ 
+         std::error_code ec;
+         std::filesystem::remove(it->path_seq, ec);
+@@ -1978,12 +2268,48 @@
+         if (!it->path_dft.empty()) {
+             std::filesystem::remove(it->path_dft, ec);
+         }
++        if (!it->path_spec.empty()) {
++            std::filesystem::remove(it->path_spec, ec);
++        }
+         entries.erase(it);
+         return true;
+     };
++    const auto evict_any = [&]() -> bool {
++        return evict(/*want_anchor=*/false, /*allow_keep=*/false) ||
++               evict(/*want_anchor=*/true,  /*allow_keep=*/false) ||
++               evict(/*want_anchor=*/false, /*allow_keep=*/true)  ||
++               evict(/*want_anchor=*/true,  /*allow_keep=*/true);
++    };
++
++    // the anchor budget: only the learned shared prefixes, the LRU one goes first
++    while (limit_anchors > 0 && count_anchors() > limit_anchors) {
++        if (!evict(/*want_anchor=*/true, /*allow_keep=*/false) &&
++            !evict(/*want_anchor=*/true, /*allow_keep=*/true)) {
++            break;
++        }
++    }
++
++    // anchors may use at most half of the byte budget, so the leaves always have room
++    if (limit_anchor_bytes > 0) {
++        while (true) {
++            size_t anchor_bytes = 0;
++            for (const auto & e : entries) {
++                if (e.anchor) {
++                    anchor_bytes += e.size_seq + e.size_dft + e.size_spec;
++                }
++            }
++            if (anchor_bytes <= limit_anchor_bytes) {
++                break;
++            }
++            if (!evict(/*want_anchor=*/true, /*allow_keep=*/false) &&
++                !evict(/*want_anchor=*/true, /*allow_keep=*/true)) {
++                break;
++            }
++        }
++    }
+ 
+     while (limit_count > 0 && entries.size() > limit_count) {
+-        if (!evict_lru()) {
++        if (!evict_any()) {
+             break;
+         }
+     }
+@@ -1994,9 +2320,9 @@
+     while (!entries.empty()) {
+         size_t total = 0;
+         for (const auto & e : entries) {
+-            total += e.size_seq + e.size_dft;
++            total += e.size_seq + e.size_dft + e.size_spec;
+         }
+-        if (total <= limit_bytes || !evict_lru()) {
++        if (total <= limit_bytes || !evict_any()) {
+             break;
+         }
+     }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -599,6 +599,9 @@
+     int32_t n_keep  = 0;
+     int32_t i_batch = -1;
+ 
++    // PS5LM: where to snapshot a learned system-prefix anchor, -1 when this prompt learns none
++    int32_t anchor_pos = -1;
++
+     // effective generation limit for the current task, -1 means unlimited
+     int32_t n_predict_max = -1;
+ 
+@@ -1997,7 +2000,8 @@
+         if (!params_base.sys_cache_dir.empty() && params_base.sys_cache_mib >= 0) {
+             sys_cache = std::make_unique<server_sys_cache>(
+                     params_base.sys_cache_dir, sys_cache_fingerprint(), params_base.sys_cache_mib,
+-                    params_base.sys_cache_entries > 0 ? (size_t) params_base.sys_cache_entries : 0);
++                    params_base.sys_cache_entries > 0 ? (size_t) params_base.sys_cache_entries : 0,
++                    params_base.sys_cache_anchors > 0 ? (size_t) params_base.sys_cache_anchors : 0);
+         }
+         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+ 
+@@ -2060,6 +2064,13 @@
+         mix_u64((uint64_t) llama_n_ctx(ctx_tgt));
+         mix_u64((uint64_t) params_base.cache_type_k);
+         mix_u64((uint64_t) params_base.cache_type_v);
++        // the speculative pending state is stored with the entry: another mode's blob
++        // must not be restored into it
++        mix_u64((uint64_t) params_base.speculative.types.size());
++        for (const auto t : params_base.speculative.types) {
++            mix_u64((uint64_t) t);
++        }
++
+         mix_u64(ctx_dft != nullptr ? 1 : 0);
+         if (ctx_dft != nullptr) {
+             // the draft KV cache is stored in the same state file: restoring a state
+@@ -3148,6 +3159,32 @@
+         return true;
+     }
+ 
++    // the speculative pending state belongs with the snapshot: without it a restore starts
++    // with a stale (or missing) deferred boundary and the draft acceptance drops
++    std::vector<uint8_t> sys_spec_state(int32_t id_slot) const {
++        std::vector<uint8_t> data;
++        if (spec) {
++            common_speculative_get_state(spec.get(), id_slot, data);
++        }
++        return data;
++    }
++
++    // PS5LM: a learned anchor is a prefix shared by prompts that diverge later. It only
++    // lives on disk; keeping it in RAM would cost a pinned checkpoint per prompt.
++    void save_sys_anchor(server_slot & slot, const int64_t n_tokens_cur) {
++        if (!sys_cache) {
++            return;
++        }
++        const auto & all = slot.prompt.tokens.get_tokens();
++        const size_t n = (size_t) std::min<int64_t>((int64_t) all.size(), (int64_t) (slot.prompt.n_tokens() - n_tokens_cur));
++        if (n == 0) {
++            return;
++        }
++        const llama_tokens prefix(all.begin(), all.begin() + n);
++        const auto spec_state = sys_spec_state(slot.id);
++        sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id, /*anchor=*/true, spec_state.empty() ? nullptr : &spec_state);
++    }
++
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false, bool sys_boundary = false) {
+         const int id_task = slot.task->id;
+@@ -3226,11 +3263,15 @@
+ 
+         // the state here covers exactly [0, n_tokens_start): keep it on disk so a restart
+         // can start a new conversation from the same system/tools prefix
+-        if (sys_boundary && sys_cache) {
++        const auto first_user_pos = slot.task ? slot.task->params.message_spans.first_user_message_pos() : -1;
++        const bool near_boundary = first_user_pos >= 0 && cur.n_tokens < first_user_pos &&
++                                   first_user_pos - cur.n_tokens < 64;
++        if (sys_boundary && sys_cache && !near_boundary) {
+             const auto & all = slot.prompt.tokens.get_tokens();
+             const size_t n = (size_t) std::min<int64_t>((int64_t) all.size(), (int64_t) cur.n_tokens);
+             const llama_tokens prefix(all.begin(), all.begin() + n);
+-            sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id);
++            // the checkpoint already captured the speculative state, reuse it
++            sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id, /*anchor=*/false, cur.data_spec.empty() ? nullptr : &cur.data_spec);
+         }
+     }
+ 
+@@ -4750,6 +4791,19 @@
+                                             slot.prompt.tokens    = server_tokens(e->tokens, false);
+                                             slot.prompt.checkpoints.clear();
+                                             n_past = (int32_t) e->tokens.size();
++
++                                            // the speculative pending state travels with the prefix;
++                                            // without it the draft acceptance drops on the restore
++                                            if (spec) {
++                                                std::vector<uint8_t> spec_state;
++                                                if (sys_cache->load_spec(*e, spec_state)) {
++                                                    common_speculative_set_state(spec.get(), slot.id, spec_state);
++                                                } else {
++                                                    // no stored state: drop a stale deferred boundary
++                                                    common_speculative_clear_state(spec.get(), slot.id);
++                                                }
++                                            }
++
+                                             SLT_INF(slot, "system cache: restored %d tokens of system/tools prefix\n", n_past);
+                                         } else {
+                                             // the snapshot was made by another build: drop the partial
+@@ -4884,6 +4938,48 @@
+ 
+                         slot.prompt.tokens.keep_first(n_past);
+ 
++                        // PS5LM: where this prompt diverges from the stored prefixes, snapshot a
++                        // shared anchor during the prefill that follows. A new conversation that
++                        // differs only later (another cwd, another project memory path) then
++                        // restores everything before the divergence instead of re-prefilling it.
++                        slot.anchor_pos = -1;
++                        if (sys_cache && slot.task->params.cache_prompt && sys_cache->limit_anchors > 0 &&
++                                !slot.task->tokens.has_mtmd) {
++                            constexpr size_t kAnchorMinPos  = 2048; // below this the pre-tail pays less
++                            constexpr size_t kAnchorMinGain = 1024; // must beat the current restore by this much
++                            constexpr size_t kAnchorSnap    = 256;  // snap back to a line start within this window
++
++                            const auto & toks = slot.task->tokens;
++                            const int64_t first_user_pos = slot.task->params.message_spans.first_user_message_pos();
++
++                            // the pre-tail checkpoint already covers a change this close to the end
++                            if (first_user_pos > 0) {
++                                const size_t lcp = sys_cache->lcp_scan(toks);
++                                if (lcp >= kAnchorMinPos && lcp + (size_t) n_batch < (size_t) first_user_pos) {
++                                    // snap back to a line start, so prompts whose paths differ
++                                    // mid-line land on the same anchor
++                                    size_t d = lcp;
++                                    const size_t lowest = lcp > kAnchorSnap ? lcp - kAnchorSnap : 0;
++                                    for (size_t i = lcp; i > lowest; --i) {
++                                        const std::string piece = common_token_to_piece(vocab, toks[i - 1], false);
++                                        if (!piece.empty() && piece.back() == '\n') {
++                                            d = i;
++                                            break;
++                                        }
++                                    }
++                                    const bool worth = d >= kAnchorMinPos &&
++                                        (int64_t) d >= (int64_t) n_past + (int64_t) kAnchorMinGain &&
++                                        (int64_t) d < (int64_t) toks.size() - (int64_t) n_batch &&
++                                        !sys_cache->anchor_blocked(toks, d);
++                                    if (worth) {
++                                        slot.anchor_pos = (int32_t) d;
++                                        SLT_INF(slot, "system cache: will learn an anchor at %zu (lcp %zu, restore %d, reprocess %zu)\n",
++                                                d, lcp, n_past, toks.size() - d);
++                                    }
++                                }
++                            }
++                        }
++
+                         // this is to signal the client that the request has started processing
+                         if (slot.task->params.stream) {
+                             if (slot.task->params.return_progress) {
+@@ -5102,6 +5198,12 @@
+                         }
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
++                        // PS5LM: end the batch exactly at the learned anchor position, so the
++                        // next iteration snapshots a state that covers precisely [0, anchor)
++                        if (slot.anchor_pos >= 0 && slot.prompt.n_tokens() == slot.anchor_pos) {
++                            break;
++                        }
++
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+@@ -5191,7 +5293,13 @@
+                             slot.prompt.checkpoints.empty() ||
+                             is_last_user_message || near_prompt_end ||
+                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+-                    SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
++                    const bool is_anchor = slot.anchor_pos >= 0 && n_tokens_start == slot.anchor_pos;
++                    if (is_anchor) {
++                        // in addition to any regular checkpoint at this position, not instead of it
++                        save_sys_anchor(slot, n_tokens_cur);
++                        slot.anchor_pos = -1;
++                    }
++                    SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d, anchor = %s\n", do_checkpoint ? "yes" : "no", pos_min, pos_max, is_anchor ? "yes" : "no");
+ 
+                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
+                     //       yet processed and therefore it is not part of the checkpoint.

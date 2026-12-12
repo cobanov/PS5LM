@@ -1,0 +1,93 @@
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index c1a0f4d..ea868e5 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -232,6 +232,20 @@ public:
+     // returns a pair of pointer to the chunk (nullptr if not found) and its start index in tokens
+     std::pair<const mtmd::input_chunk_ptr *, size_t> find_next_media_chunk(size_t idx) const;
+ 
++    // whether a media chunk starts before token index n. The disk cache keys a prefix by
++    // its text tokens, and those do not include the media placeholders, so a prefix with a
++    // chunk inside it cannot be stored (the KV state would not match its key).
++    bool has_media_before(size_t n) const {
++        return !map_idx_to_media.empty() && map_idx_to_media.begin()->first < n;
++    }
++
++    // copy of the first n tokens, which must be pure text (see has_media_before)
++    llama_tokens get_text_prefix(size_t n) const {
++        GGML_ASSERT(!has_media_before(n));
++        GGML_ASSERT(n <= tokens.size());
++        return llama_tokens(tokens.begin(), tokens.begin() + n);
++    }
++
+     void push_back(llama_token tok);
+ 
+     // will create a copy of the chunk if it contains non-text data
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index cc0341a..c612441 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3175,12 +3175,16 @@ private:
+         if (!sys_cache) {
+             return;
+         }
+-        const auto & all = slot.prompt.tokens.get_tokens();
+-        const size_t n = (size_t) std::min<int64_t>((int64_t) all.size(), (int64_t) (slot.prompt.n_tokens() - n_tokens_cur));
+-        if (n == 0) {
++        const int64_t n_signed = slot.prompt.n_tokens() - n_tokens_cur;
++        if (n_signed <= 0) {
++            return;
++        }
++        const size_t n = (size_t) n_signed;
++        if (slot.prompt.tokens.has_media_before(n)) {
++            SLT_DBG(slot, "system cache: anchor [0,%zu) contains media, not saved\n", n);
+             return;
+         }
+-        const llama_tokens prefix(all.begin(), all.begin() + n);
++        const llama_tokens prefix = slot.prompt.tokens.get_text_prefix(n);
+         const auto spec_state = sys_spec_state(slot.id);
+         sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id, /*anchor=*/true, spec_state.empty() ? nullptr : &spec_state);
+     }
+@@ -3266,12 +3270,15 @@ private:
+         const auto first_user_pos = slot.task ? slot.task->params.message_spans.first_user_message_pos() : -1;
+         const bool near_boundary = first_user_pos >= 0 && cur.n_tokens < first_user_pos &&
+                                    first_user_pos - cur.n_tokens < 64;
+-        if (sys_boundary && sys_cache && !near_boundary) {
+-            const auto & all = slot.prompt.tokens.get_tokens();
+-            const size_t n = (size_t) std::min<int64_t>((int64_t) all.size(), (int64_t) cur.n_tokens);
+-            const llama_tokens prefix(all.begin(), all.begin() + n);
+-            // the checkpoint already captured the speculative state, reuse it
+-            sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id, /*anchor=*/false, cur.data_spec.empty() ? nullptr : &cur.data_spec);
++        if (sys_boundary && sys_cache && !near_boundary && cur.n_tokens > 0) {
++            const size_t n = (size_t) cur.n_tokens;
++            if (slot.prompt.tokens.has_media_before(n)) {
++                SLT_DBG(slot, "system cache: prefix [0,%zu) contains media, not saved\n", n);
++            } else {
++                const llama_tokens prefix = slot.prompt.tokens.get_text_prefix(n);
++                // the checkpoint already captured the speculative state, reuse it
++                sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id, /*anchor=*/false, cur.data_spec.empty() ? nullptr : &cur.data_spec);
++            }
+         }
+     }
+ 
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 4c86d29..606404b 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1855,10 +1855,13 @@ size_t server_sys_cache::lcp_scan(const server_tokens & tokens) const {
+ }
+ 
+ bool server_sys_cache::anchor_blocked(const server_tokens & tokens, size_t n) const {
+-    const llama_tokens & all = tokens.get_tokens();
+-    n = std::min(n, all.size());
++    // a prefix with media inside can never be stored, so there is no failed save to honor
++    if (tokens.has_media_before(n)) {
++        return true;
++    }
++    n = std::min(n, tokens.size());
+     // the failed save stored the prefix [0, n), not the whole prompt
+-    const llama_tokens prefix(all.begin(), all.begin() + n);
++    const llama_tokens prefix = tokens.get_text_prefix(n);
+     return failed_anchor_saves.count(sys_hash_tokens(prefix)) != 0;
+ }
+ 
