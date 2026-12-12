@@ -115,7 +115,7 @@ extern "C" size_t ps5lm_direct_free_bytes(void) {
 #ifdef __PROSPERO__
     const int64_t pool = sceKernelGetDirectMemorySize();
     if (pool <= 0) {
-        return std::numeric_limits<size_t>::max();
+        return 0;
     }
     int64_t at    = 0;
     size_t  avail = 0;

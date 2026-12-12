@@ -947,9 +947,9 @@ void test_shadow_prespill_lifecycle_and_races(const fs::path & qwen_gguf) {
         cache.drain_deferred_removals();
     }
 
-    // 7c. Hit mid-spill from RAM + clean cancel, AND write-error fallback, AND ~server_prompt_cache() mid-spill!
+    // 7c. Hit mid-spill from RAM + non-blocking async cancel, AND write-error fallback, AND ~server_prompt_cache() mid-spill!
     {
-        reset_hook(/*enabled=*/true, /*abort_after_ops=*/-1, nullptr, /*sleep_ms=*/5);
+        reset_hook(/*enabled=*/true, /*abort_after_ops=*/-1, nullptr, /*sleep_ms=*/60);
         {
             server_prompt_cache cache(/*limit_size_mib=*/1, 0, td.path.string(), 64);
             cache.limit_size = one_sz * 2 + 64;
@@ -963,13 +963,28 @@ void test_shadow_prespill_lifecycle_and_races(const fs::path & qwen_gguf) {
             decode_range(mm.ctx, 0, chat_b, 0, chat_b.size());
             server_prompt pb = make_prompt(chat_b);
             CHECK(cache.save(pb, mm.ctx, nullptr, 0));
-            // Immediately load Chat A while spill_worker may still be active -> must serve cleanly from RAM!
+            // Wait briefly for ch2 shadow spill to enter op=1 sleep, then load Chat A from RAM without blocking on ch2!
+            for (int w = 0; w < 100; ++w) {
+                int op1 = 0;
+                {
+                    std::lock_guard<std::mutex> hlock(g_hook.mu);
+                    op1 = g_hook.op1_count;
+                }
+                if (op1 >= 1) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
             server_prompt hit_a;
             server_tokens st_a;
             for (llama_token t : chat_a) st_a.push_back(t);
             st_a.push_back(261);
+            const auto t_hit0 = std::chrono::steady_clock::now();
             CHECK(cache.load(hit_a, st_a, {}, mm.ctx, nullptr, 0));
+            const double hit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_hit0).count();
+            CHECK(hit_ms < 45.0); // non-blocking async cancel must not stall hot RAM-hit TTFT on ch2 sleep!
+            CHECK(cache.wait_shadow_spill_for_test(5000));
             CHECK(!has_any_part_files(td.path));
 
             // Now fail op=1 during shadow spill -> RAM hit preserved cleanly with zero corrupt disk state.
@@ -1383,8 +1398,8 @@ void test_pmf1_manifest_roundtrip_and_invalidation(const fs::path & qwen_gguf, c
         CHECK(fs::exists(manifest_path));
         CHECK(!has_any_part_files(td.path));
 
-        // Seed #159 system cache files (MUST NEVER BE SWEPT) + stray .part & orphan ps5lm_ckpt_*
-        const std::vector<std::string> sys_names = { "sys_abc.hdr", "sys_abc.seq", "sys_abc.dft.seq" };
+        // Seed #159 system cache files including sys_keep_me.part (MUST NEVER BE SWEPT) + stray ps5lm_ckpt_*
+        const std::vector<std::string> sys_names = { "sys_abc.hdr", "sys_abc.seq", "sys_abc.dft.seq", "sys_keep_me.part" };
         for (const auto & sn : sys_names) {
             std::FILE * f = std::fopen((td.path / sn).string().c_str(), "wb");
             CHECK(f != nullptr);
@@ -1392,7 +1407,7 @@ void test_pmf1_manifest_roundtrip_and_invalidation(const fs::path & qwen_gguf, c
             std::fclose(f);
         }
         {
-            std::FILE * f1 = std::fopen((td.path / "orphan_boot.part").string().c_str(), "wb");
+            std::FILE * f1 = std::fopen((td.path / "ps5lm_ckpt_orphan_boot.part").string().c_str(), "wb");
             CHECK(f1 != nullptr);
             std::fclose(f1);
             std::FILE * f2 = std::fopen((td.path / "ps5lm_ckpt_999999.seq").string().c_str(), "wb");
@@ -1400,10 +1415,10 @@ void test_pmf1_manifest_roundtrip_and_invalidation(const fs::path & qwen_gguf, c
             std::fclose(f2);
         }
 
-        // Reopen with matching fp1 -> restores states, sweeps ONLY orphan .part & unreferenced ps5lm_ckpt_*!
+        // Reopen with matching fp1 -> restores states, sweeps ONLY ps5lm_ckpt_*.part & unreferenced ps5lm_ckpt_*!
         {
             server_prompt_cache cache2(/*limit_size_mib=*/0, 0, td.path.string(), 64, &fp1);
-            CHECK(!fs::exists(td.path / "orphan_boot.part"));
+            CHECK(!fs::exists(td.path / "ps5lm_ckpt_orphan_boot.part"));
             CHECK(!fs::exists(td.path / "ps5lm_ckpt_999999.seq"));
             for (const auto & sn : sys_names) {
                 CHECK(fs::exists(td.path / sn));
@@ -1952,6 +1967,426 @@ void test_pmf1_idx_dft_and_spec(
     std::printf("[PASS] test_pmf1_idx_dft_and_spec\n");
 }
 
+// ---- Test 20: qwen4exp compact_kpool with limit_ram > 0 (with and without disk_dir) -> 0 SIGABRT ----
+void test_qwen4exp_compact_kpool_ram_and_presave(const fs::path & qwen4exp_gguf) {
+    MiniModel mm(qwen4exp_gguf, 512);
+    CHECK(llama_state_seq_park_is_compact(mm.ctx));
+    reset_hook(false);
+    g_direct_free_bytes.store(4ull << 30, std::memory_order_release);
+
+    const llama_tokens chat_a = make_token_seq(48, 2001);
+    const llama_tokens chat_a_next = [&]() {
+        llama_tokens t = chat_a;
+        t.push_back(275);
+        return t;
+    }();
+    llama_memory_seq_rm(llama_get_memory(mm.ctx), 1, -1, -1);
+    const auto ref_a = decode_range(mm.ctx, 1, chat_a_next, 0, chat_a_next.size());
+
+    // 20a. limit_ram > 0 WITHOUT disk_dir: MUST NOT SIGABRT, returns false cleanly, should_presave == true.
+    {
+        server_prompt_cache cache_nodisk(/*limit_size_mib=*/64, 0, "", -1);
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        decode_range(mm.ctx, 0, chat_a, 0, chat_a.size());
+        server_prompt pa = make_prompt(chat_a);
+        CHECK(cache_nodisk.should_presave_slot_to_disk(pa, mm.ctx, nullptr, 0));
+        CHECK(!cache_nodisk.save(pa, mm.ctx, nullptr, 0));
+        CHECK(cache_nodisk.states.empty());
+        CHECK(cache_nodisk.ram_size() == 0);
+    }
+
+    // 20b. limit_ram > 0 WITH disk_dir: should_presave == true, save() routes to incremental disk (0 RAM alloc),
+    //      preserve_slot_lineage pre-save succeeds cleanly, and reload reproduces bit-exact logits!
+    {
+        TempDir td("q4exp_ram_disk");
+        server_prompt_cache cache(/*limit_size_mib=*/64, 0, td.path.string(), 64);
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        decode_range(mm.ctx, 0, chat_a, 0, chat_a.size());
+        server_prompt pa = make_prompt(chat_a);
+        CHECK(cache.should_presave_slot_to_disk(pa, mm.ctx, nullptr, 0));
+
+        bool aborted = false;
+        CHECK(cache.save(pa, mm.ctx, nullptr, 0, nullptr, []() { return false; }, /*preserve_slot_lineage=*/true, &aborted));
+        CHECK(!aborted);
+        CHECK(cache.ram_size() == 0);
+        CHECK(cache.states.size() == 1);
+        CHECK(cache.states.front().disk_is_incremental);
+        CHECK(cache.states.front().on_disk());
+        CHECK(!cache.active_slot_first_file_for_test(0).empty());
+
+        // Reload on clean slot and verify bit-exact logits.
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        server_prompt loaded;
+        CHECK(cache.load(loaded, server_tokens(chat_a_next, false), {}, mm.ctx, nullptr, 0));
+        CHECK(loaded.tokens.size() == chat_a.size());
+        const auto got_a = decode_range(mm.ctx, 0, chat_a_next, chat_a.size(), chat_a_next.size());
+        assert_logits_close(ref_a, got_a);
+
+        // Normal (non-presave) save with limit_ram > 0 also routes cleanly to incremental disk without SIGABRT.
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        decode_range(mm.ctx, 0, chat_a, 0, chat_a.size());
+        CHECK(cache.save(pa, mm.ctx, nullptr, 0));
+        CHECK(cache.ram_size() == 0);
+        CHECK(cache.states.size() == 1 && cache.states.front().disk_is_incremental);
+        cache.drain_deferred_removals();
+    }
+
+    std::printf("[PASS] test_qwen4exp_compact_kpool_ram_and_presave\n");
+}
+
+// ---- Test 21: PMF1 vision text-only prompt preserves has_mtmd == true across restart ----
+void test_pmf1_vision_text_only_has_mtmd_roundtrip(const fs::path & qwen_gguf) {
+    TempDir td("pmf1_vision_mtmd");
+    MiniModel mm(qwen_gguf, 512);
+    reset_hook(false);
+
+    pmf1_fingerprint fp;
+    fp.format_version = 1;
+    fp.model_hash     = 0x778899AABBCCDDEEull;
+    fp.mmproj_hash    = 0x1122334455667788ull;
+    fp.n_ctx          = 512;
+    fp.park_parts     = llama_state_seq_park_parts(mm.ctx);
+    fp.fast_hash_mode = disk_fast_hasher::active_mode_tag();
+
+    const llama_tokens text_prompt = make_token_seq(48, 2101);
+    const llama_tokens text_follow = [&]() {
+        llama_tokens t = text_prompt;
+        t.push_back(276);
+        return t;
+    }();
+    llama_memory_seq_rm(llama_get_memory(mm.ctx), 1, -1, -1);
+    const auto ref_logits = decode_range(mm.ctx, 1, text_follow, 0, text_follow.size());
+
+    // Session 1: cache a text-only prompt constructed with has_mtmd == true (as server-common does when mctx != nullptr).
+    {
+        server_prompt_cache cache(/*limit_size_mib=*/0, 0, td.path.string(), 64, &fp);
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        decode_range(mm.ctx, 0, text_prompt, 0, text_prompt.size());
+        server_prompt p;
+        p.tokens = server_tokens(text_prompt, /*has_mtmd=*/true);
+        CHECK(p.tokens.has_mtmd);
+        CHECK(!p.tokens.has_media());
+        CHECK(cache.save(p, mm.ctx, nullptr, 0));
+        CHECK(cache.states.size() == 1);
+    }
+
+    // Session 2: reopen with matching fp (mmproj_hash != 0) -> restored state and loaded slot MUST keep has_mtmd == true!
+    {
+        server_prompt_cache cache2(/*limit_size_mib=*/0, 0, td.path.string(), 64, &fp);
+        CHECK(cache2.states.size() == 1);
+        CHECK(cache2.states.front().prompt.tokens.has_mtmd);
+
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        server_prompt loaded;
+        loaded.tokens = server_tokens(llama_tokens{}, /*has_mtmd=*/true);
+        CHECK(cache2.load(loaded, server_tokens(text_follow, /*has_mtmd=*/true), {}, mm.ctx, nullptr, 0));
+        CHECK(loaded.tokens.has_mtmd);
+        CHECK(loaded.tokens.size() == text_prompt.size());
+        const auto got_logits = decode_range(mm.ctx, 0, text_follow, text_prompt.size(), text_follow.size());
+        assert_logits_close(ref_logits, got_logits);
+        cache2.drain_deferred_removals();
+    }
+
+    // Also test mmproj_hash != 0 fallback even if a state somehow serialized with has_mtmd == false.
+    {
+        TempDir td2("pmf1_vision_fallback");
+        {
+            server_prompt_cache cache(/*limit_size_mib=*/0, 0, td2.path.string(), 64, &fp);
+            llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+            decode_range(mm.ctx, 0, text_prompt, 0, text_prompt.size());
+            server_prompt p = make_prompt(text_prompt); // has_mtmd == false
+            CHECK(!p.tokens.has_mtmd);
+            CHECK(cache.save(p, mm.ctx, nullptr, 0));
+        }
+        {
+            server_prompt_cache cache2(/*limit_size_mib=*/0, 0, td2.path.string(), 64, &fp);
+            CHECK(cache2.states.size() == 1);
+            CHECK(cache2.states.front().prompt.tokens.has_mtmd);
+            cache2.drain_deferred_removals();
+        }
+    }
+
+    std::printf("[PASS] test_pmf1_vision_text_only_has_mtmd_roundtrip\n");
+}
+
+// ---- Test 22: defer_mutations evict_disk_for protects saved_id from self-eviction ----
+void test_defer_mutations_no_self_eviction(const fs::path & qwen_gguf, const fs::path & gemma_gguf) {
+    reset_hook(false);
+
+    // 22a. Incremental save_incremental() with defer_mutations + tight limit_disk_size:
+    //      evicts older unrelated state, NEVER self-evicts the newly saved state!
+    {
+        TempDir td("no_self_evict_inc");
+        MiniModel mm(qwen_gguf, 512);
+        const llama_tokens chat_a = make_token_seq(48, 2201);
+        const llama_tokens chat_b = make_token_seq(48, 2202);
+        const llama_tokens chat_c = make_token_seq(48, 2203);
+
+        server_prompt_cache cache(/*limit_size_mib=*/0, 0, td.path.string(), 64);
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        decode_range(mm.ctx, 0, chat_a, 0, chat_a.size());
+        server_prompt pa = make_prompt(chat_a);
+        CHECK(cache.save(pa, mm.ctx, nullptr, 0));
+        const size_t one_disk = cache.disk_size();
+        CHECK(one_disk > 0);
+
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        decode_range(mm.ctx, 0, chat_b, 0, chat_b.size());
+        server_prompt pb = make_prompt(chat_b);
+        CHECK(cache.save(pb, mm.ctx, nullptr, 0));
+        CHECK(cache.states.size() == 2);
+
+        // Set limit_disk_size so only 2 entries fit (A+B currently fit, C+B fits after evicting A;
+        // even if active slot 1 retains files so total slightly exceeds limit, newly saved C MUST survive!).
+        cache.limit_disk_size = one_disk * 2 + 4096;
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        decode_range(mm.ctx, 0, chat_c, 0, chat_c.size());
+        server_prompt pc = make_prompt(chat_c);
+        bool aborted = false;
+        CHECK(cache.save(pc, mm.ctx, nullptr, 0, nullptr, []() { return false; }, /*preserve_slot_lineage=*/true, &aborted));
+        CHECK(!aborted);
+        CHECK(cache.has_exact_entry(pc));
+        CHECK(!cache.states.empty());
+        cache.drain_deferred_removals();
+    }
+
+    // 22b. Monolithic .seq save() with defer_mutations + tight limit_disk_size:
+    //      newly saved state is protected from self-eviction!
+    {
+        TempDir td("no_self_evict_seq");
+        MiniModel mm(gemma_gguf, 512);
+        const llama_tokens chat_a = make_token_seq(48, 2211);
+        const llama_tokens chat_b = make_token_seq(48, 2212);
+        const llama_tokens chat_c = make_token_seq(48, 2213);
+
+        server_prompt_cache cache(/*limit_size_mib=*/0, 0, td.path.string(), 64);
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        decode_range(mm.ctx, 0, chat_a, 0, chat_a.size());
+        server_prompt pa = make_prompt(chat_a);
+        CHECK(cache.save(pa, mm.ctx, nullptr, 0));
+        const size_t one_disk = cache.disk_size();
+        CHECK(one_disk > 0);
+
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        decode_range(mm.ctx, 0, chat_b, 0, chat_b.size());
+        server_prompt pb = make_prompt(chat_b);
+        CHECK(cache.save(pb, mm.ctx, nullptr, 0));
+
+        // Slightly tighter than 2.0 * one_disk + 8192 so defer_mutations evict_disk_for runs right after push_back.
+        cache.limit_disk_size = one_disk * 2 + 8192;
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        decode_range(mm.ctx, 0, chat_c, 0, chat_c.size());
+        server_prompt pc = make_prompt(chat_c);
+        bool aborted = false;
+        CHECK(cache.save(pc, mm.ctx, nullptr, 0, nullptr, []() { return false; }, /*preserve_slot_lineage=*/true, &aborted));
+        CHECK(!aborted);
+        CHECK(cache.has_exact_entry(pc));
+        cache.drain_deferred_removals();
+    }
+
+    std::printf("[PASS] test_defer_mutations_no_self_eviction\n");
+}
+
+// ---- Test 23: ~server_prompt_cache() removes unpersisted state disk files while preserving persisted states ----
+void test_dtor_unpersisted_state_orphan_cleanup(const fs::path & qwen_gguf) {
+    TempDir td("dtor_orphan_cleanup");
+    MiniModel mm(qwen_gguf, 512);
+    reset_hook(false);
+
+    pmf1_fingerprint fp;
+    fp.format_version = 1;
+    fp.model_hash     = 0xABCDEF0123456789ull;
+    fp.n_ctx          = 512;
+    fp.park_parts     = llama_state_seq_park_parts(mm.ctx);
+    fp.fast_hash_mode = disk_fast_hasher::active_mode_tag();
+
+    const llama_tokens chat_keep = make_token_seq(48, 2301);
+    const llama_tokens chat_skip = make_token_seq(48, 2302);
+    std::string skipped_file;
+    std::string kept_file;
+
+    {
+        server_prompt_cache cache(/*limit_size_mib=*/0, 0, td.path.string(), 64, &fp);
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        decode_range(mm.ctx, 0, chat_keep, 0, chat_keep.size());
+        server_prompt pk = make_prompt(chat_keep);
+        CHECK(cache.save(pk, mm.ctx, nullptr, 0));
+        CHECK(cache.states.size() == 1);
+        CHECK(!cache.states.back().disk_attn_segs.empty());
+        kept_file = cache.states.back().disk_attn_segs.front().file->path;
+
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        decode_range(mm.ctx, 0, chat_skip, 0, chat_skip.size());
+        server_prompt ps = make_prompt(chat_skip);
+        CHECK(cache.save(ps, mm.ctx, nullptr, 0));
+        CHECK(cache.states.size() == 2);
+        CHECK(!cache.states.back().disk_attn_segs.empty());
+        skipped_file = cache.states.back().disk_attn_segs.front().file->path;
+
+        // Append a null-file segment on the second state so save_manifest() skips it while persisting the first state!
+        cache.states.back().disk_attn_segs.push_back({});
+        CHECK(fs::exists(kept_file));
+        CHECK(fs::exists(skipped_file));
+    }
+
+    // After ~server_prompt_cache(): persisted state file & manifest survive, unpersisted state's file is removed!
+    CHECK(fs::exists(td.path / "ps5lm_ckpt_manifest.bin"));
+    CHECK(fs::exists(kept_file));
+    CHECK(!fs::exists(skipped_file));
+
+    // Also verify the all-skipped case (ser_states.empty() -> manifest removed AND unpersisted disk file removed!).
+    TempDir td_all_skip("dtor_all_skip");
+    std::string only_skipped_file;
+    {
+        server_prompt_cache cache(/*limit_size_mib=*/0, 0, td_all_skip.path.string(), 64, &fp);
+        llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+        decode_range(mm.ctx, 0, chat_skip, 0, chat_skip.size());
+        server_prompt ps = make_prompt(chat_skip);
+        CHECK(cache.save(ps, mm.ctx, nullptr, 0));
+        only_skipped_file = cache.states.back().disk_attn_segs.front().file->path;
+        cache.states.back().disk_attn_segs.push_back({});
+    }
+    CHECK(!fs::exists(td_all_skip.path / "ps5lm_ckpt_manifest.bin"));
+    CHECK(!fs::exists(only_skipped_file));
+
+    std::printf("[PASS] test_dtor_unpersisted_state_orphan_cleanup\n");
+}
+
+// ---- Test 24: alloc() pre-checks DirectMemory feasibility BEFORE erasing prefixes or evicting RAM ----
+void test_alloc_precheck_no_premature_eviction(const fs::path & qwen_gguf) {
+    TempDir td("alloc_precheck");
+    MiniModel mm(qwen_gguf, 512);
+    reset_hook(false);
+    g_direct_free_bytes.store(4ull << 30, std::memory_order_release);
+
+    const llama_tokens chat_unrelated = make_token_seq(48, 2401);
+    const llama_tokens chat_prefix    = make_token_seq(32, 2402);
+    llama_tokens chat_longer = chat_prefix;
+    for (int i = 0; i < 16; ++i) {
+        chat_longer.push_back((llama_token) (259 + (i % 26)));
+    }
+
+    server_prompt_cache cache(/*limit_size_mib=*/64, 0, td.path.string(), 64);
+
+    llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+    decode_range(mm.ctx, 0, chat_unrelated, 0, chat_unrelated.size());
+    server_prompt pu = make_prompt(chat_unrelated);
+    CHECK(cache.save(pu, mm.ctx, nullptr, 0));
+
+    llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+    decode_range(mm.ctx, 0, chat_prefix, 0, chat_prefix.size());
+    server_prompt pp = make_prompt(chat_prefix);
+    CHECK(cache.save(pp, mm.ctx, nullptr, 0));
+
+    CHECK(cache.states.size() == 2);
+    const size_t ram_before = cache.ram_size();
+    CHECK(ram_before > 0);
+
+    // DirectMemory is ABOVE the 768 MiB floor (floor + 64 bytes), but even evicting ALL cur_ram
+    // cannot satisfy new_alloc_bytes = cur_ram + 1 MiB. alloc() MUST return nullptr WITHOUT erasing
+    // the obsolete prefix or evicting the unrelated Tier-1 RAM entry!
+    g_direct_free_bytes.store(server_prompt_cache::kMinDirectFreeBytes + 64, std::memory_order_release);
+    server_prompt pl = make_prompt(chat_longer);
+    const size_t impossible_new = ram_before + (1u << 20);
+    CHECK(cache.alloc(pl, impossible_new, 0) == nullptr);
+    CHECK(cache.states.size() == 2);
+    CHECK(cache.ram_size() == ram_before);
+    CHECK(cache.states.front().has_ram() && !cache.states.front().on_disk());
+    CHECK(cache.states.back().has_ram() && !cache.states.back().on_disk());
+    CHECK(cache.snapshot_metrics().evictions == 0);
+
+    g_direct_free_bytes.store(4ull << 30, std::memory_order_release);
+    cache.drain_deferred_removals();
+    std::printf("[PASS] test_alloc_precheck_no_premature_eviction\n");
+}
+
+// ---- Test 25: Hot Tier-1 RAM hit async cancel of in-flight ch2 shadow spill (TSan stress) ----
+void test_hot_ram_hit_async_cancel_tsan_stress(const fs::path & qwen_gguf) {
+    TempDir td("tsan_ch2_cancel");
+    MiniModel mm(qwen_gguf, 512);
+    g_direct_free_bytes.store(4ull << 30, std::memory_order_release);
+
+    const llama_tokens chat_a = make_token_seq(48, 2501);
+    const llama_tokens chat_b = make_token_seq(48, 2502);
+    const llama_tokens chat_c = make_token_seq(48, 2503);
+
+    llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+    decode_range(mm.ctx, 0, chat_a, 0, chat_a.size());
+    const size_t one_sz = llama_state_seq_get_size_ext(mm.ctx, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+
+    reset_hook(/*enabled=*/true, /*abort_after_ops=*/-1, nullptr, /*sleep_ms=*/25);
+    for (int iter = 0; iter < 8; ++iter) {
+        {
+            server_prompt_cache cache(/*limit_size_mib=*/1, 0, td.path.string(), 64);
+            cache.limit_size = one_sz * 2 + 64;
+
+            llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+            decode_range(mm.ctx, 0, chat_a, 0, chat_a.size());
+            server_prompt pa = make_prompt(chat_a);
+            CHECK(cache.save(pa, mm.ctx, nullptr, 0));
+
+            llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+            decode_range(mm.ctx, 0, chat_b, 0, chat_b.size());
+            server_prompt pb = make_prompt(chat_b);
+            CHECK(cache.save(pb, mm.ctx, nullptr, 0));
+            CHECK(cache.shadow_spill_launches_for_test() >= 1);
+
+            // Immediately hit Chat A from Tier-1 RAM while ch2 shadow spill is in flight.
+            llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+            server_prompt hit_a;
+            llama_tokens a_q = chat_a;
+            a_q.push_back(277);
+            CHECK(cache.load(hit_a, server_tokens(a_q, false), {}, mm.ctx, nullptr, 0));
+            CHECK(hit_a.tokens.size() == chat_a.size());
+
+            // Exercise alternating follow-up actions while async cancel drains:
+            // even iters immediately trigger a new save() (joining ch2 safely), odd iters tear down directly!
+            if ((iter % 2) == 0) {
+                llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+                decode_range(mm.ctx, 0, chat_c, 0, chat_c.size());
+                server_prompt pc = make_prompt(chat_c);
+                CHECK(cache.save(pc, mm.ctx, nullptr, 0));
+            } else {
+                cache.reap_shadow_spill_nonblocking();
+            }
+        }
+        CHECK(!has_any_part_files(td.path));
+    }
+    reset_hook(false);
+    CHECK(g_mock_ftp_collisions.load(std::memory_order_acquire) == 0);
+    std::printf("[PASS] test_hot_ram_hit_async_cancel_tsan_stress\n");
+}
+
+// ---- Test 26: update() RAM-eviction erase increments metrics_.evictions ----
+void test_update_ram_eviction_metrics_counter(const fs::path & qwen_gguf) {
+    MiniModel mm(qwen_gguf, 512);
+    reset_hook(false);
+    g_direct_free_bytes.store(4ull << 30, std::memory_order_release);
+
+    const llama_tokens chat_a = make_token_seq(48, 2601);
+    const llama_tokens chat_b = make_token_seq(48, 2602);
+
+    server_prompt_cache cache(/*limit_size_mib=*/64, 0, "", -1);
+    llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+    decode_range(mm.ctx, 0, chat_a, 0, chat_a.size());
+    server_prompt pa = make_prompt(chat_a);
+    CHECK(cache.save(pa, mm.ctx, nullptr, 0));
+
+    llama_memory_seq_rm(llama_get_memory(mm.ctx), 0, -1, -1);
+    decode_range(mm.ctx, 0, chat_b, 0, chat_b.size());
+    server_prompt pb = make_prompt(chat_b);
+    CHECK(cache.save(pb, mm.ctx, nullptr, 0));
+    CHECK(cache.states.size() == 2);
+    CHECK(cache.snapshot_metrics().evictions == 0);
+
+    // Lower limit_size so update() must erase oldest RAM state (disk_disabled -> cannot spill).
+    cache.limit_size = cache.states.back().ram_size();
+    cache.update();
+    CHECK(cache.states.size() == 1);
+    CHECK(cache.snapshot_metrics().evictions == 1);
+    std::printf("[PASS] test_update_ram_eviction_metrics_counter\n");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -1992,8 +2427,15 @@ int main(int argc, char ** argv) {
     test_alloc_floor_update_dedup_and_has_ram(qwen_gguf);
     test_disk_cache_metrics_atomics(qwen_gguf);
     test_pmf1_idx_dft_and_spec(qwen_gguf, dft_gguf, qwen4exp_gguf, kimi_gguf);
+    test_qwen4exp_compact_kpool_ram_and_presave(qwen4exp_gguf);
+    test_pmf1_vision_text_only_has_mtmd_roundtrip(qwen_gguf);
+    test_defer_mutations_no_self_eviction(qwen_gguf, gemma_gguf);
+    test_dtor_unpersisted_state_orphan_cleanup(qwen_gguf);
+    test_alloc_precheck_no_premature_eviction(qwen_gguf);
+    test_hot_ram_hit_async_cancel_tsan_stress(qwen_gguf);
+    test_update_ram_eviction_metrics_counter(qwen_gguf);
 
     llama_backend_free();
-    std::printf("ALL 19 PRESAVE/TIER1 C++ TESTS PASSED\n");
+    std::printf("ALL 26 PRESAVE/TIER1 C++ TESTS PASSED\n");
     return 0;
 }

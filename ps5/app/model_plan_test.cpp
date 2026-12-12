@@ -472,6 +472,32 @@ int main(int argc, char ** argv) {
         const ps5lm::Plan pv_off = ps5lm::plan_model(mv, budget, 65536, nullptr, ps5lm::kPromptUbatchAuto, "off");
         assert(pv_off.args == ps5lm::plan_model(mv, budget, 65536).args);
         assert(has_args(pv_off, "-cram", "0") && no_arg(pv_off, "--cache-disk-presave-ms"));
+
+        // Compact-kpool qwen4exp with HUGE headroom (~8 GiB): MUST stay -cram 0 + presave 3000.
+        ps5lm::ModelInfo mq4 = m2b;
+        mq4.file_name = "Qwen4Exp-2B-Q8_0.gguf";
+        mq4.name      = "Qwen4Exp-2B-Q8_0.gguf";
+        mq4.arch      = "qwen4exp";
+        const ps5lm::Plan pq4_on = ps5lm::plan_model(mq4, budget, 65536, nullptr, ps5lm::kPromptUbatchAuto, "on", 4096, "/data/PS5LM/cache/prompts");
+        assert(pq4_on.fits && (budget - pq4_on.total_gib) > 4.0);
+        assert(has_args(pq4_on, "-cram", "0"));
+        assert(has_args(pq4_on, "--cache-disk-presave-ms", "3000"));
+        const ps5lm::Plan pq4_off = ps5lm::plan_model(mq4, budget, 65536, nullptr, ps5lm::kPromptUbatchAuto, "off");
+        assert(pq4_off.args == ps5lm::plan_model(mq4, budget, 65536).args);
+        assert(has_args(pq4_off, "-cram", "0") && no_arg(pq4_off, "--cache-disk-presave-ms"));
+
+        // Post--ub headroom_gib invariant: adaptive -ub MUST step up (>= 256) before -cram sizing;
+        // never cap -ub < 256 just to squeeze 256 MiB of -cram when post--ub headroom drops below 1.75 GiB.
+        ps5lm::ModelInfo m_ub = make_hybrid("Qwen3.5-9B-AutoUb-Q4_K_M.gguf", 5583457484ull, 32, 80ull << 20);
+        m_ub.n_ff = 17408;
+        const ps5lm::Plan p_ub64 = ps5lm::plan_model(m_ub, budget, 32768, "q8_0", 64, "off");
+        const double tight_budget = p_ub64.total_gib + 1.85; // >= 1.75 at -ub 64, < 1.75 after -ub 512 step-up
+        const ps5lm::Plan p_ub_auto = ps5lm::plan_model(m_ub, tight_budget, 32768, "q8_0", ps5lm::kPromptUbatchAuto, "on", 4096, "/data/PS5LM/cache/prompts");
+        assert(p_ub_auto.fits);
+        assert(p_ub_auto.ubatch >= 256u);
+        assert((tight_budget - p_ub_auto.total_gib) < 1.75);
+        assert(has_args(p_ub_auto, "-cram", "0"));
+        assert(has_args(p_ub_auto, "--cache-disk-presave-ms", "3000"));
     }
 
     if (argc < 2) {

@@ -378,10 +378,10 @@ def test_pmf1_restart_persistence_and_invalidation(server_bin: Path, model_path:
         assert "ps5lm_ckpt_manifest.bin" in files_s1, files_s1
         assert not any(f.endswith(".part") for f in files_s1), files_s1
 
-        # Add #159 sys_* files (MUST NOT BE SWEPT) and stray files (MUST BE SWEPT).
-        for sn in ("sys_keep.hdr", "sys_keep.seq", "sys_keep.dft.seq"):
+        # Add #159 sys_* files including sys_keep_me.part (MUST NOT BE SWEPT) and stray ps5lm_ckpt_* files (MUST BE SWEPT).
+        for sn in ("sys_keep.hdr", "sys_keep.seq", "sys_keep.dft.seq", "sys_keep_me.part"):
             (cache_dir / sn).write_bytes(b"SYS")
-        (cache_dir / "stray_crash.part").write_bytes(b"PART")
+        (cache_dir / "ps5lm_ckpt_stray_crash.part").write_bytes(b"PART")
         (cache_dir / "ps5lm_ckpt_888888.seq").write_bytes(b"ORPHAN")
 
         # Session 2: same config -> warm hit from PMF1 manifest + bit-exact completion + metrics!
@@ -399,9 +399,9 @@ def test_pmf1_restart_persistence_and_invalidation(server_bin: Path, model_path:
             ]
             p2 = spawn_server(stack, cmd2, log2)
             wait_ready(p2, port2, log2)
-            assert not (cache_dir / "stray_crash.part").exists()
+            assert not (cache_dir / "ps5lm_ckpt_stray_crash.part").exists()
             assert not (cache_dir / "ps5lm_ckpt_888888.seq").exists()
-            for sn in ("sys_keep.hdr", "sys_keep.seq", "sys_keep.dft.seq"):
+            for sn in ("sys_keep.hdr", "sys_keep.seq", "sys_keep.dft.seq", "sys_keep_me.part"):
                 assert (cache_dir / sn).exists(), f"{sn} was deleted!"
 
             r_a2 = complete(port2, prompt_a_follow, n_predict=6)

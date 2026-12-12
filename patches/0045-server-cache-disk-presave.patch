@@ -69,7 +69,7 @@ index 9c64a5c96..b721ea4ac 100644
          t_start = ggml_time_us();
      }
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index da02551fd..c623c0010 100644
+index f0cc315b2..5860bd37a 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -633,6 +633,9 @@ struct server_slot {
@@ -146,7 +146,7 @@ index da02551fd..c623c0010 100644
  
              state = SLOT_STATE_IDLE;
  
-@@ -1392,7 +1436,11 @@ public:
+@@ -1399,7 +1443,11 @@ public:
      }
  
      server_metrics get_metrics() const {
@@ -159,7 +159,7 @@ index da02551fd..c623c0010 100644
      }
  
      void reset_metrics_bucket() {
-@@ -1473,6 +1521,8 @@ private:
+@@ -1480,6 +1528,8 @@ private:
      int64_t t_last_load_progress_ms = 0;
  
      void destroy() {
@@ -168,7 +168,7 @@ index da02551fd..c623c0010 100644
          spec.reset();
          spec_init.reset();
  
-@@ -1995,9 +2045,94 @@ private:
+@@ -2002,9 +2052,122 @@ private:
              }
              SRV_TRC("%s", "use `--cache-ram 0` to disable the RAM prompt cache\n");
  
@@ -241,14 +241,42 @@ index da02551fd..c623c0010 100644
 +                        }
 +                    }
 +                }
-+                if (ctx_dft && model_dft) {
-+                    hash_file_identity(params_base.speculative.draft.mparams.path, mh);
-+                    const uint64_t dsz = llama_model_size(model_dft);
-+                    const uint64_t dnp = llama_model_n_params(model_dft);
-+                    const uint32_t dctx = llama_n_ctx(ctx_dft);
-+                    mh.update(&dsz, sizeof(dsz));
-+                    mh.update(&dnp, sizeof(dnp));
++                if (ctx_dft) {
++                    const uint32_t dctx     = llama_n_ctx(ctx_dft);
++                    const uint32_t dctx_seq = llama_n_ctx_seq(ctx_dft);
 +                    mh.update(&dctx, sizeof(dctx));
++                    mh.update(&dctx_seq, sizeof(dctx_seq));
++                    if (model_dft) {
++                        hash_file_identity(params_base.speculative.draft.mparams.path, mh);
++                        const uint64_t dsz = llama_model_size(model_dft);
++                        const uint64_t dnp = llama_model_n_params(model_dft);
++                        mh.update(&dsz, sizeof(dsz));
++                        mh.update(&dnp, sizeof(dnp));
++                    }
++                }
++                {
++                    auto norm_f32 = [](float v) -> float { return v == 0.0f ? 0.0f : v; };
++                    const uint32_t n_spec = static_cast<uint32_t>(params_base.speculative.types.size());
++                    mh.update(&n_spec, sizeof(n_spec));
++                    for (const auto stype : params_base.speculative.types) {
++                        const int32_t st_i32 = static_cast<int32_t>(stype);
++                        mh.update(&st_i32, sizeof(st_i32));
++                    }
++                    const int32_t rst = static_cast<int32_t>(params_base.rope_scaling_type);
++                    const float   rfb = norm_f32(params_base.rope_freq_base);
++                    const float   rfs = norm_f32(params_base.rope_freq_scale);
++                    const float   yef = norm_f32(params_base.yarn_ext_factor);
++                    const float   yaf = norm_f32(params_base.yarn_attn_factor);
++                    const float   ybf = norm_f32(params_base.yarn_beta_fast);
++                    const float   ybs = norm_f32(params_base.yarn_beta_slow);
++                    mh.update(&rst, sizeof(rst));
++                    mh.update(&rfb, sizeof(rfb));
++                    mh.update(&rfs, sizeof(rfs));
++                    mh.update(&yef, sizeof(yef));
++                    mh.update(&yaf, sizeof(yaf));
++                    mh.update(&ybf, sizeof(ybf));
++                    mh.update(&ybs, sizeof(ybs));
++                    mh.update(&params_base.yarn_orig_ctx, sizeof(params_base.yarn_orig_ctx));
 +                }
 +                fp.model_hash = mh.checksum();
 +            }
@@ -264,7 +292,7 @@ index da02551fd..c623c0010 100644
          } else {
              SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` or `--cache-disk DIR` to enable it\n");
          }
-@@ -2047,6 +2182,21 @@ private:
+@@ -2054,6 +2217,21 @@ private:
              handle_sleeping_state(sleeping);
          });
  
@@ -286,7 +314,7 @@ index da02551fd..c623c0010 100644
          metrics.init();
  
          if (params_base.cache_idle_slots) {
-@@ -2193,6 +2343,96 @@ private:
+@@ -2200,6 +2378,96 @@ private:
          return res;
      }
  
@@ -383,7 +411,7 @@ index da02551fd..c623c0010 100644
      // call only when the task is sure to launch on the slot
      void update_prompt_cache(server_slot & slot, const server_task & task) {
          SRV_TRC("%s", "updating prompt cache\n");
-@@ -3588,7 +3828,7 @@ private:
+@@ -3598,7 +3866,7 @@ private:
                      res->id                  = task.id;
                      res->n_processing_slots  = n_processing_slots;
                      res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
@@ -393,7 +421,7 @@ index da02551fd..c623c0010 100644
                      if (task.metrics_reset_bucket) {
                          metrics.reset_bucket();
 diff --git a/tools/server/server-disk-io.h b/tools/server/server-disk-io.h
-index 519c380e7..e01c7f28a 100644
+index 17e462fbe..47dc02f4a 100644
 --- a/tools/server/server-disk-io.h
 +++ b/tools/server/server-disk-io.h
 @@ -12,7 +12,10 @@
@@ -407,11 +435,12 @@ index 519c380e7..e01c7f28a 100644
  #include <condition_variable>
  #include <cstddef>
  #include <cstdint>
-@@ -21,10 +24,10 @@
+@@ -21,11 +24,11 @@
  #include <cstring>
  #include <deque>
  #include <filesystem>
 +#include <functional>
+ #include <memory>
  #include <mutex>
  #include <string>
  #include <thread>
@@ -419,7 +448,7 @@ index 519c380e7..e01c7f28a 100644
  #include <vector>
  
  #ifdef _WIN32
-@@ -55,6 +58,9 @@ constexpr size_t kDiskReaderBufSize       = 2u << 20;  // 2 MiB reader buffer
+@@ -56,6 +59,9 @@ constexpr size_t kDiskReaderBufSize       = 2u << 20;  // 2 MiB reader buffer
  constexpr size_t kDiskDirectReadThreshold = 1u << 20;  // 1 MiB zero-double-copy direct-read bypass (cached dst only)
  constexpr size_t kDiskAsyncSlotSize       = 1u << 20;  // 1 MiB per async transient slab
  constexpr size_t kDiskAsyncRingBudget     = 2u << 20;  // <= 2 MiB hard transient async ring cap (0 B idle)
@@ -429,7 +458,7 @@ index 519c380e7..e01c7f28a 100644
  
  enum class disk_fast_hash_mode {
      auto_select,
-@@ -69,6 +75,10 @@ public:
+@@ -70,6 +76,10 @@ public:
          reset();
      }
  
@@ -440,7 +469,7 @@ index 519c380e7..e01c7f28a 100644
      static bool has_sse42() {
  #if SERVER_DISK_IO_HAS_X86_SSE42
  #if defined(__PROSPERO__)
-@@ -334,6 +344,68 @@ inline uint64_t fast_hash64(const void * data, size_t size) {
+@@ -335,6 +345,68 @@ inline uint64_t fast_hash64(const void * data, size_t size) {
  
  namespace server_disk_io_detail {
  
@@ -509,7 +538,7 @@ index 519c380e7..e01c7f28a 100644
  inline bool posix_write_all(int fd, const void * data, size_t size) {
      const uint8_t * p = static_cast<const uint8_t *>(data);
      size_t left = size;
-@@ -500,10 +572,23 @@ public:
+@@ -501,10 +573,23 @@ public:
      disk_stream_writer(const disk_stream_writer &)             = delete;
      disk_stream_writer & operator=(const disk_stream_writer &) = delete;
  
@@ -533,7 +562,7 @@ index 519c380e7..e01c7f28a 100644
          final_path_ = final_path;
          part_path_  = final_path + ".part";
  
-@@ -537,16 +622,23 @@ public:
+@@ -538,16 +623,23 @@ public:
      }
  
      bool write(const void * data, size_t size) {
@@ -560,7 +589,7 @@ index 519c380e7..e01c7f28a 100644
                  if (!flush_raw(p, chunk)) {
                      return false;
                  }
-@@ -555,17 +647,25 @@ public:
+@@ -556,17 +648,25 @@ public:
                  bytes_ += chunk;
                  continue;
              }
@@ -591,7 +620,7 @@ index 519c380e7..e01c7f28a 100644
              }
          }
          return true;
-@@ -575,7 +675,7 @@ public:
+@@ -576,7 +676,7 @@ public:
          if (!open_) {
              return committed_;
          }
@@ -600,7 +629,7 @@ index 519c380e7..e01c7f28a 100644
          std::vector<uint8_t>().swap(buf_);
          if (use_ftp_) {
              if (ok) {
-@@ -597,6 +697,9 @@ public:
+@@ -598,6 +698,9 @@ public:
              fd_ = -1;
          }
          open_ = false;
@@ -610,7 +639,7 @@ index 519c380e7..e01c7f28a 100644
          if (ok) {
              std::error_code ec;
              std::filesystem::rename(part_path_, final_path_, ec);
-@@ -665,6 +768,17 @@ private:
+@@ -666,6 +769,17 @@ private:
          return fd_ >= 0 && server_disk_io_detail::posix_write_all(fd_, data, size);
      }
  
@@ -628,7 +657,7 @@ index 519c380e7..e01c7f28a 100644
      bool flush_buf() {
          if (buf_.empty()) {
              return true;
-@@ -674,6 +788,9 @@ private:
+@@ -675,6 +789,9 @@ private:
          return ok;
      }
  
@@ -638,7 +667,7 @@ index 519c380e7..e01c7f28a 100644
      std::string          final_path_;
      std::string          part_path_;
      size_t               buf_cap_;
-@@ -1789,10 +1906,24 @@ public:
+@@ -1801,10 +1918,24 @@ public:
      async_disk_stream_writer(const async_disk_stream_writer &)             = delete;
      async_disk_stream_writer & operator=(const async_disk_stream_writer &) = delete;
  
@@ -663,7 +692,7 @@ index 519c380e7..e01c7f28a 100644
          final_path_    = final_path;
          part_path_     = final_path + ".part";
  
-@@ -1845,7 +1976,7 @@ public:
+@@ -1858,7 +1989,7 @@ public:
      }
  
      bool write(const void * data, size_t size) {
@@ -672,7 +701,13 @@ index 519c380e7..e01c7f28a 100644
              return false;
          }
          if (size == 0) {
-@@ -1859,7 +1990,7 @@ public:
+@@ -1867,12 +1998,12 @@ public:
+         constexpr size_t kL1HashChunk = 32u << 10;
+         const uint8_t * p = static_cast<const uint8_t *>(data);
+         while (size > 0) {
+-            if (failed_.load(std::memory_order_acquire)) {
++            if (failed_.load(std::memory_order_acquire) || check_abort()) {
+                 return false;
              }
              ensure_active_slot_alloc();
              size_t used  = slot_lens_[active_idx_];
@@ -680,8 +715,8 @@ index 519c380e7..e01c7f28a 100644
 +            size_t avail = active_slot_size_ - used;
              size_t take  = std::min(size, avail);
              size_t done  = 0;
-             uint8_t * dst = slots_[active_idx_].data() + used;
-@@ -1874,7 +2005,7 @@ public:
+             uint8_t * dst = slots_[active_idx_].get() + used;
+@@ -1887,7 +2018,7 @@ public:
              size -= take;
              bytes_ += take;
  
@@ -690,7 +725,7 @@ index 519c380e7..e01c7f28a 100644
                  if (!submit_active_slot()) {
                      return false;
                  }
-@@ -1890,41 +2021,41 @@ public:
+@@ -1903,41 +2034,41 @@ public:
          if (out_avail) {
              *out_avail = 0;
          }
@@ -726,7 +761,7 @@ index 519c380e7..e01c7f28a 100644
 -            *out_avail = slot_size_ - cur_used;
 +            *out_avail = active_slot_size_ - cur_used;
          }
-         return slots_[active_idx_].data() + cur_used;
+         return slots_[active_idx_].get() + cur_used;
      }
  
      bool commit_write_buf(size_t written) {
@@ -740,7 +775,7 @@ index 519c380e7..e01c7f28a 100644
              return false;
          }
          if (written == 0) {
-@@ -1940,7 +2071,7 @@ public:
+@@ -1956,7 +2087,7 @@ public:
          }
          slot_lens_[active_idx_] = used + written;
          bytes_ += written;
@@ -749,7 +784,7 @@ index 519c380e7..e01c7f28a 100644
              return submit_active_slot();
          }
          return true;
-@@ -1955,10 +2086,10 @@ public:
+@@ -1971,10 +2102,10 @@ public:
              return committed_;
          }
          if (finishing_) {
@@ -761,8 +796,8 @@ index 519c380e7..e01c7f28a 100644
 +        bool ok = !failed_.load(std::memory_order_acquire) && !check_abort();
          if (ok && active_idx_ < slot_lens_.size() && slot_lens_[active_idx_] > 0) {
              if (sync_fallback_) {
-                 ok = flush_raw(slots_[active_idx_].data(), slot_lens_[active_idx_]);
-@@ -1972,6 +2103,12 @@ public:
+                 ok = flush_raw(slots_[active_idx_].get(), slot_lens_[active_idx_]);
+@@ -1988,6 +2119,12 @@ public:
                  active_idx_ = max_slots_;
                  cv_ready_.notify_one();
              }
@@ -775,7 +810,7 @@ index 519c380e7..e01c7f28a 100644
          }
          if (!sync_fallback_) {
              {
-@@ -1980,7 +2117,7 @@ public:
+@@ -1996,7 +2133,7 @@ public:
              }
              cv_ready_.notify_all();
          }
@@ -784,7 +819,7 @@ index 519c380e7..e01c7f28a 100644
      }
  
      bool wait_finish() {
-@@ -1993,7 +2130,7 @@ public:
+@@ -2009,7 +2146,7 @@ public:
          if (!sync_fallback_ && worker_.joinable()) {
              worker_.join();
          }
@@ -793,7 +828,7 @@ index 519c380e7..e01c7f28a 100644
          release_slots();
  
          if (use_ftp_) {
-@@ -2017,6 +2154,9 @@ public:
+@@ -2033,6 +2170,9 @@ public:
          }
          open_      = false;
          finishing_ = false;
@@ -803,7 +838,7 @@ index 519c380e7..e01c7f28a 100644
          if (ok) {
              std::error_code ec;
              std::filesystem::rename(part_path_, final_path_, ec);
-@@ -2079,7 +2219,7 @@ public:
+@@ -2095,7 +2235,7 @@ public:
      }
  
      size_t slot_size() const {
@@ -812,7 +847,7 @@ index 519c380e7..e01c7f28a 100644
      }
  
      int channel() const {
-@@ -2087,10 +2227,21 @@ public:
+@@ -2103,15 +2243,30 @@ public:
      }
  
  private:
@@ -828,15 +863,13 @@ index 519c380e7..e01c7f28a 100644
 +    }
 +
      void ensure_active_slot_alloc() {
--        if (slots_[active_idx_].capacity() < slot_size_) {
-+        if (slots_[active_idx_].capacity() < active_slot_size_) {
-             const size_t before = slots_[active_idx_].capacity();
--            slots_[active_idx_].resize(slot_size_);
-+            slots_[active_idx_].resize(active_slot_size_);
-             const size_t after = slots_[active_idx_].capacity();
-             if (after > before) {
-                 alloc_bytes_.fetch_add(after - before, std::memory_order_relaxed);
-@@ -2100,6 +2251,10 @@ private:
+         if (!slots_[active_idx_]) {
+-            slots_[active_idx_].reset(new uint8_t[slot_size_]);
+-            alloc_bytes_.fetch_add(slot_size_, std::memory_order_relaxed);
++            slots_[active_idx_].reset(new uint8_t[active_slot_size_]);
++            alloc_bytes_.fetch_add(active_slot_size_, std::memory_order_relaxed);
+         }
+     }
  
      bool submit_active_slot() {
          if (sync_fallback_) {
@@ -844,10 +877,10 @@ index 519c380e7..e01c7f28a 100644
 +                failed_.store(true, std::memory_order_release);
 +                return false;
 +            }
-             const bool ok = flush_raw(slots_[active_idx_].data(), slot_lens_[active_idx_]);
+             const bool ok = flush_raw(slots_[active_idx_].get(), slot_lens_[active_idx_]);
              slot_lens_[active_idx_] = 0;
              if (!ok) {
-@@ -2108,13 +2263,31 @@ private:
+@@ -2120,13 +2275,31 @@ private:
              return ok;
          }
          std::unique_lock<std::mutex> lock(mu_);
@@ -882,7 +915,7 @@ index 519c380e7..e01c7f28a 100644
              active_idx_ = max_slots_;
              return false;
          }
-@@ -2123,7 +2296,7 @@ private:
+@@ -2135,7 +2308,7 @@ private:
          return true;
      }
  
@@ -891,7 +924,7 @@ index 519c380e7..e01c7f28a 100644
          if (size == 0) {
              return true;
          }
-@@ -2133,6 +2306,26 @@ private:
+@@ -2145,6 +2318,26 @@ private:
          return fd_ >= 0 && server_disk_io_detail::posix_write_all(fd_, data, size);
      }
  
@@ -918,16 +951,16 @@ index 519c380e7..e01c7f28a 100644
      void worker_loop() {
          while (true) {
              size_t idx = max_slots_;
-@@ -2146,7 +2339,7 @@ private:
+@@ -2158,7 +2351,7 @@ private:
                  ready_q_.pop_front();
              }
              const size_t len = slot_lens_[idx];
 -            bool ok = !failed_.load(std::memory_order_acquire);
 +            bool ok = !failed_.load(std::memory_order_acquire) && !check_abort();
              if (ok && len > 0) {
-                 ok = flush_raw(slots_[idx].data(), len);
+                 ok = flush_raw(slots_[idx].get(), len);
              }
-@@ -2174,9 +2367,13 @@ private:
+@@ -2186,9 +2379,13 @@ private:
          alloc_bytes_.store(0, std::memory_order_relaxed);
      }
  
@@ -1172,7 +1205,7 @@ index f9d66be64..a03b9938e 100644
      // for example: register order cb0, cb1, cb2
      // entering sleep: queue.sleeping = true --> cb0(true) --> cb1(true) --> cb2(true)
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index fdbe66337..e022d6d24 100644
+index aae23616a..a6fd3a524 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -8,15 +8,18 @@
@@ -1211,7 +1244,7 @@ index fdbe66337..e022d6d24 100644
  //
  // server_prompt
  //
-@@ -343,8 +355,20 @@ bool write_park_part_file(
+@@ -344,8 +356,20 @@ bool write_park_part_file(
          std::vector<uint8_t> & meta_out,
          uint64_t * out_hash,
          size_t * out_bytes,
@@ -1233,7 +1266,7 @@ index fdbe66337..e022d6d24 100644
          return false;
      }
      disk_part_header hdr;
-@@ -355,6 +379,7 @@ bool write_park_part_file(
+@@ -356,6 +380,7 @@ bool write_park_part_file(
      hdr.payload_size = expected_tensor_bytes;
  
      bool ok = writer.write(&hdr, sizeof(hdr));
@@ -1241,7 +1274,7 @@ index fdbe66337..e022d6d24 100644
      if (ok) {
          try {
              meta_out.assign(expected_meta_size, 0);
-@@ -364,7 +389,8 @@ bool write_park_part_file(
+@@ -365,7 +390,8 @@ bool write_park_part_file(
      }
      if (ok) {
          park_tensor_write_ctx<WriterT> wctx;
@@ -1251,7 +1284,7 @@ index fdbe66337..e022d6d24 100644
          const size_t n_meta = llama_state_seq_park_get(
                  ctx_tgt, id_slot, part, base_pos,
                  meta_out.data(), meta_out.size(),
-@@ -372,15 +398,18 @@ bool write_park_part_file(
+@@ -373,15 +399,18 @@ bool write_park_part_file(
          if (!flush_park_tensor_write_ctx(wctx, /*release_staging=*/true)) {
              ok = false;
          }
@@ -1271,7 +1304,7 @@ index fdbe66337..e022d6d24 100644
      }
      if (ok) {
          if constexpr (std::is_same_v<WriterT, async_disk_stream_writer>) {
-@@ -389,10 +418,14 @@ bool write_park_part_file(
+@@ -390,10 +419,14 @@ bool write_park_part_file(
              (void) async_finish;
              ok = writer.finish();
          }
@@ -1286,7 +1319,7 @@ index fdbe66337..e022d6d24 100644
          return false;
      }
      if (out_hash) {
-@@ -459,8 +492,20 @@ bool write_dft_seq_file(
+@@ -460,8 +493,20 @@ bool write_dft_seq_file(
          size_t * out_raw_size,
          uint64_t * out_hash,
          size_t * out_bytes,
@@ -1308,7 +1341,7 @@ index fdbe66337..e022d6d24 100644
          return false;
      }
      const llama_token dummy_tok = 0;
-@@ -490,6 +535,9 @@ bool write_dft_seq_file(
+@@ -503,6 +548,9 @@ bool write_dft_seq_file(
          }
      }
      if (!ok) {
@@ -1318,7 +1351,7 @@ index fdbe66337..e022d6d24 100644
          writer.abort();
          return false;
      }
-@@ -763,15 +811,28 @@ bool write_recr_ckpt_part_file(
+@@ -776,15 +824,28 @@ bool write_recr_ckpt_part_file(
          size_t * out_bytes,
          uint64_t * out_file_hash,
          uint64_t * out_raw_hash,
@@ -1349,7 +1382,7 @@ index fdbe66337..e022d6d24 100644
          return false;
      }
      bool ok = writer.write(&hdr, sizeof(hdr));
-@@ -786,6 +847,9 @@ bool write_recr_ckpt_part_file(
+@@ -799,6 +860,9 @@ bool write_recr_ckpt_part_file(
      const uint64_t payload_hash = use_pre ? precomputed_file_hash : (ok ? writer.checksum() : 0);
      ok = ok && writer.write(&payload_hash, sizeof(payload_hash)) && writer.finish();
      if (!ok) {
@@ -1359,7 +1392,7 @@ index fdbe66337..e022d6d24 100644
          writer.abort();
          return false;
      }
-@@ -809,13 +873,18 @@ bool can_trim_reuse_seg_for_test(llama_pos kv_begin, llama_pos file_kv_end, llam
+@@ -822,13 +886,18 @@ bool can_trim_reuse_seg_for_test(llama_pos kv_begin, llama_pos file_kv_end, llam
  
  server_prompt_cache::server_prompt_cache(
          int32_t limit_size_mib, size_t limit_tokens,
@@ -1379,18 +1412,18 @@ index fdbe66337..e022d6d24 100644
  
      if (!this->disk_disabled) {
          std::error_code ec;
-@@ -829,47 +898,136 @@ server_prompt_cache::server_prompt_cache(
+@@ -842,23 +911,89 @@ server_prompt_cache::server_prompt_cache(
                  const size_t n = std::strlen(suf);
                  return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
              };
 -            // Sweep stale checkpoint and partial temp files left by any prior hard crash.
-+            // Remove leftover .part temps before validating manifest.
++            // Remove leftover ps5lm_ckpt_*.part temps before validating manifest (leave #159 sys_* files untouched).
 +            for (const auto & entry : std::filesystem::directory_iterator(this->disk_dir, ec)) {
 +                if (ec) {
 +                    break;
 +                }
 +                const std::string name = entry.path().filename().string();
-+                if (ends_with(name, ".part")) {
++                if (name.rfind("ps5lm_ckpt_", 0) == 0 && ends_with(name, ".part")) {
 +                    std::error_code rm_ec;
 +                    std::filesystem::remove(entry.path(), rm_ec);
 +                }
@@ -1422,22 +1455,17 @@ index fdbe66337..e022d6d24 100644
  }
  
  server_prompt_cache::~server_prompt_cache() {
--    for (auto & kv : active_slots) {
--        for (auto & seg : kv.second.attn_segs) {
--            if (seg.file) {
--                seg.file->defer_queue = nullptr;
 +    cancel_shadow_spill(/*wait=*/true, /*discard_completed=*/!manifest_enabled_);
++    std::unordered_set<uint64_t> persisted_ids;
 +    bool persisted = false;
 +    if (manifest_enabled_ && !disk_disabled) {
-+        persisted = save_manifest();
++        persisted = save_manifest(&persisted_ids);
 +    }
-+    if (persisted) {
++    if (persisted && !persisted_ids.empty()) {
 +        for (auto & state : states) {
-+            if (!state.on_disk()) {
++            if (!state.on_disk() || persisted_ids.count(state.id) == 0) {
 +                continue;
-             }
--            if (seg.idx_file) {
--                seg.idx_file->defer_queue = nullptr;
++            }
 +            if (state.disk_is_incremental) {
 +                for (auto & seg : state.disk_attn_segs) {
 +                    if (seg.file) {
@@ -1471,73 +1499,26 @@ index fdbe66337..e022d6d24 100644
 +                state.disk_path.clear();
 +                state.disk_path_dft.clear();
 +                state.disk_ckpt_path.clear();
-             }
-         }
--        if (kv.second.idx_tail.file) {
--            kv.second.idx_tail.file->defer_queue = nullptr;
--        }
--        if (kv.second.dft_file) {
--            kv.second.dft_file->defer_queue = nullptr;
-+        for (auto & kv : active_slots) {
-+            for (auto & seg : kv.second.attn_segs) {
-+                if (seg.file) {
-+                    seg.file->defer_queue = nullptr;
-+                }
-+                if (seg.idx_file) {
-+                    seg.idx_file->defer_queue = nullptr;
-+                }
 +            }
-+            if (kv.second.idx_tail.file) {
-+                kv.second.idx_tail.file->defer_queue = nullptr;
-+            }
-+            if (kv.second.dft_file) {
-+                kv.second.dft_file->defer_queue = nullptr;
-+            }
-+            for (auto & ckpt : kv.second.recr_ckpts) {
-+                if (ckpt.file) {
-+                    ckpt.file->defer_queue = nullptr;
-+                }
-+            }
-         }
--        for (auto & ckpt : kv.second.recr_ckpts) {
--            if (ckpt.file) {
--                ckpt.file->defer_queue = nullptr;
-+        active_slots.clear();
-+        states.clear();
-+    } else {
-+        for (auto & kv : active_slots) {
-+            for (auto & seg : kv.second.attn_segs) {
-+                if (seg.file) {
-+                    seg.file->defer_queue = nullptr;
-+                }
-+                if (seg.idx_file) {
-+                    seg.idx_file->defer_queue = nullptr;
-+                }
-+            }
-+            if (kv.second.idx_tail.file) {
-+                kv.second.idx_tail.file->defer_queue = nullptr;
-+            }
-+            if (kv.second.dft_file) {
-+                kv.second.dft_file->defer_queue = nullptr;
-+            }
-+            for (auto & ckpt : kv.second.recr_ckpts) {
-+                if (ckpt.file) {
-+                    ckpt.file->defer_queue = nullptr;
-+                }
-             }
-         }
--    }
--    active_slots.clear();
--    for (auto & state : states) {
++        }
++    }
+     for (auto & kv : active_slots) {
+         for (auto & seg : kv.second.attn_segs) {
+             if (seg.file) {
+@@ -882,8 +1017,11 @@ server_prompt_cache::~server_prompt_cache() {
+     }
+     active_slots.clear();
+     for (auto & state : states) {
 -        remove_disk_file(state);
-+        active_slots.clear();
-+        for (auto & state : states) {
++        if (!persisted || persisted_ids.count(state.id) == 0) {
 +            remove_disk_file(state);
 +        }
      }
++    states.clear();
      unlink_queue.stop_and_join();
  }
-@@ -1052,15 +1210,358 @@ void server_prompt_cache::drain_deferred_removals() {
+ 
+@@ -1065,15 +1203,362 @@ void server_prompt_cache::drain_deferred_removals() {
      unlink_queue.drain();
  }
  
@@ -1578,7 +1559,7 @@ index fdbe66337..e022d6d24 100644
 +        llama_context * ctx_tgt,
 +        llama_context * ctx_dft,
 +        int32_t id_slot) const {
-+    if (ram_disabled) {
++    if (ram_disabled || (ctx_tgt && llama_state_seq_park_is_compact(ctx_tgt))) {
 +        return true;
 +    }
 +    if (ctx_tgt == nullptr) {
@@ -1702,8 +1683,8 @@ index fdbe66337..e022d6d24 100644
 +        it->disk_path         = std::move(job->path);
 +        it->disk_path_dft.clear();
 +        it->disk_ckpt_path    = std::move(job->ckpt_path);
-+        it->disk_size_tgt     = it->data ? it->data->main.size() : 0;
-+        it->disk_size_dft     = it->data ? it->data->drft.size() : 0;
++        it->disk_size_tgt     = job->size_tgt;
++        it->disk_size_dft     = job->size_dft;
 +        it->disk_header_bytes = job->hdr_bytes;
 +        it->disk_ckpt_size    = job->written_ckpt;
 +        it->disk_hash_tgt     = job->hash_tgt;
@@ -1814,7 +1795,9 @@ index fdbe66337..e022d6d24 100644
 +        job->ckpt_path = (std::filesystem::path(disk_dir) / ("ps5lm_ckpt_" + std::to_string(fid) + ".chk")).string();
 +        job->ckpts     = candidate->prompt.checkpoints;
 +    }
-+    job->data = candidate->data;
++    job->data     = candidate->data;
++    job->size_tgt = candidate->data->main.size();
++    job->size_dft = candidate->data->drft.size();
 +
 +    candidate->spill_in_flight = true;
 +    spill_job_ = job;
@@ -1856,6 +1839,8 @@ index fdbe66337..e022d6d24 100644
 +            } else {
 +                job->ok = true;
 +            }
++            job->data.reset();
++            job->ckpts.clear();
 +            {
 +                std::lock_guard<std::mutex> lock(spill_mu_);
 +                job->finished.store(true, std::memory_order_release);
@@ -1898,7 +1883,7 @@ index fdbe66337..e022d6d24 100644
          return false;
      }
      const char magic[4] = {'P', 'C', 'K', '1'};
-@@ -1069,9 +1570,12 @@ bool server_prompt_cache::write_disk_blob(
+@@ -1082,9 +1567,12 @@ bool server_prompt_cache::write_disk_blob(
             && writer.write(hdr, sizeof(hdr))
             && (tgt_size == 0 || writer.write(tgt, tgt_size))
             && (dft_size == 0 || writer.write(dft, dft_size));
@@ -1912,7 +1897,7 @@ index fdbe66337..e022d6d24 100644
          writer.abort();
          return false;
      }
-@@ -1084,11 +1588,11 @@ bool server_prompt_cache::write_disk_blob(
+@@ -1097,11 +1585,11 @@ bool server_prompt_cache::write_disk_blob(
      return true;
  }
  
@@ -1927,7 +1912,7 @@ index fdbe66337..e022d6d24 100644
      auto read_with = [&](auto & reader) -> bool {
          if (!reader.open(path)) {
              return false;
-@@ -1100,20 +1604,35 @@ bool server_prompt_cache::read_disk_blob(
+@@ -1113,20 +1601,35 @@ bool server_prompt_cache::read_disk_blob(
                 && reader.read(hdr, sizeof(hdr))
                 && hdr[0] == uint64_t(tgt_size)
                 && hdr[1] == uint64_t(dft_size);
@@ -1977,7 +1962,7 @@ index fdbe66337..e022d6d24 100644
                  ok = false;
              }
          }
-@@ -1129,21 +1648,12 @@ bool server_prompt_cache::read_disk_blob(
+@@ -1142,21 +1645,12 @@ bool server_prompt_cache::read_disk_blob(
          return ok;
      };
  
@@ -2003,7 +1988,7 @@ index fdbe66337..e022d6d24 100644
  }
  
  bool server_prompt_cache::write_checkpoints_file(
-@@ -1152,25 +1662,42 @@ bool server_prompt_cache::write_checkpoints_file(
+@@ -1165,25 +1659,42 @@ bool server_prompt_cache::write_checkpoints_file(
          size_t * out_bytes,
          uint64_t * out_hash,
          int channel,
@@ -2039,8 +2024,8 @@ index fdbe66337..e022d6d24 100644
          return false;
      }
      auto write_cancellable = [&](const uint8_t * ptr, size_t sz) -> bool {
--        constexpr size_t kStep = 1u << 20;
-+        const size_t step = should_abort ? std::min<size_t>(1u << 20, abort_slab_cap) : (1u << 20);
+-        constexpr size_t kStep = 4u << 20;
++        const size_t step = should_abort ? std::min<size_t>(4u << 20, abort_slab_cap) : (4u << 20);
          size_t off = 0;
          while (off < sz) {
              if (is_cancelled()) {
@@ -2051,7 +2036,7 @@ index fdbe66337..e022d6d24 100644
              if (!writer.write(ptr + off, n)) {
                  return false;
              }
-@@ -1216,6 +1743,9 @@ bool server_prompt_cache::write_checkpoints_file(
+@@ -1229,6 +1740,9 @@ bool server_prompt_cache::write_checkpoints_file(
      const uint64_t payload_hash = writer.checksum();
      ok = ok && !is_cancelled() && writer.write(&payload_hash, sizeof(payload_hash)) && writer.finish();
      if (!ok) {
@@ -2061,7 +2046,7 @@ index fdbe66337..e022d6d24 100644
          writer.abort();
          return false;
      }
-@@ -1525,29 +2055,38 @@ std::string server_prompt_cache::active_slot_first_file_for_test(int32_t id_slot
+@@ -1559,29 +2073,38 @@ std::string server_prompt_cache::active_slot_first_file_for_test(int32_t id_slot
      return {};
  }
  
@@ -2105,7 +2090,7 @@ index fdbe66337..e022d6d24 100644
  }
  
  bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes, int32_t protected_slot) {
-@@ -1577,20 +2116,25 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes, int32_t
+@@ -1611,20 +2134,25 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes, int32_t
          });
          if (it != states.end()) {
              remove_disk_file(*it);
@@ -2132,7 +2117,7 @@ index fdbe66337..e022d6d24 100644
      drain_deferred_removals();
      const auto sp_after = std::filesystem::space(disk_dir, ec);
      if (!ec && sp_after.available != static_cast<uintmax_t>(-1) && sp_after.available < need) {
-@@ -1602,18 +2146,27 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes, int32_t
+@@ -1636,18 +2164,27 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes, int32_t
  }
  
  bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state) {
@@ -2163,7 +2148,7 @@ index fdbe66337..e022d6d24 100644
      const uint64_t fid = next_disk_id++;
      const std::string path = (std::filesystem::path(disk_dir) / ("ps5lm_ckpt_" + std::to_string(fid) + ".bin")).string();
      std::string ckpt_path;
-@@ -1628,7 +2181,8 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
+@@ -1662,7 +2199,8 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
          try {
              chk_thread = std::thread([&]() {
                  try {
@@ -2173,7 +2158,7 @@ index fdbe66337..e022d6d24 100644
                  } catch (...) {
                      chk_ok = false;
                  }
-@@ -1642,8 +2196,8 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
+@@ -1676,8 +2214,8 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
      bool blob_ok = false;
      {
          thread_join_guard chk_guard{ chk_thread };
@@ -2184,7 +2169,7 @@ index fdbe66337..e022d6d24 100644
                                    &hdr_bytes, &blob_hash, /*channel=*/0);
          if (!blob_ok) {
              chk_cancel.store(true, std::memory_order_release);
-@@ -1659,23 +2213,29 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
+@@ -1693,23 +2231,29 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
          }
          return false;
      }
@@ -2221,7 +2206,7 @@ index fdbe66337..e022d6d24 100644
      SRV_TRC(" - spilled prompt cache state to disk: %s (%.3f MiB)\n",
              path.c_str(), state.disk_size() / (1024.0 * 1024.0));
      return true;
-@@ -1686,6 +2246,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+@@ -1720,6 +2264,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
          return nullptr;
      }
  
@@ -2230,7 +2215,29 @@ index fdbe66337..e022d6d24 100644
      // first check if the current state is contained fully in the cache
      for (auto it = states.begin(); it != states.end(); ++it) {
          const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-@@ -1718,6 +2280,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+@@ -1745,6 +2291,21 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+         return nullptr;
+     }
+ 
++    // Pre-check DirectMemory feasibility BEFORE erasing obsolete prefixes or evicting unrelated Tier-1 RAM entries.
++    // Note: when direct_free < kMinDirectFreeBytes we still proceed into the watermark eviction loop below
++    // so Tier-1 RAM actively yields DirectMemory back to GPU compute when below the 768 MiB floor.
++    const size_t new_alloc_bytes = state_size_tgt + state_size_dft;
++    size_t direct_free = query_direct_free_bytes();
++    if (direct_free >= kMinDirectFreeBytes) {
++        const size_t headroom = direct_free - kMinDirectFreeBytes;
++        const size_t cur_ram  = ram_size();
++        if (headroom < new_alloc_bytes && cur_ram < new_alloc_bytes - headroom) {
++            SRV_WRN(" - DirectMemory free %.1f MiB + RAM cache %.1f MiB cannot satisfy 768 MiB floor + %.1f MiB, skipping RAM alloc without evicting\n",
++                    direct_free / (1024.0 * 1024.0), cur_ram / (1024.0 * 1024.0), new_alloc_bytes / (1024.0 * 1024.0));
++            return nullptr;
++        }
++    }
++
+     // remove any cached prompts that are fully contained in the current prompt
+     for (auto it = states.begin(); it != states.end();) {
+         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+@@ -1752,6 +2313,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
          if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
              SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
  
@@ -2240,33 +2247,15 @@ index fdbe66337..e022d6d24 100644
              remove_disk_file(*it);
              it = states.erase(it);
          } else {
-@@ -1725,33 +2290,84 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+@@ -1759,33 +2323,82 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
          }
      }
  
--    if (limit_size > 0) {
--        // make room in RAM before allocating: prefer spilling oldest RAM states to disk
--        size_t cur_ram = ram_size();
--        while (cur_ram + state_size_new > limit_size) {
--            auto it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & s) {
--                return !s.on_disk();
--            });
--            if (it == states.end()) {
--                break;
--            }
--            const size_t state_ram = it->ram_size();
--            if (!spill_state_to_disk(*it)) {
--                SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
--                        state_ram / (1024.0 * 1024.0));
--                states.erase(it);
--            }
--            cur_ram = cur_ram >= state_ram ? cur_ram - state_ram : 0;
 +    bool need_arena_trim = false;
 +    auto evict_one_ram_state = [&](std::list<server_prompt_cache_state>::iterator it) -> size_t {
 +        if (it->spill_in_flight && spill_job_ && spill_job_->state_id == it->id) {
 +            reap_shadow_spill(/*wait=*/true);
-         }
--    }
++        }
 +        const size_t state_ram     = it->ram_size();
 +        const bool   had_arena_ram = state_has_arena_ram(*it);
 +        if (it->on_disk()) {
@@ -2285,14 +2274,10 @@ index fdbe66337..e022d6d24 100644
 +        }
 +        return state_ram;
 +    };
- 
--    common_state_data state_data_tgt;
--    common_state_data state_data_dft;
++
 +    // Runtime DirectMemory watermark protection: keep >= 768 MiB DirectMemory free for GPU compute.
 +    // prompt.checkpoints are already allocated in RAM (copied via shared_ptr -> 0 new bytes here),
 +    // so check headroom only against the new allocation size (state_size_tgt + state_size_dft).
-+    const size_t new_alloc_bytes = state_size_tgt + state_size_dft;
-+    size_t direct_free = query_direct_free_bytes();
 +    while (direct_free < kMinDirectFreeBytes || (direct_free - kMinDirectFreeBytes) < new_alloc_bytes) {
 +        auto it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & s) {
 +            return s.has_ram();
@@ -2317,24 +2302,35 @@ index fdbe66337..e022d6d24 100644
 +        return nullptr;
 +    }
 +
-+    if (limit_size > 0) {
+     if (limit_size > 0) {
+-        // make room in RAM before allocating: prefer spilling oldest RAM states to disk
 +        // make room in RAM before allocating: prefer dropping pre-spilled RAM or spilling oldest RAM states
-+        size_t cur_ram = ram_size();
-+        while (cur_ram + state_size_new > limit_size) {
-+            auto it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & s) {
+         size_t cur_ram = ram_size();
+         while (cur_ram + state_size_new > limit_size) {
+             auto it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & s) {
+-                return !s.on_disk();
 +                return s.has_ram();
-+            });
-+            if (it == states.end()) {
-+                break;
-+            }
+             });
+             if (it == states.end()) {
+                 break;
+             }
+-            const size_t state_ram = it->ram_size();
+-            if (!spill_state_to_disk(*it)) {
+-                SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
+-                        state_ram / (1024.0 * 1024.0));
+-                states.erase(it);
+-            }
+-            cur_ram = cur_ram >= state_ram ? cur_ram - state_ram : 0;
 +            const size_t freed = evict_one_ram_state(it);
 +            cur_ram = cur_ram >= freed ? cur_ram - freed : 0;
-+        }
-+    }
+         }
+     }
 +    if (need_arena_trim) {
 +        maybe_ps5lm_heap_trim();
 +    }
-+
+ 
+-    common_state_data state_data_tgt;
+-    common_state_data state_data_dft;
 +    std::shared_ptr<server_prompt_data> state_data;
  
      // check if we can allocate enough memory for the new state
@@ -2347,7 +2343,7 @@ index fdbe66337..e022d6d24 100644
      } catch (const std::bad_alloc & e) {
          SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
  
-@@ -1773,10 +2389,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+@@ -1807,10 +2420,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
          /*.checkpoints =*/ prompt.checkpoints,
          /*.lora        =*/ prompt.lora,
      };
@@ -2360,11 +2356,14 @@ index fdbe66337..e022d6d24 100644
      states.push_back(std::move(st));
  
      return &states.back();
-@@ -1826,7 +2440,20 @@ bool server_prompt_cache::save_incremental(
+@@ -1860,10 +2471,23 @@ bool server_prompt_cache::save_incremental(
          llama_context * ctx_tgt,
          llama_context * ctx_dft,
          int32_t id_slot,
 -        const std::vector<uint8_t> * tail_spec) {
+-    const auto t_save_start = std::chrono::steady_clock::now();
+-
+-    for (auto it = states.begin(); it != states.end(); ++it) {
 +        const std::vector<uint8_t> * tail_spec,
 +        const std::function<bool()> & should_abort,
 +        bool preserve_slot_lineage,
@@ -2379,10 +2378,13 @@ index fdbe66337..e022d6d24 100644
 +        return false;
 +    }
 +    const bool defer_mutations = preserve_slot_lineage || static_cast<bool>(should_abort);
-     const auto t_save_start = std::chrono::steady_clock::now();
- 
-     for (auto it = states.begin(); it != states.end(); ++it) {
-@@ -2110,9 +2737,9 @@ bool server_prompt_cache::save_incremental(
++    const auto t_save_start = std::chrono::steady_clock::now();
++
++    for (auto it = states.begin(); it != states.end(); ++it) {
+         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+         if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+@@ -2140,9 +2764,9 @@ bool server_prompt_cache::save_incremental(
          return false;
      }
  
@@ -2395,7 +2397,7 @@ index fdbe66337..e022d6d24 100644
  
      std::unordered_set<const server_prompt_cache_state *> sup_set;
      for (auto it : superseded_states) {
-@@ -2170,15 +2797,19 @@ bool server_prompt_cache::save_incremental(
+@@ -2200,15 +2824,19 @@ bool server_prompt_cache::save_incremental(
          });
          if (it != states.end()) {
              remove_disk_file(*it);
@@ -2416,7 +2418,7 @@ index fdbe66337..e022d6d24 100644
              const size_t after = disk_size();
              space_avail_bump += (before > after ? before - after : 0);
              return true;
-@@ -2186,46 +2817,125 @@ bool server_prompt_cache::save_incremental(
+@@ -2216,46 +2844,125 @@ bool server_prompt_cache::save_incremental(
          return false;
      };
  
@@ -2571,28 +2573,45 @@ index fdbe66337..e022d6d24 100644
          }
      }
  
-@@ -2280,17 +2990,25 @@ bool server_prompt_cache::save_incremental(
+@@ -2310,6 +3017,7 @@ bool server_prompt_cache::save_incremental(
      bool idx_ok  = !(need_idx_seg || need_idx_tail);
      bool dft_ok  = !need_dft;
      bool chk_ok  = true;
 +    std::atomic<bool> any_aborted{ false };
  
-     auto write_park_async = [&](const std::string & path, int part, llama_pos base, disk_part_kind kind,
+     constexpr size_t kAsyncWriteMinBytes = 256u << 10;
+ 
+@@ -2317,32 +3025,59 @@ bool server_prompt_cache::save_incremental(
                                  llama_pos pmin, llama_pos pmax, size_t meta_sz, size_t tens_sz,
                                  std::vector<uint8_t> & meta_out, uint64_t * hash_out, size_t * bytes_out,
                                  size_t est, size_t max_slot_cap, int channel) -> bool {
 -        const size_t slot_sz = std::max<size_t>(4096, std::min<size_t>(max_slot_cap, est));
 +        const size_t cap_bound = should_abort ? kAbortAsyncSlotCap : max_slot_cap;
 +        const size_t slot_sz = std::max<size_t>(4096, std::min<size_t>(std::min(max_slot_cap, cap_bound), est));
-         async_disk_stream_writer aw(slot_sz, /*max_slots=*/2, channel);
--        return write_park_part_file(
 +        bool part_aborted = false;
-+        const bool ok = write_park_part_file(
-                 aw, path, ctx_tgt, id_slot, part, base,
-                 kind, pmin, pmax, meta_sz, tens_sz,
++        bool ok = false;
+         if (est <= kAsyncWriteMinBytes) {
+             disk_stream_writer sw(slot_sz, channel);
+-            return write_park_part_file(
++            ok = write_park_part_file(
+                     sw, path, ctx_tgt, id_slot, part, base,
+                     kind, pmin, pmax, meta_sz, tens_sz,
+-                    meta_out, hash_out, bytes_out, /*async_finish=*/false);
++                    meta_out, hash_out, bytes_out, /*async_finish=*/false,
++                    should_abort, &part_aborted, kAbortSlabCap);
++        } else {
++            async_disk_stream_writer aw(slot_sz, /*max_slots=*/2, channel);
++            ok = write_park_part_file(
++                    aw, path, ctx_tgt, id_slot, part, base,
++                    kind, pmin, pmax, meta_sz, tens_sz,
++                    meta_out, hash_out, bytes_out, /*async_finish=*/false,
++                    should_abort, &part_aborted, kAbortSlabCap);
+         }
+-        async_disk_stream_writer aw(slot_sz, /*max_slots=*/2, channel);
+-        return write_park_part_file(
+-                aw, path, ctx_tgt, id_slot, part, base,
+-                kind, pmin, pmax, meta_sz, tens_sz,
 -                meta_out, hash_out, bytes_out, /*async_finish=*/false);
-+                meta_out, hash_out, bytes_out, /*async_finish=*/false,
-+                should_abort, &part_aborted, kAbortSlabCap);
 +        if (part_aborted) {
 +            any_aborted.store(true, std::memory_order_release);
 +        }
@@ -2600,23 +2619,38 @@ index fdbe66337..e022d6d24 100644
      };
  
      if (!ckpt_jobs.empty()) {
-@@ -2301,9 +3019,14 @@ bool server_prompt_cache::save_incremental(
+         // Branch A: ch1 writes new recr_ckpt(s) from RAM while ch0 async_disk_stream_writer streams GPU ATTN + RECR.
+         bool chk_sync_fallback = false;
++        std::atomic<bool> chk_cancel{ false };
++        const size_t chk_slab_cap = should_abort ? kAbortSlabCap : kDiskWriterBufSize;
++        auto chk_abort_fn = [&]() -> bool {
++            return chk_cancel.load(std::memory_order_acquire) || (should_abort && should_abort());
++        };
+         std::thread chk_thread;
+         auto run_chk_jobs = [&]() {
              bool all_ok = true;
              for (size_t j = 0; j < ckpt_jobs.size(); ++j) {
++                if (chk_abort_fn()) {
++                    if (should_abort && should_abort()) {
++                        any_aborted.store(true, std::memory_order_release);
++                    }
++                    all_ok = false;
++                    break;
++                }
                  auto & r = ckpt_results[j];
 +                bool part_aborted = false;
                  r.ok = write_recr_ckpt_part_file(
                          ckpt_jobs[j].path, *ckpt_jobs[j].ckpt, /*channel=*/1,
 -                        &r.bytes, &r.file_hash, &r.raw_hash, ckpt_jobs[j].pre_file_hash);
 +                        &r.bytes, &r.file_hash, &r.raw_hash, ckpt_jobs[j].pre_file_hash,
-+                        should_abort, &part_aborted, kAbortSlabCap);
-+                if (part_aborted) {
++                        chk_abort_fn, &part_aborted, chk_slab_cap);
++                if (part_aborted && (should_abort && should_abort())) {
 +                    any_aborted.store(true, std::memory_order_release);
 +                }
                  if (!r.ok) {
                      all_ok = false;
                      break;
-@@ -2324,26 +3047,35 @@ bool server_prompt_cache::save_incremental(
+@@ -2363,26 +3098,38 @@ bool server_prompt_cache::save_incremental(
                          kv_meta_size, kv_tensor_bytes, attn_meta, &attn_hash, &attn_bytes,
                          new_attn_est, 512u << 10, /*channel=*/0);
              }
@@ -2629,6 +2663,9 @@ index fdbe66337..e022d6d24 100644
 +            } else if (need_recr && (should_abort && should_abort())) {
 +                any_aborted.store(true, std::memory_order_release);
 +                recr_ok = false;
++            }
++            if (!attn_ok || !recr_ok) {
++                chk_cancel.store(true, std::memory_order_release);
              }
          }
          if (attn_ok && recr_ok && chk_sync_fallback) {
@@ -2657,7 +2694,7 @@ index fdbe66337..e022d6d24 100644
              recr_ok = write_park_async(
                      recr_path, LLAMA_STATE_PARK_RECR, 0, DISK_PART_RECR_TAIL, rs_pos_min, rs_pos_max,
                      rs_meta_size, rs_tensor_bytes, recr_meta, &recr_hash, &recr_bytes,
-@@ -2352,10 +3084,17 @@ bool server_prompt_cache::save_incremental(
+@@ -2391,10 +3138,17 @@ bool server_prompt_cache::save_incremental(
                  aw.abort();
                  attn_ok = false;
              } else if (!aw.wait_finish()) {
@@ -2675,7 +2712,7 @@ index fdbe66337..e022d6d24 100644
          }
      } else {
          // Branch C: single GPU file on ch0 async writer (2 x <= 1 MiB = <= 2 MiB transient cap).
-@@ -2365,15 +3104,18 @@ bool server_prompt_cache::save_incremental(
+@@ -2404,15 +3158,18 @@ bool server_prompt_cache::save_incremental(
                      kv_meta_size, kv_tensor_bytes, attn_meta, &attn_hash, &attn_bytes,
                      new_attn_est, 1u << 20, /*channel=*/0);
          }
@@ -2696,51 +2733,57 @@ index fdbe66337..e022d6d24 100644
          const llama_pos idx_base = need_idx_tail ? 0 : base_pos;
          const llama_pos idx_pmin = need_idx_tail ? 0 : base_pos;
          const disk_part_kind idx_kind = need_idx_tail ? DISK_PART_IDX_TAIL : DISK_PART_IDX_SEG;
-@@ -2381,35 +3123,60 @@ bool server_prompt_cache::save_incremental(
+@@ -2420,23 +3177,37 @@ bool server_prompt_cache::save_incremental(
                  idx_path, LLAMA_STATE_PARK_IDX, idx_base, idx_kind, idx_pmin, n_kv - 1,
                  idx_meta_size, idx_tensor_bytes, idx_meta, &idx_hash, &idx_bytes,
                  new_idx_est, 1u << 20, /*channel=*/0);
+-    }
+-    if (attn_ok && recr_ok && chk_ok && idx_ok && need_dft) {
+-        const size_t slot_sz_d = std::max<size_t>(4096, std::min<size_t>(1u << 20, new_dft_est));
 +    } else if ((need_idx_seg || need_idx_tail) && should_abort && should_abort()) {
 +        any_aborted.store(true, std::memory_order_release);
 +        idx_ok = false;
-     }
--    if (attn_ok && recr_ok && chk_ok && idx_ok && need_dft) {
--        const size_t slot_sz_d = std::max<size_t>(4096, std::min<size_t>(1u << 20, new_dft_est));
++    }
 +    if (attn_ok && recr_ok && chk_ok && idx_ok && need_dft && !(should_abort && should_abort())) {
 +        const size_t max_slot_d = should_abort ? kAbortAsyncSlotCap : (1u << 20);
 +        const size_t slot_sz_d = std::max<size_t>(4096, std::min<size_t>(max_slot_d, new_dft_est));
-         async_disk_stream_writer dw(slot_sz_d, /*max_slots=*/2, /*channel=*/0);
 +        bool dft_aborted = false;
-         dft_ok = write_dft_seq_file(
-                 dw, dft_path, ctx_dft, id_slot, tail_spec,
--                &dft_raw_size, &dft_hash, &dft_bytes, /*async_finish=*/false);
--    }
--
--    if (!attn_ok || !recr_ok || !chk_ok || !idx_ok || !dft_ok) {
--        if (!attn_path.empty()) { std::remove(attn_path.c_str()); }
--        if (!recr_path.empty()) { std::remove(recr_path.c_str()); }
--        if (!idx_path.empty())  { std::remove(idx_path.c_str()); }
--        if (!dft_path.empty())  { std::remove(dft_path.c_str()); }
-+                &dft_raw_size, &dft_hash, &dft_bytes, /*async_finish=*/false,
-+                should_abort, &dft_aborted, kAbortSlabCap);
+         if (new_dft_est <= kAsyncWriteMinBytes) {
+             disk_stream_writer sw(slot_sz_d, /*channel=*/0);
+             dft_ok = write_dft_seq_file(
+                     sw, dft_path, ctx_dft, id_slot, tail_spec,
+-                    &dft_raw_size, &dft_hash, &dft_bytes, /*async_finish=*/false);
++                    &dft_raw_size, &dft_hash, &dft_bytes, /*async_finish=*/false,
++                    should_abort, &dft_aborted, kAbortSlabCap);
+         } else {
+             async_disk_stream_writer dw(slot_sz_d, /*max_slots=*/2, /*channel=*/0);
+             dft_ok = write_dft_seq_file(
+                     dw, dft_path, ctx_dft, id_slot, tail_spec,
+-                    &dft_raw_size, &dft_hash, &dft_bytes, /*async_finish=*/false);
++                    &dft_raw_size, &dft_hash, &dft_bytes, /*async_finish=*/false,
++                    should_abort, &dft_aborted, kAbortSlabCap);
++        }
 +        if (dft_aborted) {
 +            any_aborted.store(true, std::memory_order_release);
-+        }
+         }
 +    } else if (need_dft && should_abort && should_abort()) {
 +        any_aborted.store(true, std::memory_order_release);
 +        dft_ok = false;
-+    }
-+
+     }
+ 
+-    if (!attn_ok || !recr_ok || !chk_ok || !idx_ok || !dft_ok) {
 +    const bool aborted_now = any_aborted.load(std::memory_order_acquire) || (should_abort && should_abort());
 +    if (aborted_now || !attn_ok || !recr_ok || !chk_ok || !idx_ok || !dft_ok) {
-+        if (!attn_path.empty()) { std::remove(attn_path.c_str()); std::remove((attn_path + ".part").c_str()); }
-+        if (!recr_path.empty()) { std::remove(recr_path.c_str()); std::remove((recr_path + ".part").c_str()); }
-+        if (!idx_path.empty())  { std::remove(idx_path.c_str());  std::remove((idx_path + ".part").c_str()); }
-+        if (!dft_path.empty())  { std::remove(dft_path.c_str());  std::remove((dft_path + ".part").c_str()); }
+         if (!attn_path.empty()) { std::remove(attn_path.c_str()); }
+         if (!recr_path.empty()) { std::remove(recr_path.c_str()); }
+         if (!idx_path.empty())  { std::remove(idx_path.c_str()); }
+@@ -2444,18 +3215,29 @@ bool server_prompt_cache::save_incremental(
          for (const auto & job : ckpt_jobs) {
              std::remove(job.path.c_str());
-+            std::remove((job.path + ".part").c_str());
-+        }
+         }
+-        SRV_WRN("prompt-cache: incremental disk save failed (attn=%d recr=%d idx=%d dft=%d chk=%d), preserved prior lineage\n",
+-                attn_ok ? 1 : 0, recr_ok ? 1 : 0, idx_ok ? 1 : 0, dft_ok ? 1 : 0, chk_ok ? 1 : 0);
+-        maybe_ps5lm_heap_trim();
 +        if (out_aborted) {
 +            *out_aborted = aborted_now;
 +        }
@@ -2750,10 +2793,7 @@ index fdbe66337..e022d6d24 100644
 +            SRV_WRN("prompt-cache: incremental disk save failed (attn=%d recr=%d idx=%d dft=%d chk=%d), preserved prior lineage\n",
 +                    attn_ok ? 1 : 0, recr_ok ? 1 : 0, idx_ok ? 1 : 0, dft_ok ? 1 : 0, chk_ok ? 1 : 0);
 +            maybe_ps5lm_heap_trim();
-         }
--        SRV_WRN("prompt-cache: incremental disk save failed (attn=%d recr=%d idx=%d dft=%d chk=%d), preserved prior lineage\n",
--                attn_ok ? 1 : 0, recr_ok ? 1 : 0, idx_ok ? 1 : 0, dft_ok ? 1 : 0, chk_ok ? 1 : 0);
--        maybe_ps5lm_heap_trim();
++        }
          return false;
      }
  
@@ -2772,7 +2812,7 @@ index fdbe66337..e022d6d24 100644
  
      if (need_attn) {
          disk_attn_seg new_seg;
-@@ -2478,7 +3245,27 @@ bool server_prompt_cache::save_incremental(
+@@ -2524,7 +3306,28 @@ bool server_prompt_cache::save_incremental(
          st.disk_dft_tail_hash     = dft_hash;
      }
      st.disk_recr_ckpts        = std::move(final_ckpts);
@@ -2793,14 +2833,15 @@ index fdbe66337..e022d6d24 100644
 +        active_slots[id_slot] = std::move(lin);
 +        touch_slot_lineage(id_slot);
 +    }
++    const uint64_t saved_id = st.id;
      states.push_back(std::move(st));
 +    if (defer_mutations && limit_disk_size > 0) {
-+        evict_disk_for(0, /*protected_slot=*/id_slot);
++        evict_disk_for(0, /*protected_slot=*/id_slot, /*protected_state_id=*/saved_id);
 +    }
  
      const double save_s      = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_save_start).count();
      const size_t wrote_total = attn_bytes + recr_bytes + idx_bytes + dft_bytes + wrote_chk_bytes;
-@@ -2494,7 +3281,14 @@ bool server_prompt_cache::save_incremental(
+@@ -2540,7 +3343,14 @@ bool server_prompt_cache::save_incremental(
              (ckpt_deduped && wrote_chk_bytes == 0) ? " dedup" : "",
              save_s,
              save_mbps);
@@ -2816,7 +2857,7 @@ index fdbe66337..e022d6d24 100644
      return true;
  }
  
-@@ -2872,6 +3666,11 @@ bool server_prompt_cache::load_incremental(
+@@ -2922,6 +3732,11 @@ bool server_prompt_cache::load_incremental(
  
      states.erase(it_best);
      maybe_ps5lm_heap_trim();
@@ -2828,7 +2869,7 @@ index fdbe66337..e022d6d24 100644
      return true;
  }
  
-@@ -3050,7 +3849,32 @@ bool server_prompt_cache::rewind_active_slot_from_disk(
+@@ -3109,10 +3924,38 @@ bool server_prompt_cache::rewind_active_slot_from_disk(
      return true;
  }
  
@@ -2859,15 +2900,23 @@ index fdbe66337..e022d6d24 100644
 +        return false;
 +    }
 +
-     const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
-     const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
-     const size_t cur_size     = cur_size_tgt + cur_size_dft;
-@@ -3058,21 +3882,27 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+     const bool compact_kpool = ctx_tgt && llama_state_seq_park_is_compact(ctx_tgt);
+-    if ((ram_disabled || compact_kpool) && can_use_incremental_disk(prompt, ctx_tgt, ctx_dft, id_slot)) {
+-        return save_incremental(prompt, ctx_tgt, ctx_dft, id_slot, tail_spec);
++    if ((ram_disabled || preserve_slot_lineage || compact_kpool) &&
++        can_use_incremental_disk(prompt, ctx_tgt, ctx_dft, id_slot)) {
++        // Drain or cancel any in-flight channel 2 shadow spill before streaming a foreground disk save or pre-save.
++        cancel_shadow_spill(/*wait=*/true);
++        return save_incremental(prompt, ctx_tgt, ctx_dft, id_slot, tail_spec, should_abort, preserve_slot_lineage, out_aborted);
+     }
+     if (compact_kpool) {
+         return false;
+@@ -3125,21 +3968,27 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
      SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
              (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
  
--    if (!ram_disabled) {
-+    if (!ram_disabled && !preserve_slot_lineage) {
+-    if (!ram_disabled && !compact_kpool) {
++    if (!ram_disabled && !preserve_slot_lineage && !compact_kpool) {
          if (auto * cur = alloc(prompt, cur_size_tgt, cur_size_dft)) {
 -            const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
 -            const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
@@ -2885,7 +2934,7 @@ index fdbe66337..e022d6d24 100644
          }
      }
  
-+    // Serialize disk channel 0 / channel 1 ownership before streaming any disk save or pre-save.
++    // Drain or cancel any in-flight channel 2 shadow spill before streaming a foreground disk save or pre-save.
 +    cancel_shadow_spill(/*wait=*/true);
 +
      if (can_use_incremental_disk(prompt, ctx_tgt, ctx_dft, id_slot)) {
@@ -2894,7 +2943,7 @@ index fdbe66337..e022d6d24 100644
      }
  
      const size_t ckpts_est = estimate_checkpoints_bytes(prompt.checkpoints);
-@@ -3081,26 +3911,112 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3148,26 +3997,112 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
          return false;
      }
  
@@ -3023,7 +3072,7 @@ index fdbe66337..e022d6d24 100644
          return false;
      }
  
-@@ -3126,22 +4042,30 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3193,22 +4128,31 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
      // Strict Memory-First transient budget: <= 2 MiB total across concurrent channels
      // (2 x 512 KiB ring on ch0 + 1 MiB lazy slab on ch1 when .chk runs; full 2 x 1 MiB ring on ch0 when solo).
      const bool has_checkpoints = !prompt.checkpoints.empty();
@@ -3033,6 +3082,7 @@ index fdbe66337..e022d6d24 100644
 +            : (has_checkpoints ? (512u << 10) : kDiskAsyncSlotSize);
 +
 +    std::atomic<bool> chk_cancel{ false };
++    const size_t chk_slab_cap = should_abort ? kAbortSlabCap : kDiskWriterBufSize;
 +    auto chk_abort_fn = [&]() -> bool {
 +        return chk_cancel.load(std::memory_order_acquire) || (should_abort && should_abort());
 +    };
@@ -3053,11 +3103,11 @@ index fdbe66337..e022d6d24 100644
                  try {
 -                    chk_ok = write_checkpoints_file(path_chk, prompt.checkpoints, &wrote_chk, &hash_chk, /*channel=*/1, &chk_cancel);
 +                    chk_ok = write_checkpoints_file(path_chk, prompt.checkpoints, &wrote_chk, &hash_chk, /*channel=*/1,
-+                                                    chk_abort_fn, &chk_aborted, kAbortSlabCap);
++                                                    chk_abort_fn, &chk_aborted, chk_slab_cap);
                  } catch (...) {
                      chk_ok = false;
                  }
-@@ -3157,12 +4081,20 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3224,12 +4168,20 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
      uint64_t hash_dft = 0;
      bool seq_ok = false;
      bool dft_ok = true;
@@ -3079,7 +3129,7 @@ index fdbe66337..e022d6d24 100644
              } else {
                  wrote_tgt = llama_state_seq_save_stream_buf(
                          ctx_tgt, id_slot, &dummy_tok, 0,
-@@ -3171,17 +4103,28 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3238,17 +4190,28 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
                      hash_tgt = writer.checksum();
                      seq_ok = true;
                  } else {
@@ -3111,7 +3161,7 @@ index fdbe66337..e022d6d24 100644
              } else {
                  wrote_dft = llama_state_seq_save_stream_buf(
                          ctx_dft, id_slot, &dummy_tok, 0,
-@@ -3190,10 +4133,17 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3257,10 +4220,17 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
                      hash_dft = writer_dft.checksum();
                      dft_ok = true;
                  } else {
@@ -3130,17 +3180,17 @@ index fdbe66337..e022d6d24 100644
          }
          if (!seq_ok || !dft_ok) {
              chk_cancel.store(true, std::memory_order_release);
-@@ -3201,31 +4151,62 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3268,31 +4238,62 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
      }
  
      if (seq_ok && dft_ok && chk_sync_fallback) {
 -        chk_ok = write_checkpoints_file(path_chk, prompt.checkpoints, &wrote_chk, &hash_chk, /*channel=*/1);
 +        chk_ok = write_checkpoints_file(path_chk, prompt.checkpoints, &wrote_chk, &hash_chk, /*channel=*/1,
-+                                        chk_abort_fn, &chk_aborted, kAbortSlabCap);
++                                        chk_abort_fn, &chk_aborted, chk_slab_cap);
      }
  
 -    if (!seq_ok || !dft_ok || !chk_ok) {
-+    const bool aborted_now = any_aborted || chk_aborted || (should_abort && should_abort());
++    const bool aborted_now = any_aborted || (chk_aborted && !chk_cancel.load(std::memory_order_acquire)) || (should_abort && should_abort());
 +    if (aborted_now || !seq_ok || !dft_ok || !chk_ok) {
          std::remove(path_tgt.c_str());
 +        std::remove((path_tgt + ".part").c_str());
@@ -3198,12 +3248,14 @@ index fdbe66337..e022d6d24 100644
      st.disk_path        = path_tgt;
      st.disk_path_dft    = path_dft;
      st.disk_ckpt_path   = path_chk;
-@@ -3237,18 +4218,28 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3303,19 +4304,30 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+     st.disk_hash_dft    = hash_dft;
      st.disk_hash_ckpt   = hash_chk;
      st.disk_is_seq_file = true;
++    const uint64_t saved_id = st.id;
      states.push_back(std::move(st));
 +    if (defer_mutations && limit_disk_size > 0) {
-+        evict_disk_for(0, /*protected_slot=*/id_slot);
++        evict_disk_for(0, /*protected_slot=*/id_slot, /*protected_state_id=*/saved_id);
 +    }
      const double save_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_save_start).count();
      const size_t total_saved = wrote_tgt + wrote_dft + wrote_chk;
@@ -3228,7 +3280,7 @@ index fdbe66337..e022d6d24 100644
      bool had_incremental_failure = false;
      std::unordered_set<const server_prompt_cache_state *> skip_states;
      const size_t max_attempts = states.size() + 1;
-@@ -3291,7 +4282,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3358,7 +4370,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
  
              if (attempt == 0) {
                  SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f (%s)\n",
@@ -3238,7 +3290,7 @@ index fdbe66337..e022d6d24 100644
              }
  
              // don't trash large prompts
-@@ -3320,7 +4312,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3387,7 +4400,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
          }
  
          SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f (%s)\n",
@@ -3248,7 +3300,7 @@ index fdbe66337..e022d6d24 100644
  
          const int64_t t_start = ggml_time_us();
  
-@@ -3339,12 +4332,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3406,12 +4420,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
          }
  
          std::list<std::shared_ptr<const common_prompt_checkpoint>> loaded_ckpts;
@@ -3263,7 +3315,7 @@ index fdbe66337..e022d6d24 100644
              const bool has_ckpt_file = !it_best->disk_ckpt_path.empty();
              std::vector<common_prompt_checkpoint> loaded_ckpts_vec;
              bool ckpt_ok = false;
-@@ -3424,35 +4418,17 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3491,35 +4506,17 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                                             it_best->disk_size_dft, it_best->disk_hash_dft, "draft");
                      }
                  } else {
@@ -3274,11 +3326,11 @@ index fdbe66337..e022d6d24 100644
                      const size_t size_dft = it_best->disk_size_dft;
  
 -                    ok = read_disk_blob(path, size_tgt, size_dft, it_best->disk_hash_tgt, tmp_tgt, tmp_dft,
--                                        /*use_prefetch=*/(allow_prefetch && (size_tgt + size_dft) >= (4u << 20)));
+-                                        /*use_prefetch=*/(allow_prefetch && (size_tgt + size_dft) >= (8u << 20)));
 +                    ok = read_disk_blob_stream(
 +                            path, size_tgt, size_dft, it_best->disk_hash_tgt,
 +                            ctx_tgt, ctx_dft, id_slot,
-+                            /*use_prefetch=*/(allow_prefetch && (size_tgt + size_dft) >= (4u << 20)));
++                            /*use_prefetch=*/(allow_prefetch && (size_tgt + size_dft) >= (8u << 20)));
                      if (!ok) {
                          SRV_WRN("prompt-cache: disk blob integrity check failed for %s, discarding corrupted entry\n",
                                  path.c_str());
@@ -3303,7 +3355,7 @@ index fdbe66337..e022d6d24 100644
                      }
                  }
                  if (!ok) {
-@@ -3515,44 +4491,53 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3582,44 +4579,53 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
              const double mbps      = load_s > 0.0 ? (loaded_disk_bytes / 1e6) / load_s : 0.0;
              SRV_INF("prompt-cache: loaded %.1f MiB (+ %.1f MiB chk) from disk in %.2f s (%.0f MB/s, hash=%016" PRIx64 " ok)\n",
                      state_mib, ckpt_mib, load_s, mbps, restored_hash);
@@ -3333,7 +3385,7 @@ index fdbe66337..e022d6d24 100644
 -                data.clear();
 -                data.shrink_to_fit();
 +            if (it_best->spill_in_flight && spill_job_ && spill_job_->state_id == it_best->id) {
-+                cancel_shadow_spill(/*wait=*/true, /*discard_completed=*/true);
++                cancel_shadow_spill(/*wait=*/false, /*discard_completed=*/true);
              }
 -
 -            {
@@ -3381,7 +3433,7 @@ index fdbe66337..e022d6d24 100644
          }
  
          SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
-@@ -3562,6 +4547,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3629,6 +4635,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
              SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
          }
  
@@ -3392,7 +3444,7 @@ index fdbe66337..e022d6d24 100644
          release_slot_lineage(id_slot, /*defer=*/true);
          prompt = std::move(it_best->prompt);
          if (!loaded_ckpts.empty()) {
-@@ -3569,6 +4558,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3636,6 +4646,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
          }
  
          states.erase(it_best);
@@ -3403,7 +3455,7 @@ index fdbe66337..e022d6d24 100644
  
          SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
          return true;
-@@ -3578,45 +4571,73 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3645,45 +4659,74 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
  }
  
  void server_prompt_cache::update() {
@@ -3435,6 +3487,7 @@ index fdbe66337..e022d6d24 100644
                          it->size() / (1024.0 * 1024.0));
 +                need_arena_trim |= had_arena_ram;
                  states.erase(it);
++                metrics_.evictions.fetch_add(1, std::memory_order_relaxed);
              }
              cur_ram = cur_ram >= state_ram ? cur_ram - state_ram : 0;
          }
@@ -3483,7 +3536,7 @@ index fdbe66337..e022d6d24 100644
  
      SRV_TRC(" - cache state: %zu prompts, RAM %.3f MiB + disk %.3f MiB (limits: RAM %.3f MiB, disk %.3f MiB, %zu tokens, %zu est)\n",
              states.size(), ram_size() / (1024.0 * 1024.0), disk_size() / (1024.0 * 1024.0),
-@@ -3629,6 +4650,728 @@ void server_prompt_cache::update() {
+@@ -3696,6 +4739,738 @@ void server_prompt_cache::update() {
      }
  }
  
@@ -3557,7 +3610,10 @@ index fdbe66337..e022d6d24 100644
 +
 +}  // namespace
 +
-+bool server_prompt_cache::save_manifest() {
++bool server_prompt_cache::save_manifest(std::unordered_set<uint64_t> * persisted_ids) {
++    if (persisted_ids) {
++        persisted_ids->clear();
++    }
 +    if (disk_disabled || disk_dir.empty()) {
 +        return false;
 +    }
@@ -3644,7 +3700,7 @@ index fdbe66337..e022d6d24 100644
 +        if (ss.tokens.empty() || (ss.tokens.size() % sizeof(llama_token)) != 0) {
 +            continue;
 +        }
-+        ss.has_mtmd = st->prompt.tokens.has_media() ? 1 : 0;
++        ss.has_mtmd = (st->prompt.tokens.has_mtmd || st->prompt.tokens.has_media()) ? 1 : 0;
 +        for (const auto & l : st->prompt.lora) {
 +            ss.lora_idxs.push_back(intern_lora(l));
 +        }
@@ -3839,6 +3895,13 @@ index fdbe66337..e022d6d24 100644
 +        writer.abort();
 +        return false;
 +    }
++    if (persisted_ids) {
++        for (const auto & ss : ser_states) {
++            if (ss.st) {
++                persisted_ids->insert(ss.st->id);
++            }
++        }
++    }
 +    metrics_.bytes_written.fetch_add(image.size(), std::memory_order_relaxed);
 +    return true;
 +}
@@ -3966,7 +4029,7 @@ index fdbe66337..e022d6d24 100644
 +
 +        server_prompt_cache_state st;
 +        try {
-+            st.prompt.tokens = server_tokens::deserialize(packed, has_mtmd != 0);
++            st.prompt.tokens = server_tokens::deserialize(packed, (has_mtmd != 0) || (manifest_fp_.mmproj_hash != 0));
 +        } catch (const std::exception &) {
 +            return false;
 +        }
@@ -4213,7 +4276,7 @@ index fdbe66337..e022d6d24 100644
  // server_slot_sched
  //
 diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
-index e25684975..f379d296f 100644
+index 67a4481bb..538feac0d 100644
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
 @@ -6,9 +6,14 @@
@@ -4467,7 +4530,7 @@ index e25684975..f379d296f 100644
 +
 +    server_disk_cache_metrics_snapshot snapshot_metrics() const;
 +    void record_presave_result(bool saved, bool aborted, double react_ms);
-+    bool save_manifest();
++    bool save_manifest(std::unordered_set<uint64_t> * persisted_ids = nullptr);
 +
      bool save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
 -              const std::vector<uint8_t> * tail_spec = nullptr);
@@ -4519,7 +4582,7 @@ index e25684975..f379d296f 100644
      void release_slot_lineage(int32_t id_slot, bool defer = false);
      bool rewind_active_slot_from_disk(
              server_prompt & prompt,
-@@ -427,23 +571,48 @@ struct server_prompt_cache {
+@@ -428,23 +572,50 @@ struct server_prompt_cache {
      std::string active_slot_first_file_for_test(int32_t id_slot) const;
  
    private:
@@ -4533,6 +4596,8 @@ index e25684975..f379d296f 100644
 +        std::atomic<bool>                                        discard  { false };
 +        std::atomic<bool>                                        finished { false };
 +        bool                                                     ok           = false;
++        size_t                                                   size_tgt     = 0;
++        size_t                                                   size_dft     = 0;
 +        size_t                                                   hdr_bytes    = 0;
 +        uint64_t                                                 hash_tgt     = 0;
 +        size_t                                                   written_ckpt = 0;
@@ -4574,7 +4639,7 @@ index e25684975..f379d296f 100644
      static bool read_checkpoints_file(const std::string & path,
                                        uint64_t expected_hash,
                                        std::vector<common_prompt_checkpoint> & out,
-@@ -457,7 +626,10 @@ struct server_prompt_cache {
+@@ -458,7 +629,10 @@ struct server_prompt_cache {
                            llama_context * ctx_tgt,
                            llama_context * ctx_dft,
                            int32_t id_slot,
@@ -4586,7 +4651,7 @@ index e25684975..f379d296f 100644
      bool load_incremental(server_prompt & prompt,
                            std::list<server_prompt_cache_state>::iterator it_best,
                            int lcp_best,
-@@ -469,8 +641,11 @@ struct server_prompt_cache {
+@@ -470,8 +644,11 @@ struct server_prompt_cache {
                            bool * out_corrupt = nullptr);
      void remove_disk_file(server_prompt_cache_state & state);
      void defer_remove_disk_file(server_prompt_cache_state & state);
@@ -4599,7 +4664,7 @@ index e25684975..f379d296f 100644
  
      void touch_slot_lineage(int32_t id_slot);
      bool evict_lru_active_slot(int32_t protected_slot, bool immediate);
-@@ -478,7 +653,17 @@ struct server_prompt_cache {
+@@ -479,7 +656,17 @@ struct server_prompt_cache {
  
      std::unordered_map<int32_t, slot_disk_lineage> active_slots;
      uint64_t next_slot_use_seq_ = 1;

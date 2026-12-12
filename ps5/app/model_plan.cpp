@@ -609,15 +609,18 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     // - Text-only non-MoE-streamed models with >= 1.75 GiB free headroom get a tightly
     //   bounded Tier-1 RAM cache (256..512 MiB, 64 MiB steps) that spills older chats to SSD
     //   and calls ps5lm_heap_trim(), always keeping >= 1.50 GiB untouched for GPU/compute.
-    // - Tight models (< 1.75 GiB headroom, e.g. 18B/27B), MoE-streamed models, and vision
-    //   models (!mmproj.empty(), per #75) keep -cram 0.
+    // - Tight models (< 1.75 GiB headroom, e.g. 18B/27B), MoE-streamed models, compact-kpool
+    //   architectures (qwen4exp, whose park-only KV layout cannot use RAM state_seq_get_data_ext),
+    //   and vision models (!mmproj.empty(), per #75) keep -cram 0.
+    // - Always sizes from post--ub headroom_gib (never caps -ub < 256 to squeeze 256 MiB of -cram).
     // - Enable abortable idle pre-save (3000 ms) whenever disk_enabled is active (including
     //   alongside -cram > 0 for overflow slots that exceed Tier-1 RAM or the 768 MiB floor).
     // - When disk_cache is off/disabled, args remain 100% identical to main (-cram 0).
     uint32_t cram_mib = 0;
     bool     presave_enabled = false;
+    const bool compact_kpool_arch = lower(m.arch) == "qwen4exp";
     if (disk_enabled) {
-        if (m.mmproj.empty() && !plan_is_moe_stream(p) && headroom_gib + 1e-6 >= 1.75) {
+        if (m.mmproj.empty() && !plan_is_moe_stream(p) && !compact_kpool_arch && headroom_gib + 1e-6 >= 1.75) {
             const uint32_t bounded = std::min<uint32_t>(
                 512u, (static_cast<uint32_t>((headroom_gib - 1.25) * 512.0 + 1e-3) / 64u) * 64u);
             if (bounded >= 256u) {
