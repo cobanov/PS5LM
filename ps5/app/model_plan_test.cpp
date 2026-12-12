@@ -52,6 +52,16 @@ bool has_args(const ps5lm::Plan & p, const char * flag, const char * value) {
     return it != p.args.end() && it + 1 != p.args.end() && *(it + 1) == value;
 }
 
+bool no_arg(const ps5lm::Plan & p, const char * flag) {
+    return std::find(p.args.begin(), p.args.end(), flag) == p.args.end();
+}
+
+uint32_t get_arg_u32(const ps5lm::Plan & p, const char * flag) {
+    auto it = std::find(p.args.begin(), p.args.end(), flag);
+    assert(it != p.args.end() && it + 1 != p.args.end());
+    return static_cast<uint32_t>(std::stoul(*(it + 1)));
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -310,6 +320,184 @@ int main(int argc, char ** argv) {
             unlink(f.c_str());
         }
         rmdir(dir);
+    }
+
+    // Disk cache spillover modes: "off" matches main, "on" always adds flags for chat models
+    // (never decision models or zero limit), "auto" triggers only when headroom < 0.75 GiB.
+    {
+        const ps5lm::Plan p_default = ps5lm::plan_model(c, budget);
+        const ps5lm::Plan p_off     = ps5lm::plan_model(c, budget, 65536, nullptr, ps5lm::kPromptUbatchAuto, "off", 4096, "/data/PS5LM/cache/prompts");
+        assert(p_off.args == p_default.args && p_off.why == p_default.why);
+        assert(std::find(p_off.args.begin(), p_off.args.end(), "--cache-disk") == p_off.args.end());
+
+        const ps5lm::Plan p_on = ps5lm::plan_model(c, budget, 65536, nullptr, ps5lm::kPromptUbatch, "on", 8192, "/data/PS5LM/cache/prompts");
+        assert(has_args(p_on, "--cache-disk", "/data/PS5LM/cache/prompts"));
+        assert(has_args(p_on, "--cache-disk-mib", "8192"));
+        assert(p_on.why.find(" + disk") != std::string::npos);
+
+        const ps5lm::Plan p_zero = ps5lm::plan_model(c, budget, 65536, nullptr, ps5lm::kPromptUbatch, "on", 0, "/data/PS5LM/cache/prompts");
+        assert(std::find(p_zero.args.begin(), p_zero.args.end(), "--cache-disk") == p_zero.args.end());
+        const ps5lm::Plan p_nodir = ps5lm::plan_model(c, budget, 65536, nullptr, ps5lm::kPromptUbatch, "on", 4096, "");
+        assert(std::find(p_nodir.args.begin(), p_nodir.args.end(), "--cache-disk") == p_nodir.args.end());
+
+        const ps5lm::Plan dp_on = ps5lm::plan_model(d, budget, 65536, nullptr, ps5lm::kPromptUbatch, "on", 4096, "/data/PS5LM/cache/prompts");
+        assert(std::find(dp_on.args.begin(), dp_on.args.end(), "--cache-disk") == dp_on.args.end());
+
+        const ps5lm::Plan p_auto_loose = ps5lm::plan_model(c, budget, 65536, nullptr, ps5lm::kPromptUbatch, "auto", 4096, "/data/PS5LM/cache/prompts");
+        assert(budget - p_auto_loose.total_gib >= 0.75);
+        assert(std::find(p_auto_loose.args.begin(), p_auto_loose.args.end(), "--cache-disk") == p_auto_loose.args.end());
+
+        const double tight_budget = p_auto_loose.total_gib + 0.30;
+        const ps5lm::Plan p_auto_tight = ps5lm::plan_model(c, tight_budget, 65536, nullptr, ps5lm::kPromptUbatch, "auto", 4096, "/data/PS5LM/cache/prompts");
+        assert(p_auto_tight.fits && (tight_budget - p_auto_tight.total_gib) < 0.75);
+        assert(has_args(p_auto_tight, "--cache-disk", "/data/PS5LM/cache/prompts"));
+        assert(has_args(p_auto_tight, "--cache-disk-mib", "4096"));
+        assert(has_args(p_auto_tight, "-cram", "0"));
+        assert(has_args(p_auto_tight, "--cache-disk-presave-ms", "3000"));
+
+        // Off mode stays 100% identical to main: -cram 0 and no presave flag.
+        assert(has_args(p_off, "-cram", "0"));
+        assert(no_arg(p_off, "--cache-disk-presave-ms"));
+        assert(has_args(p_auto_loose, "-cram", "0"));
+        assert(no_arg(p_auto_loose, "--cache-disk-presave-ms"));
+        assert(has_args(dp_on, "-cram", "0"));
+        assert(no_arg(dp_on, "--cache-disk-presave-ms"));
+    }
+
+    // Tight Memory-First Tier-1 headroom-gated GDDR6 RAM cache (-cram) & overflow idle pre-save (--cache-disk-presave-ms):
+    // - 2B / 9B / 14B-A3B (text-only, headroom >= 1.75 GiB): bounded -cram in [256, 512] MiB (64 MiB step,
+    //   hard-capped at 512 MiB), always preserving >= 1.50 GiB untouched for GPU/-ub/FA, plus presave 3000 for overflow slots.
+    // - 18B / 27B (headroom < 1.75 GiB): -cram 0 + --cache-disk-presave-ms 3000.
+    // - Vision models (!mmproj.empty()): NEVER -cram > 0 even with ample headroom -> -cram 0 + presave 3000.
+    {
+        auto make_hybrid = [](const char * name, uint64_t bytes, uint32_t layers, uint64_t state_bytes) {
+            ps5lm::ModelInfo m;
+            m.ok              = true;
+            m.path            = std::string("/data/PS5LM/models/") + name;
+            m.file_name       = name;
+            m.name            = name;
+            m.arch            = "qwen35";
+            m.file_bytes      = bytes;
+            m.n_layer         = layers;
+            m.full_attn_every = 4;
+            m.n_head_kv       = 4;
+            m.key_length      = 256;
+            m.value_length    = 256;
+            m.state_bytes     = state_bytes;
+            m.n_ctx_train     = 262144;
+            return m;
+        };
+
+        // 2B (~2.0 GiB weights, ample headroom ~8.0 GiB) -> hard-capped at -cram 512 + overflow presave 3000.
+        const auto m2b = make_hybrid("Qwen3.5-2B-Q8_0.gguf", 2ull << 30, 24, 32ull << 20);
+        const ps5lm::Plan p2b_off = ps5lm::plan_model(m2b, budget, 65536, nullptr, ps5lm::kPromptUbatchAuto, "off");
+        assert(p2b_off.args == ps5lm::plan_model(m2b, budget).args);
+        assert(has_args(p2b_off, "-cram", "0") && no_arg(p2b_off, "--cache-disk-presave-ms"));
+        const ps5lm::Plan p2b_on = ps5lm::plan_model(m2b, budget, 65536, nullptr, ps5lm::kPromptUbatch, "on", 4096, "/data/PS5LM/cache/prompts");
+        const double h2b = budget - p2b_on.total_gib;
+        assert(p2b_on.fits && h2b >= 5.0);
+        assert(get_arg_u32(p2b_on, "-cram") == 512u);
+        assert(h2b - (512.0 / 1024.0) >= 1.50);
+        assert(has_args(p2b_on, "--cache-disk-presave-ms", "3000"));
+
+        // 9B (~5.2 GiB weights, headroom ~4.0 GiB) -> bounded 64-MiB-aligned -cram in [256, 512] + presave 3000.
+        const auto m9b = make_hybrid("Qwen3.5-9B-Q4_K_M.gguf", 5583457484ull, 32, 80ull << 20);
+        const ps5lm::Plan p9b_on = ps5lm::plan_model(m9b, budget, 65536, nullptr, ps5lm::kPromptUbatch, "on", 4096, "/data/PS5LM/cache/prompts");
+        const double h9b = budget - p9b_on.total_gib;
+        const uint32_t cram9b = get_arg_u32(p9b_on, "-cram");
+        assert(p9b_on.fits && h9b >= 1.75);
+        assert(cram9b == 512u && (cram9b % 64u) == 0u);
+        assert(h9b - (cram9b / 1024.0) >= 1.50);
+        assert(has_args(p9b_on, "--cache-disk-presave-ms", "3000"));
+
+        // 14B-A3B (~7.6 GiB weights, headroom ~1.9 GiB) -> bounded -cram in [256, 512], leaves >= 1.50 GiB free + presave 3000.
+        const auto m14b = make_hybrid("Qwen3.5-14B-A3B-Q4_K_M.gguf", 8160437862ull, 40, 100ull << 20);
+        const ps5lm::Plan p14b_on = ps5lm::plan_model(m14b, budget, 32768, nullptr, ps5lm::kPromptUbatch, "on", 4096, "/data/PS5LM/cache/prompts");
+        const double h14b = budget - p14b_on.total_gib;
+        const uint32_t cram14b = get_arg_u32(p14b_on, "-cram");
+        assert(p14b_on.fits && h14b >= 1.75 && h14b < 3.0);
+        assert(cram14b >= 256u && cram14b <= 512u && (cram14b % 64u) == 0u);
+        assert(h14b - (cram14b / 1024.0) >= 1.50);
+        assert(has_args(p14b_on, "--cache-disk-presave-ms", "3000"));
+
+        // Exact headroom threshold boundary: 1.75 GiB -> -cram 256; 1.70 GiB -> -cram 0 + presave 3000.
+        const double b_at_175 = p14b_on.total_gib + 1.75;
+        const ps5lm::Plan p_at_175 = ps5lm::plan_model(m14b, b_at_175, 32768, p14b_on.kv_type.c_str(), ps5lm::kPromptUbatch, "on", 4096, "/data/PS5LM/cache/prompts");
+        assert(p_at_175.fits && get_arg_u32(p_at_175, "-cram") == 256u);
+        // Guard binary-float rounding right at exact 1.75 / 2.25 GiB boundaries.
+        const ps5lm::Plan p_at_175_eps = ps5lm::plan_model(m14b, b_at_175 - 1e-7, 32768, p14b_on.kv_type.c_str(), ps5lm::kPromptUbatch, "on", 4096, "/data/PS5LM/cache/prompts");
+        assert(p_at_175_eps.fits && get_arg_u32(p_at_175_eps, "-cram") == 256u);
+        const ps5lm::Plan p_at_225_eps = ps5lm::plan_model(m14b, p14b_on.total_gib + 2.25 - 1e-7, 32768, p14b_on.kv_type.c_str(), ps5lm::kPromptUbatch, "on", 4096, "/data/PS5LM/cache/prompts");
+        assert(p_at_225_eps.fits && get_arg_u32(p_at_225_eps, "-cram") == 512u);
+        assert(has_args(p_at_175, "--cache-disk-presave-ms", "3000"));
+
+        const double b_below_175 = p14b_on.total_gib + 1.70;
+        const ps5lm::Plan p_below_175 = ps5lm::plan_model(m14b, b_below_175, 32768, p14b_on.kv_type.c_str(), ps5lm::kPromptUbatch, "on", 4096, "/data/PS5LM/cache/prompts");
+        assert(p_below_175.fits && has_args(p_below_175, "-cram", "0"));
+        assert(has_args(p_below_175, "--cache-disk-presave-ms", "3000"));
+
+        // PS5 Pro budget (~13.0 GiB free out of 13.375 GiB pool): 14B STILL hard-capped at -cram 512 (>= 1.5 GiB free).
+        const double pro_budget = 13.0;
+        const ps5lm::Plan p14b_pro = ps5lm::plan_model(m14b, pro_budget, 32768, nullptr, ps5lm::kPromptUbatch, "on", 4096, "/data/PS5LM/cache/prompts");
+        assert(p14b_pro.fits && (pro_budget - p14b_pro.total_gib) >= 2.25);
+        assert(get_arg_u32(p14b_pro, "-cram") == 512u);
+        assert(pro_budget - p14b_pro.total_gib - (512.0 / 1024.0) >= 1.50);
+        assert(has_args(p14b_pro, "--cache-disk-presave-ms", "3000"));
+
+        // 18B & 27B tight models (headroom < 1.75 GiB): -cram 0 + --cache-disk-presave-ms 3000.
+        const auto m18b = make_hybrid("Qwen3.5-18B-A3B-Q4_K_M.gguf", 9771050598ull, 48, 128ull << 20);
+        const ps5lm::Plan p18b_on = ps5lm::plan_model(m18b, budget, 16384, nullptr, ps5lm::kPromptUbatch, "on", 4096, "/data/PS5LM/cache/prompts");
+        assert(p18b_on.fits && (budget - p18b_on.total_gib) < 1.75);
+        assert(has_args(p18b_on, "-cram", "0"));
+        assert(has_args(p18b_on, "--cache-disk-presave-ms", "3000"));
+
+        const auto m27b = make_hybrid("Qwen3.8-27B-UD-IQ2_M.gguf", 10243816864ull, 64, 160ull << 20);
+        const ps5lm::Plan p27b_auto = ps5lm::plan_model(m27b, budget, 16384, "q8_0", ps5lm::kPromptUbatch, "auto", 4096, "/data/PS5LM/cache/prompts");
+        assert(p27b_auto.fits && (budget - p27b_auto.total_gib) < 0.75);
+        assert(has_args(p27b_auto, "-cram", "0"));
+        assert(has_args(p27b_auto, "--cache-disk-presave-ms", "3000"));
+        const ps5lm::Plan p27b_off = ps5lm::plan_model(m27b, budget, 16384, "q8_0", ps5lm::kPromptUbatchAuto, "off");
+        assert(p27b_off.args == ps5lm::plan_model(m27b, budget, 16384, "q8_0").args);
+        assert(has_args(p27b_off, "-cram", "0") && no_arg(p27b_off, "--cache-disk-presave-ms"));
+
+        // Vision model with HUGE headroom (~7 GiB): MUST stay -cram 0 (never Tier-1 RAM per #75) + presave 3000.
+        ps5lm::ModelInfo mv = m2b;
+        mv.mmproj         = "/data/PS5LM/models/mmproj-Qwen3.5-2B-F16.gguf";
+        mv.mmproj_bytes   = 400ull << 20;
+        mv.projector_type = "qwen3vl_merger";
+        const ps5lm::Plan pv_on = ps5lm::plan_model(mv, budget, 65536, nullptr, ps5lm::kPromptUbatch, "on", 4096, "/data/PS5LM/cache/prompts");
+        assert(pv_on.fits && (budget - pv_on.total_gib) > 4.0);
+        assert(has_args(pv_on, "-cram", "0"));
+        assert(has_args(pv_on, "--cache-disk-presave-ms", "3000"));
+        const ps5lm::Plan pv_off = ps5lm::plan_model(mv, budget, 65536, nullptr, ps5lm::kPromptUbatchAuto, "off");
+        assert(pv_off.args == ps5lm::plan_model(mv, budget, 65536).args);
+        assert(has_args(pv_off, "-cram", "0") && no_arg(pv_off, "--cache-disk-presave-ms"));
+
+        // Compact-kpool qwen4exp with HUGE headroom (~8 GiB): MUST stay -cram 0 + presave 3000.
+        ps5lm::ModelInfo mq4 = m2b;
+        mq4.file_name = "Qwen4Exp-2B-Q8_0.gguf";
+        mq4.name      = "Qwen4Exp-2B-Q8_0.gguf";
+        mq4.arch      = "qwen4exp";
+        const ps5lm::Plan pq4_on = ps5lm::plan_model(mq4, budget, 65536, nullptr, ps5lm::kPromptUbatchAuto, "on", 4096, "/data/PS5LM/cache/prompts");
+        assert(pq4_on.fits && (budget - pq4_on.total_gib) > 4.0);
+        assert(has_args(pq4_on, "-cram", "0"));
+        assert(has_args(pq4_on, "--cache-disk-presave-ms", "3000"));
+        const ps5lm::Plan pq4_off = ps5lm::plan_model(mq4, budget, 65536, nullptr, ps5lm::kPromptUbatchAuto, "off");
+        assert(pq4_off.args == ps5lm::plan_model(mq4, budget, 65536).args);
+        assert(has_args(pq4_off, "-cram", "0") && no_arg(pq4_off, "--cache-disk-presave-ms"));
+
+        // Post--ub headroom_gib invariant: adaptive -ub MUST step up (>= 256) before -cram sizing;
+        // never cap -ub < 256 just to squeeze 256 MiB of -cram when post--ub headroom drops below 1.75 GiB.
+        ps5lm::ModelInfo m_ub = make_hybrid("Qwen3.5-9B-AutoUb-Q4_K_M.gguf", 5583457484ull, 32, 80ull << 20);
+        m_ub.n_ff = 17408;
+        const ps5lm::Plan p_ub64 = ps5lm::plan_model(m_ub, budget, 32768, "q8_0", 64, "off");
+        const double tight_budget = p_ub64.total_gib + 1.85; // >= 1.75 at -ub 64, < 1.75 after -ub 512 step-up
+        const ps5lm::Plan p_ub_auto = ps5lm::plan_model(m_ub, tight_budget, 32768, "q8_0", ps5lm::kPromptUbatchAuto, "on", 4096, "/data/PS5LM/cache/prompts");
+        assert(p_ub_auto.fits);
+        assert(p_ub_auto.ubatch >= 256u);
+        assert((tight_budget - p_ub_auto.total_gib) < 1.75);
+        assert(has_args(p_ub_auto, "-cram", "0"));
+        assert(has_args(p_ub_auto, "--cache-disk-presave-ms", "3000"));
     }
 
     if (argc < 2) {
