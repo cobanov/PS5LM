@@ -213,11 +213,7 @@ extern "C" int ps5lm_prompt_cache_write_ex(int channel, int op, const char * pat
             if (op == 1 && size == 0) {
                 return 1;
             }
-            if (op == 1 && !data) {
-                ch.in_call = true;
-            } else {
-                ch.in_call = true;
-            }
+            ch.in_call = true;
         } else {
             if (ch.in_xfer && path && *path && ch.active_path != path) {
                 return 0;

@@ -276,10 +276,19 @@ index ff9b22e55..c072466ad 100644
  const char * ggml_backend_vk_buffer_type_name(ggml_backend_buffer_type_t buft);
  ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size);
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index fe3ec5a9e..fa39abcde 100644
+index fe3ec5a9e..3b8ccd3fc 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -1080,6 +1080,8 @@ struct vk_device_struct {
+@@ -381,6 +381,8 @@ struct vk_queue {
+     vk::PipelineStageFlags stage_flags;
+ 
+     bool transfer_only;
++    std::atomic<uint32_t> * host_read_dirty_mask = nullptr;
++    uint32_t host_read_dirty_bit = 0u;
+ };
+ 
+ static constexpr uint32_t mul_mat_vec_max_cols = 8;
+@@ -1080,6 +1082,8 @@ struct vk_device_struct {
      bool disable_graph_optimize;
      bool xe_fa_support {};
      bool disable_narrow_mul_mat;
@@ -327,7 +336,7 @@ index 000000000..cc8a86a39
 +    return gib_per_s >= 1.0;
 +}
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index dd46f1a96..3355491d3 100644
+index dd46f1a96..34be7d648 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -1,4 +1,7 @@
@@ -347,32 +356,64 @@ index dd46f1a96..3355491d3 100644
      if (ctx->seqs.empty()) {
          if (fence) {
              ctx->p->q->handle->submit({}, fence);
-@@ -1094,6 +1097,14 @@ void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
- 
-     const uint64_t _st0 = g_vk_cpu_prof.enabled ? vk_rdtsc() : 0;
-     ctx->p->q->handle->submit(submit_infos, fence);
-+    if (mark_host_dirty) {
-+        if (auto dev = ctx->p->q->handle->device.lock()) {
-+            const uint32_t bit = (!dev->single_queue && ctx->p->q->transfer_only) ? 2u : 1u;
-+            if ((dev->host_read_dirty_mask.load(std::memory_order_relaxed) & bit) == 0u) {
-+                dev->host_read_dirty_mask.fetch_or(bit, std::memory_order_release);
-+            }
-+        }
-+    }
-     if (g_vk_cpu_prof.enabled) {
+@@ -1098,6 +1101,13 @@ void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
          g_vk_cpu_prof.cyc_submit += vk_rdtsc() - _st0;
          g_vk_cpu_prof.submits++;
-@@ -4738,6 +4749,154 @@ static bool ggml_vk_has_rebar(const vk::PhysicalDevice & physical_device) {
+     }
++    if (mark_host_dirty) {
++        vk_queue * q = ctx->p->q;
++        if (q->host_read_dirty_mask &&
++            (q->host_read_dirty_mask->load(std::memory_order_relaxed) & q->host_read_dirty_bit) == 0u) {
++            q->host_read_dirty_mask->fetch_or(q->host_read_dirty_bit, std::memory_order_release);
++        }
++    }
+ 
+     ctx->seqs.clear();
+ }
+@@ -1153,8 +1163,10 @@ std::unique_ptr<vk_queue> ggml_vk_create_queue(vk_device& device, uint32_t queue
+     std::lock_guard<std::recursive_mutex> guard(device->mutex);
+ 
+     auto q = std::make_unique<vk_queue>();
+-    q->queue_family_index = queue_family_index;
+-    q->transfer_only = transfer_only;
++    q->queue_family_index   = queue_family_index;
++    q->transfer_only        = transfer_only;
++    q->host_read_dirty_mask = &device->host_read_dirty_mask;
++    q->host_read_dirty_bit  = (!device->single_queue && transfer_only) ? 2u : 1u;
+ 
+     std::shared_ptr<vk_queue_handle> h;
+     vk::DeviceQueueInfo2 queue_info2{};
+@@ -1187,8 +1199,10 @@ std::unique_ptr<vk_queue> ggml_vk_create_aliased_queue(vk_device& device, const
+     auto q = std::make_unique<vk_queue>();
+     q->handle = source->handle;
+     q->queue_family_index = source->queue_family_index;
+-    q->stage_flags = source->stage_flags;
+-    q->transfer_only = source->transfer_only;
++    q->stage_flags          = source->stage_flags;
++    q->transfer_only        = source->transfer_only;
++    q->host_read_dirty_mask = source->host_read_dirty_mask;
++    q->host_read_dirty_bit  = source->host_read_dirty_bit;
+     q->cmd_pool.init(device, q.get());
+     return q;
+ }
+@@ -4738,6 +4752,161 @@ static bool ggml_vk_has_rebar(const vk::PhysicalDevice & physical_device) {
  
  static void ggml_vk_device_start_keepalive(vk_device& device);
  
 +void ggml_vk_ensure_host_read_coherent(vk_device & device) {
++    constexpr uint32_t kSyncingBit = 1u << 16;
 +    if (!device || device->host_read_dirty_mask.load(std::memory_order_acquire) == 0u) {
 +        return;
 +    }
 +    std::lock_guard<std::recursive_mutex> guard(device->mutex);
-+    const uint32_t mask = device->host_read_dirty_mask.exchange(0u, std::memory_order_acq_rel);
-+    if ((mask & 1u) != 0u) {
++    const uint32_t dirty = device->host_read_dirty_mask.exchange(kSyncingBit, std::memory_order_acq_rel) & 3u;
++    struct syncing_bit_guard {
++        std::atomic<uint32_t> & mask;
++        ~syncing_bit_guard() {
++            mask.fetch_and(~kSyncingBit, std::memory_order_release);
++        }
++    } syncing_guard{ device->host_read_dirty_mask };
++    if ((dirty & 1u) != 0u) {
 +        vk_context bctx = ggml_vk_begin_sync_ctx(device, device->compute_queue->cmd_pool);
 +        bctx->s->buffer->buf.pipelineBarrier(
 +            vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
@@ -383,7 +424,7 @@ index dd46f1a96..3355491d3 100644
 +            {}, {});
 +        ggml_vk_submit_sync(device, bctx, /*mark_host_dirty=*/false);
 +    }
-+    if ((mask & 2u) != 0u && !device->single_queue && device->transfer_queue) {
++    if ((dirty & 2u) != 0u && !device->single_queue && device->transfer_queue) {
 +        vk_context bctx = ggml_vk_begin_sync_ctx(device, device->transfer_queue->cmd_pool);
 +        bctx->s->buffer->buf.pipelineBarrier(
 +            vk::PipelineStageFlagBits::eTransfer,
@@ -517,7 +558,7 @@ index dd46f1a96..3355491d3 100644
  vk_device ggml_vk_get_device(size_t idx) {
      VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
  
-@@ -5779,6 +5938,8 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -5779,6 +5948,8 @@ vk_device ggml_vk_get_device(size_t idx) {
              device->mmvq_mode = 1;
          }
  
@@ -526,7 +567,7 @@ index dd46f1a96..3355491d3 100644
          // publish the device only when it is fully built
          vk_instance.devices[idx] = device;
  
-@@ -14583,6 +14744,25 @@ bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggm
+@@ -14583,6 +14754,25 @@ bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggm
      UNUSED(buffer);
  }
  
@@ -935,10 +976,10 @@ index f2d8e6192..89fb3c9fd 100644
  }
 diff --git a/tools/server/server-disk-io.h b/tools/server/server-disk-io.h
 new file mode 100644
-index 000000000..32f92b68e
+index 000000000..c22e06d09
 --- /dev/null
 +++ b/tools/server/server-disk-io.h
-@@ -0,0 +1,1747 @@
+@@ -0,0 +1,1736 @@
 +// Disk Cache v2 Fast Streaming Engine I/O primitives (patches/0043):
 +//   - Chunk-boundary-independent fast_hash64: portable 4-lane 64-bit word hash
 +//     plus SSE4.2 3-way hardware _mm_crc32_u64 (target("sse4.2")) on x86_64/PS5.
@@ -962,6 +1003,7 @@ index 000000000..32f92b68e
 +#include <cstring>
 +#include <deque>
 +#include <filesystem>
++#include <memory>
 +#include <mutex>
 +#include <string>
 +#include <thread>
@@ -1414,7 +1456,7 @@ index 000000000..32f92b68e
 +
 +inline void copy_to_dst(void * dst, const void * src, size_t len, bool dst_is_cached, bool allow_nt = true) {
 +#if SERVER_DISK_IO_HAS_X86_AVX2
-+    if (!dst_is_cached && allow_nt && len >= 4096u && nt_copy_enabled()) {
++    if (!dst_is_cached && allow_nt && len >= 65536u && nt_copy_enabled()) {
 +        copy_nt_avx2(dst, src, len);
 +        return;
 +    }
@@ -1873,14 +1915,15 @@ index 000000000..32f92b68e
 +        hash_.reset();
 +        alloc_bytes_.store(0, std::memory_order_relaxed);
 +
++        slots_.clear();
 +        slots_.resize(max_slots_);
 +        size_t cap_sum = 0;
 +        for (size_t i = 0; i < max_slots_; ++i) {
-+            slots_[i].data.resize(slot_cap_);
++            slots_[i].data.reset(new uint8_t[slot_cap_]);
 +            slots_[i].pos   = 0;
 +            slots_[i].len   = 0;
 +            slots_[i].ready = false;
-+            cap_sum += slots_[i].data.capacity();
++            cap_sum += slot_cap_;
 +        }
 +        alloc_bytes_.store(cap_sum, std::memory_order_relaxed);
 +
@@ -1889,10 +1932,10 @@ index 000000000..32f92b68e
 +        } catch (...) {
 +            sync_fallback_ = true;
 +            for (size_t i = 1; i < slots_.size(); ++i) {
-+                std::vector<uint8_t>().swap(slots_[i].data);
++                slots_[i].data.reset();
 +            }
 +            slots_.resize(1);
-+            alloc_bytes_.store(slots_[0].data.capacity(), std::memory_order_relaxed);
++            alloc_bytes_.store(slots_[0].data ? slot_cap_ : 0, std::memory_order_relaxed);
 +        }
 +        return true;
 +    }
@@ -1907,7 +1950,7 @@ index 000000000..32f92b68e
 +            while (size > 0) {
 +                if (s.pos < s.len) {
 +                    const size_t take = std::min(size, s.len - s.pos);
-+                    const uint8_t * src = s.data.data() + s.pos;
++                    const uint8_t * src = s.data.get() + s.pos;
 +                    hash_.update(src, take);
 +                    server_disk_io_detail::copy_to_dst(out, src, take, dst_is_cached_);
 +                    bytes_read_          += take;
@@ -1918,7 +1961,7 @@ index 000000000..32f92b68e
 +                    continue;
 +                }
 +                s.pos = 0;
-+                const int64_t got = server_disk_io_detail::posix_read_once(fd_, s.data.data(), slot_cap_);
++                const int64_t got = server_disk_io_detail::posix_read_once(fd_, s.data.get(), slot_cap_);
 +                if (got <= 0) {
 +                    s.len = 0;
 +                    if (got < 0) {
@@ -1940,7 +1983,7 @@ index 000000000..32f92b68e
 +            Slot & s = slots_[active_slot_];
 +            const size_t avail  = s.len - s.pos;
 +            const size_t take   = std::min(size, avail);
-+            const uint8_t * src = s.data.data() + s.pos;
++            const uint8_t * src = s.data.get() + s.pos;
 +            hash_.update(src, take);
 +            server_disk_io_detail::copy_to_dst(out, src, take, dst_is_cached_);
 +            bytes_read_          += take;
@@ -1968,7 +2011,7 @@ index 000000000..32f92b68e
 +                return false;
 +            }
 +            s.pos = 0;
-+            const int64_t got = server_disk_io_detail::posix_read_once(fd_, s.data.data(), slot_cap_);
++            const int64_t got = server_disk_io_detail::posix_read_once(fd_, s.data.get(), slot_cap_);
 +            if (got < 0) {
 +                s.len = 0;
 +                io_error_ = true;
@@ -2040,7 +2083,7 @@ index 000000000..32f92b68e
 +            thread_.join();
 +        }
 +        for (auto & s : slots_) {
-+            std::vector<uint8_t>().swap(s.data);
++            s.data.reset();
 +            s.pos   = 0;
 +            s.len   = 0;
 +            s.ready = false;
@@ -2061,10 +2104,10 @@ index 000000000..32f92b68e
 +
 +private:
 +    struct Slot {
-+        std::vector<uint8_t> data;
-+        size_t               pos   = 0;
-+        size_t               len   = 0;
-+        bool                 ready = false;
++        std::unique_ptr<uint8_t[]> data;
++        size_t                     pos   = 0;
++        size_t                     len   = 0;
++        bool                       ready = false;
 +    };
 +
 +    bool acquire_slot() {
@@ -2105,7 +2148,7 @@ index 000000000..32f92b68e
 +                }
 +                idx = prod_idx_;
 +            }
-+            const int64_t got = server_disk_io_detail::posix_read_once(fd_, slots_[idx].data.data(), slot_cap_);
++            const int64_t got = server_disk_io_detail::posix_read_once(fd_, slots_[idx].data.get(), slot_cap_);
 +            {
 +                std::lock_guard<std::mutex> lock(mu_);
 +                if (got < 0) {
@@ -2266,7 +2309,7 @@ index 000000000..32f92b68e
 +//   - Producer computes 32 KiB L1-hot SSE4.2 CRC32C right after memcpy/fill (eliminating
 +//     GDDR6 double-read and worker hash races) while consumer streams over FTP/POSIX I/O.
 +//   - Exposes acquire_write_buf()/commit_write_buf() for zero-staging non-UMA DMA.
-+//   - Immediately releases all ring buffers via swap() in finish()/abort() -> 0 B idle RAM.
++//   - Immediately releases all ring buffers via reset() in finish()/abort() -> 0 B idle RAM.
 +//   - Falls back synchronously if worker thread spawn fails.
 +class async_disk_stream_writer {
 +public:
@@ -2302,7 +2345,6 @@ index 000000000..32f92b68e
 +        bytes_         = 0;
 +        eof_           = false;
 +        stopping_      = false;
-+        worker_busy_   = false;
 +        sync_fallback_ = false;
 +        failed_.store(false, std::memory_order_relaxed);
 +        alloc_bytes_.store(0, std::memory_order_relaxed);
@@ -2326,7 +2368,8 @@ index 000000000..32f92b68e
 +            }
 +        }
 +
-+        slots_.assign(max_slots_, {});
++        slots_.clear();
++        slots_.resize(max_slots_);
 +        slot_lens_.assign(max_slots_, 0);
 +        free_q_.clear();
 +        ready_q_.clear();
@@ -2362,7 +2405,7 @@ index 000000000..32f92b68e
 +            size_t avail = slot_size_ - used;
 +            size_t take  = std::min(size, avail);
 +            size_t done  = 0;
-+            uint8_t * dst = slots_[active_idx_].data() + used;
++            uint8_t * dst = slots_[active_idx_].get() + used;
 +            while (done < take) {
 +                const size_t sub = std::min(take - done, kL1HashChunk);
 +                std::memcpy(dst + done, p + done, sub);
@@ -2416,7 +2459,7 @@ index 000000000..32f92b68e
 +        if (out_avail) {
 +            *out_avail = slot_size_ - cur_used;
 +        }
-+        return slots_[active_idx_].data() + cur_used;
++        return slots_[active_idx_].get() + cur_used;
 +    }
 +
 +    bool commit_write_buf(size_t written) {
@@ -2430,8 +2473,11 @@ index 000000000..32f92b68e
 +        if (written == 0) {
 +            return true;
 +        }
++        if (!slots_[active_idx_]) {
++            return false;
++        }
 +        constexpr size_t kL1HashChunk = 32u << 10;
-+        const uint8_t * ptr = slots_[active_idx_].data() + used;
++        const uint8_t * ptr = slots_[active_idx_].get() + used;
 +        size_t done = 0;
 +        while (done < written) {
 +            const size_t sub = std::min(written - done, kL1HashChunk);
@@ -2446,11 +2492,7 @@ index 000000000..32f92b68e
 +        return true;
 +    }
 +
-+    uint64_t checksum() {
-+        if (open_ && !sync_fallback_) {
-+            std::unique_lock<std::mutex> lock(mu_);
-+            cv_idle_.wait(lock, [&]() { return !worker_busy_ && (ready_q_.empty() || stopping_); });
-+        }
++    uint64_t checksum() const {
 +        return hash_.checksum();
 +    }
 +
@@ -2461,7 +2503,7 @@ index 000000000..32f92b68e
 +        bool ok = !failed_.load(std::memory_order_acquire);
 +        if (ok && active_idx_ < slot_lens_.size() && slot_lens_[active_idx_] > 0) {
 +            if (sync_fallback_) {
-+                ok = flush_raw(slots_[active_idx_].data(), slot_lens_[active_idx_]);
++                ok = flush_raw(slots_[active_idx_].get(), slot_lens_[active_idx_]);
 +                slot_lens_[active_idx_] = 0;
 +            } else {
 +                std::lock_guard<std::mutex> lock(mu_);
@@ -2532,7 +2574,6 @@ index 000000000..32f92b68e
 +            }
 +            cv_ready_.notify_all();
 +            cv_free_.notify_all();
-+            cv_idle_.notify_all();
 +            if (worker_.joinable()) {
 +                worker_.join();
 +            }
@@ -2567,19 +2608,15 @@ index 000000000..32f92b68e
 +
 +private:
 +    void ensure_active_slot_alloc() {
-+        if (slots_[active_idx_].capacity() < slot_size_) {
-+            const size_t before = slots_[active_idx_].capacity();
-+            slots_[active_idx_].resize(slot_size_);
-+            const size_t after = slots_[active_idx_].capacity();
-+            if (after > before) {
-+                alloc_bytes_.fetch_add(after - before, std::memory_order_relaxed);
-+            }
++        if (!slots_[active_idx_]) {
++            slots_[active_idx_].reset(new uint8_t[slot_size_]);
++            alloc_bytes_.fetch_add(slot_size_, std::memory_order_relaxed);
 +        }
 +    }
 +
 +    bool submit_active_slot() {
 +        if (sync_fallback_) {
-+            const bool ok = flush_raw(slots_[active_idx_].data(), slot_lens_[active_idx_]);
++            const bool ok = flush_raw(slots_[active_idx_].get(), slot_lens_[active_idx_]);
 +            slot_lens_[active_idx_] = 0;
 +            if (!ok) {
 +                failed_.store(true, std::memory_order_release);
@@ -2623,32 +2660,27 @@ index 000000000..32f92b68e
 +                }
 +                idx = ready_q_.front();
 +                ready_q_.pop_front();
-+                worker_busy_ = true;
 +            }
 +            const size_t len = slot_lens_[idx];
 +            bool ok = !failed_.load(std::memory_order_acquire);
 +            if (ok && len > 0) {
-+                ok = flush_raw(slots_[idx].data(), len);
++                ok = flush_raw(slots_[idx].get(), len);
 +            }
 +            slot_lens_[idx] = 0;
 +            {
 +                std::lock_guard<std::mutex> lock(mu_);
-+                worker_busy_ = false;
 +                if (!ok) {
 +                    failed_.store(true, std::memory_order_release);
 +                }
 +                free_q_.push_back(idx);
 +                cv_free_.notify_one();
-+                if (ready_q_.empty()) {
-+                    cv_idle_.notify_all();
-+                }
 +            }
 +        }
 +    }
 +
 +    void release_slots() {
 +        for (auto & s : slots_) {
-+            std::vector<uint8_t>().swap(s);
++            s.reset();
 +        }
 +        slots_.clear();
 +        slot_lens_.clear();
@@ -2670,11 +2702,10 @@ index 000000000..32f92b68e
 +    bool                             sync_fallback_ = false;
 +    size_t                           bytes_         = 0;
 +    size_t                           active_idx_    = 2;
-+    std::vector<std::vector<uint8_t>> slots_;
++    std::vector<std::unique_ptr<uint8_t[]>> slots_;
 +    std::vector<size_t>              slot_lens_;
 +    std::deque<size_t>               free_q_;
 +    std::deque<size_t>               ready_q_;
-+    bool                             worker_busy_   = false;
 +    bool                             eof_           = false;
 +    bool                             stopping_      = false;
 +    std::atomic<bool>                failed_        { false };
@@ -2682,12 +2713,11 @@ index 000000000..32f92b68e
 +    std::mutex                       mu_;
 +    std::condition_variable          cv_free_;
 +    std::condition_variable          cv_ready_;
-+    std::condition_variable          cv_idle_;
 +    std::thread                      worker_;
 +    disk_fast_hasher                 hash_;
 +};
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index a7ffd9f46..2ef3963de 100644
+index a7ffd9f46..f47fa8104 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -5,23 +5,24 @@
@@ -3256,7 +3286,7 @@ index a7ffd9f46..2ef3963de 100644
          return false;
      }
 +    auto write_cancellable = [&](const uint8_t * ptr, size_t sz) -> bool {
-+        constexpr size_t kStep = 1u << 20;
++        constexpr size_t kStep = 4u << 20;
 +        size_t off = 0;
 +        while (off < sz) {
 +            if (is_cancelled()) {
@@ -3325,7 +3355,7 @@ index a7ffd9f46..2ef3963de 100644
          return false;
      }
 +    auto read_cancellable = [&](uint8_t * ptr, size_t sz) -> bool {
-+        constexpr size_t kStep = 1u << 20;
++        constexpr size_t kStep = 4u << 20;
 +        size_t off = 0;
 +        while (off < sz) {
 +            if (is_cancelled()) {
@@ -3780,7 +3810,7 @@ index a7ffd9f46..2ef3963de 100644
 -                        SRV_ERR("failed to restore disk state with size %zu\n", size_tgt);
 -                        ok = false;
 +                    // dst_is_cached=false ensures WC VRAM host_ptr is NEVER read back for hashing.
-+                    if (allow_prefetch && expected_size >= (4u << 20)) {
++                    if (allow_prefetch && expected_size >= (8u << 20)) {
 +                        prefetch_disk_stream_reader reader(kDiskAsyncSlotSize, /*max_slots=*/2, /*dst_is_cached=*/false);
 +                        return run_reader(reader);
                      }
@@ -3810,7 +3840,7 @@ index a7ffd9f46..2ef3963de 100644
 +                    const size_t size_dft = it_best->disk_size_dft;
 +
 +                    ok = read_disk_blob(path, size_tgt, size_dft, it_best->disk_hash_tgt, tmp_tgt, tmp_dft,
-+                                        /*use_prefetch=*/(allow_prefetch && (size_tgt + size_dft) >= (4u << 20)));
++                                        /*use_prefetch=*/(allow_prefetch && (size_tgt + size_dft) >= (8u << 20)));
 +                    if (!ok) {
 +                        SRV_WRN("prompt-cache: disk blob integrity check failed for %s, discarding corrupted entry\n",
 +                                path.c_str());

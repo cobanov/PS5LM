@@ -64,6 +64,8 @@ struct HookState {
     std::string ch_paths[kMockHookChannels];
     int calls_per_channel[kMockHookChannels] = { 0, 0, 0 };
     int op1_delay_us = 0;
+    bool block_op1 = false;
+    bool op1_entered = false;
     std::atomic<int> total_op1_calls{ 0 };
 };
 
@@ -88,6 +90,8 @@ void reset_hook(bool enabled) {
     g_hook.fail_channel     = -1;
     g_hook.fail_after_bytes = 0;
     g_hook.op1_delay_us = 0;
+    g_hook.block_op1    = false;
+    g_hook.op1_entered  = false;
     g_hook.total_op1_calls.store(0);
 }
 
@@ -215,6 +219,11 @@ extern "C" int ps5lm_prompt_cache_write_ex(int channel, int op, const char * pat
                 ++g_hook.in_flight;
                 if (g_hook.in_flight > g_hook.max_parallel) {
                     g_hook.max_parallel = g_hook.in_flight;
+                }
+                if (g_hook.block_op1) {
+                    g_hook.op1_entered = true;
+                    g_hook.cv.notify_all();
+                    g_hook.cv.wait_for(lock, std::chrono::seconds(5), [&]() { return !g_hook.block_op1; });
                 }
                 if (g_hook.require_parallel > 1) {
                     if (g_hook.in_flight >= g_hook.require_parallel) {
@@ -1173,9 +1182,9 @@ void test_finish_preserves_existing_final_and_nt_copy(const TempDir & tmp) {
         assert(g_hook.calls_per_channel[2] > 0);
     }
 
-    // 3. copy_to_dst AVX2 NT vs cached memcpy across alignments 0..63 and sizes 0..65537.
+    // 3. copy_to_dst AVX2 NT (>= 64 KiB) vs cached memcpy across alignments 0..63 and sizes 0..131091.
     {
-        const std::vector<size_t> sizes = { 0, 1, 7, 31, 32, 63, 64, 511, 4095, 4096, 4097, 8209, 65537 };
+        const std::vector<size_t> sizes = { 0, 1, 7, 31, 32, 63, 64, 511, 4095, 4096, 4097, 8209, 65535, 65536, 65537, 131072 + 19 };
         for (size_t align = 0; align < 64; align += 7) {
             for (const size_t sz : sizes) {
                 const auto src_pat = make_pattern(sz + 128, 0xA11CE500ULL + sz + align);
@@ -1268,6 +1277,125 @@ void test_finish_preserves_existing_final_and_nt_copy(const TempDir & tmp) {
 
     std::puts("  [ok] finish preserves final_path_, zero-copy async writer, AVX2 NT copy, prefetch reader");
 }
+
+void test_chunked_direct_read_and_nonblocking_checksum(const TempDir & tmp) {
+    // 1. Small header + 4 MiB chunked reads achieve >95% direct_read_bytes (vs 0% with 1 MiB steps
+    //    when 64 KiB reader buf_ holds 65,484 B residual header bytes).
+    {
+        reset_hook(false);
+        constexpr size_t kHeaderBytes  = 52u;
+        constexpr size_t kPayloadBytes = 8u << 20;
+        const auto header  = make_pattern(kHeaderBytes, 0x1111222233334444ULL);
+        const auto payload = make_pattern(kPayloadBytes, 0x5555666677778888ULL);
+        const std::string p = (tmp.path / "chunked_direct_read.chk").string();
+        uint64_t expected_hash = 0;
+        {
+            disk_stream_writer w(kDiskWriterBufSize);
+            assert(w.open(p));
+            assert(w.write(header.data(), header.size()));
+            assert(w.write(payload.data(), payload.size()));
+            expected_hash = w.checksum();
+            assert(w.write(&expected_hash, sizeof(expected_hash)));
+            assert(w.finish());
+        }
+
+        // 4 MiB step: draining 65,484 B residual leaves > 4 MiB - 64 KiB >= 1 MiB -> >95% direct reads.
+        {
+            disk_stream_reader r(64u << 10, /*dst_is_cached=*/true);
+            assert(r.open(p));
+            std::vector<uint8_t> got_hdr(kHeaderBytes);
+            assert(r.read(got_hdr.data(), got_hdr.size()));
+            assert(got_hdr == header);
+
+            std::vector<uint8_t> got_payload(kPayloadBytes);
+            constexpr size_t kStep4M = 4u << 20;
+            for (size_t off = 0; off < kPayloadBytes; off += kStep4M) {
+                const size_t n = std::min(kStep4M, kPayloadBytes - off);
+                assert(r.read(got_payload.data() + off, n));
+            }
+            const uint64_t computed = r.checksum();
+            uint64_t footer = 0;
+            assert(r.read(&footer, sizeof(footer)));
+            assert(computed == expected_hash);
+            assert(footer == expected_hash);
+            assert(r.at_eof());
+            assert(got_payload == payload);
+            assert(r.direct_read_bytes() * 100 > kPayloadBytes * 95);
+            r.close();
+        }
+    }
+
+    // 2. async_disk_stream_writer::checksum() returns immediately while worker is blocked in a slow sink.
+    {
+        reset_hook(true);
+        struct UnblockGuard {
+            ~UnblockGuard() {
+                std::lock_guard<std::mutex> lock(g_hook.mu);
+                g_hook.block_op1 = false;
+                g_hook.cv.notify_all();
+            }
+        } unblock_guard;
+
+        {
+            std::lock_guard<std::mutex> lock(g_hook.mu);
+            g_hook.block_op1 = true;
+        }
+
+        const size_t first_slot = 512u << 10;
+        const size_t extra_tail = 12345u;
+        const auto data = make_pattern(first_slot + extra_tail, 0x9999AAAABBBBCCCCULL);
+        const uint64_t expected_hash = fast_hash64(data.data(), data.size());
+        const std::string p = (tmp.path / "nonblocking_checksum.seq").string();
+
+        async_disk_stream_writer aw(first_slot, /*max_slots=*/2, /*channel=*/0);
+        assert(aw.open(p));
+        // Fills slot 0 and dispatches to worker thread, which blocks inside mock op=1.
+        assert(aw.write(data.data(), first_slot));
+        {
+            std::unique_lock<std::mutex> lock(g_hook.mu);
+            const bool entered = g_hook.cv.wait_for(
+                lock, std::chrono::seconds(3), [&]() { return g_hook.op1_entered; });
+            assert(entered);
+        }
+        // Write tail into slot 1 while slot 0 is still blocked in the sink.
+        assert(aw.write(data.data() + first_slot, extra_tail));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint64_t got_hash = aw.checksum();
+        const auto t1 = std::chrono::steady_clock::now();
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+        assert(got_hash == expected_hash);
+        {
+            std::lock_guard<std::mutex> lock(g_hook.mu);
+            // Deterministically proves checksum() did not wait for the blocked sink.
+            assert(g_hook.block_op1);
+            assert(g_hook.in_flight > 0);
+        }
+        assert(elapsed_ms < 1000);
+
+        {
+            std::lock_guard<std::mutex> lock(g_hook.mu);
+            g_hook.block_op1 = false;
+        }
+        g_hook.cv.notify_all();
+
+        assert(aw.finish());
+        assert(aw.ring_capacity_bytes() == 0);
+        assert(aw.checksum() == expected_hash);
+
+        disk_stream_reader r(kDiskReaderBufSize, /*dst_is_cached=*/true);
+        assert(r.open(p));
+        std::vector<uint8_t> got(data.size());
+        assert(r.read(got.data(), got.size()));
+        assert(r.at_eof());
+        assert(r.checksum() == expected_hash);
+        assert(got == data);
+        r.close();
+    }
+
+    std::puts("  [ok] 4 MiB chunked direct reads (>95%) and non-blocking async checksum()");
+}
 }  // namespace
 
 int main() {
@@ -1282,6 +1410,7 @@ int main() {
     test_slab_hash_and_zero_idle_retention(tmp);
     test_async_disk_stream_writer_ring(tmp);
     test_finish_preserves_existing_final_and_nt_copy(tmp);
+    test_chunked_direct_read_and_nonblocking_checksum(tmp);
     std::puts("disk_cache_v2_test: ALL PASSED");
     return 0;
 }
