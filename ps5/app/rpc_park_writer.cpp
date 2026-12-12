@@ -39,7 +39,7 @@ extern "C" int ps5lm_rpc_park_write(int op, const char * path, const void * data
         case 0: {
             for (int attempt = 0; attempt < 2; ++attempt) {
                 if (!g_connected) {
-                    g_connected = ps5lm::connect_ftp_writer(g_ftp, error);
+                    g_connected = ps5lm::connect_ftp_writer(g_ftp, error, /*prefer_own=*/true);
                     if (!g_connected) {
                         if (Clock::now() - g_said_none > std::chrono::minutes(1)) {
                             g_said_none = Clock::now();
@@ -67,13 +67,13 @@ extern "C" int ps5lm_rpc_park_write(int op, const char * path, const void * data
                 g_bytes += size;
                 return 1;
             }
-            g_connected = false;
+            drop();
             ps5lm::log_line("fleet: writing %s through ftpsrv failed: %s%s\n", path, error.c_str(),
                             ps5lm::ftp_disk_full(error) ? " (the disk is full)" : "");
             return 0;
         case 2: {
             if (!g_ftp.end(error)) {
-                g_connected = false;
+                drop();
                 ps5lm::log_line("fleet: ftpsrv did not confirm %s: %s%s\n", path, error.c_str(),
                                 ps5lm::ftp_disk_full(error) ? " (the disk is full)" : "");
                 return 0;
@@ -86,7 +86,8 @@ extern "C" int ps5lm_rpc_park_write(int op, const char * path, const void * data
             return 1;
         }
         default:
-            drop();  // the transfer ends with the connection; the worker removes the piece
+            g_ftp.abort();
+            g_connected = g_ftp.is_connected();
             return 1;
     }
 }

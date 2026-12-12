@@ -28,6 +28,11 @@ jobs:
           mkdir -p build
           c++ -std=c++17 -O1 ps5/app/model_plan_test.cpp ps5/app/model_plan.cpp -o build/model_plan_test
           build/model_plan_test
+      - name: FtpWriter and PS5W protocol host regression test
+        run: |
+          mkdir -p build
+          c++ -std=c++17 -O1 -pthread ps5/app/ftp_writer_test.cpp ps5/app/ftp_writer.cpp -o build/ftp_writer_test
+          timeout --kill-after=10 60 build/ftp_writer_test
       - name: Log sink regression test (prints never wait for the log file)
         run: |
           mkdir -p build
