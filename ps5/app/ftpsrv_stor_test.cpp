@@ -22,8 +22,23 @@ extern "C" {
 #include <sys/prctl.h>
 #endif
 #include <fcntl.h>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <sys/resource.h>
 #include <unistd.h>
+
+#ifndef PS5W_IDLE_TRIM_MS
+#define PS5W_IDLE_TRIM_MS 60000
+#endif
+
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define PS5LM_TEST_HAS_SANITIZER 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define PS5LM_TEST_HAS_SANITIZER 1
+#endif
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -193,19 +208,44 @@ bool wait_port_ready(uint16_t port, pid_t child_pid) {
     return false;
 }
 
+#if defined(__linux__) && !defined(PS5LM_TEST_HAS_SANITIZER) && !defined(FTPSRV_FAULT_INJECT)
+long read_proc_rss_kib(pid_t pid) {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/%ld/status", static_cast<long>(pid));
+    FILE * fp = std::fopen(path, "r");
+    if (!fp) {
+        return -1;
+    }
+    char line[256];
+    long rss = -1;
+    while (std::fgets(line, sizeof(line), fp)) {
+        if (std::strncmp(line, "VmRSS:", 6) == 0) {
+            rss = std::strtol(line + 6, nullptr, 10);
+            break;
+        }
+    }
+    std::fclose(fp);
+    return rss;
+}
+#endif
+
 struct RealFtpServer {
     ChildGuard child_guard;
     uint16_t   port = 0;
 
-    bool start() {
+    bool start(unsigned watchdog_secs = 30) {
         port = pick_free_port();
         std::fflush(nullptr);
         const pid_t parent_pid = ::getpid();
         const pid_t child      = ::fork();
         assert(child >= 0);
         if (child == 0) {
-            arm_child_watchdog(parent_pid, 30);
+            arm_child_watchdog(parent_pid, watchdog_secs);
             ::signal(SIGPIPE, SIG_IGN);
+#if defined(__linux__) && defined(__GLIBC__) && !defined(PS5LM_TEST_HAS_SANITIZER) && !defined(FTPSRV_FAULT_INJECT)
+            (void) ::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+            (void) ::malloc_trim(0);
+#endif
             ftp_serve(port, 0);
             _exit(0);
         }
@@ -608,6 +648,8 @@ void test_ps5w_flags_validation_high_fd_and_idle_trim() {
     const std::string keep_fn  = dir + "/keep_resume.bin";
     const std::string bye_fn   = dir + "/bye_abort.part";
     const std::string ovf_fn   = dir + "/overflow.part";
+    const std::string rec_fn   = dir + "/recreated.part";
+    const std::string rec_new  = dir + "/recreated.new";
     const std::string big1_fn  = dir + "/big1.bin";
     const std::string big2_fn  = dir + "/big2.bin";
     const std::string high_fn  = dir + "/high_fd.bin";
@@ -767,11 +809,58 @@ void test_ps5w_flags_validation_high_fd_and_idle_trim() {
         ::close(sfd);
         ::close(cfd);
         assert(::stat(ovf_fn.c_str(), &st) != 0);
+
+        // 2e. Delayed abort must NOT unlink a newly recreated inode at the same path.
+        sfd = connect_raw_ps5w(cfd);
+        rb.len1 = static_cast<uint32_t>(rec_fn.size());
+        assert(::send(sfd, &rb, sizeof(rb), 0) == sizeof(rb));
+        assert(::send(sfd, rec_fn.data(), rec_fn.size(), 0) == static_cast<ssize_t>(rec_fn.size()));
+        assert(::send(sfd, &rd, sizeof(rd), 0) == sizeof(rd));
+        assert(::send(sfd, "old!", 4, 0) == 4);
+        struct stat old_st{};
+        bool        old_seen = false;
+        for (int i = 0; i < 200; ++i) {
+            if (::lstat(rec_fn.c_str(), &old_st) == 0) {
+                old_seen = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        assert(old_seen);
+
+        // Atomically replace rec_fn with a brand-new inode while old transfer is still open.
+        const std::string keep_payload = "recreated_new_file_data";
+        {
+            const int nfd = ::open(rec_new.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            assert(nfd >= 0);
+            assert(::write(nfd, keep_payload.data(), keep_payload.size()) ==
+                   static_cast<ssize_t>(keep_payload.size()));
+            ::close(nfd);
+        }
+        assert(::rename(rec_new.c_str(), rec_fn.c_str()) == 0);
+        struct stat new_st{};
+        assert(::lstat(rec_fn.c_str(), &new_st) == 0);
+        assert(new_st.st_ino != old_st.st_ino);
+
+        // Abort the old transfer; inode mismatch must preserve the newly created file.
+        Req rabort{ 0x57355350u, 1u, 4u, 0u, 0u, 0u, 0u };
+        assert(::send(sfd, &rabort, sizeof(rabort), 0) == sizeof(rabort));
+        assert(::recv(sfd, &rsp, sizeof(rsp), MSG_WAITALL) == sizeof(rsp));
+        assert(rsp.magic == 0x52355350u && rsp.status == 0);
+        ::close(sfd);
+        ::close(cfd);
+
+        struct stat after_st{};
+        assert(::lstat(rec_fn.c_str(), &after_st) == 0);
+        assert(after_st.st_dev == new_st.st_dev && after_st.st_ino == new_st.st_ino);
+        const auto kept = read_file_all(rec_fn);
+        assert(kept.size() == keep_payload.size() &&
+               std::memcmp(kept.data(), keep_payload.data(), keep_payload.size()) == 0);
     }
 
     srv.stop();
 
-    // 3. High-FD (>= 1030) poll() safety + 5.3 s idle stor_buf2 trim & multi-block reuse.
+    // 3. High-FD (>= 1030) poll() safety + PS5W_IDLE_TRIM_MS stor_buf2 trim & multi-block reuse.
     {
         std::vector<int> dummy_fds;
         rlimit           rl{};
@@ -794,23 +883,43 @@ void test_ps5w_flags_validation_high_fd_and_idle_trim() {
             }
         }
 
+        const unsigned idle_watchdog =
+            std::max<unsigned>(30u, static_cast<unsigned>(PS5W_IDLE_TRIM_MS / 1000) + 30u);
         RealFtpServer srv_high;
-        assert(srv_high.start());
+        assert(srv_high.start(idle_watchdog));
 
         ps5lm::FtpWriter ftp("127.0.0.1", srv_high.port);
         ftp.set_timeout(15);
         ftp.enable_fast_stream(true);
         std::string error;
 
-        const auto big1 = make_pattern(5u * 1024u * 1024u + 111u, 0x11u);
+        // Write > 8 MiB so the full 4 MiB stor_buf2 is allocated and faulted into RSS.
+        const auto big1 = make_pattern(9u * 1024u * 1024u + 111u, 0x11u);
         assert(ftp.write_at(big1_fn, 0, reinterpret_cast<const char *>(big1.data()), big1.size(), error));
         assert(ftp.fast_stream_active());
+#if defined(__linux__) && !defined(PS5LM_TEST_HAS_SANITIZER)
+        const long rss_before = read_proc_rss_kib(srv_high.child_guard.pid);
+        assert(rss_before > 0);
+#endif
 
-        // Trigger 5 s idle poll() timeout -> stor_buf2 freed; stream MUST stay open.
-        std::this_thread::sleep_for(std::chrono::milliseconds(5300));
-        assert(ftp.write_at(big2_fn, 0, reinterpret_cast<const char *>(big1.data()), big1.size(), error));
+        // Trigger PS5W_IDLE_TRIM_MS idle poll() timeout -> stor_buf2 freed and server
+        // transitions to poll(..., -1); stream MUST stay open.
+        std::this_thread::sleep_for(std::chrono::milliseconds(PS5W_IDLE_TRIM_MS + 300));
+#if defined(__linux__) && !defined(PS5LM_TEST_HAS_SANITIZER)
+        long rss_after = read_proc_rss_kib(srv_high.child_guard.pid);
+        for (int i = 0; i < 50 && (rss_after < 0 || rss_before - rss_after < 2048); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            rss_after = read_proc_rss_kib(srv_high.child_guard.pid);
+        }
+        assert(rss_after > 0);
+        assert(rss_before - rss_after >= 2048);
+#endif
+
+        // Subsequent > 8 MiB save must cleanly reallocate stor_buf2 on the same live stream.
+        const auto big2 = make_pattern(9u * 1024u * 1024u + 222u, 0x22u);
+        assert(ftp.write_at(big2_fn, 0, reinterpret_cast<const char *>(big2.data()), big2.size(), error));
         assert(ftp.fast_stream_active());
-        assert(read_file_all(big2_fn) == big1);
+        assert(read_file_all(big2_fn) == big2);
 
         // Also test non-PS5W FTP fallback at high FDs (> 1024).
         ps5lm::FtpWriter ftp_legacy("127.0.0.1", srv_high.port);
@@ -825,7 +934,8 @@ void test_ps5w_flags_validation_high_fd_and_idle_trim() {
         }
     }
 
-    cleanup_dir(dir, { "keep_resume.bin", "bye_abort.part", "overflow.part", "big1.bin", "big2.bin", "high_fd.bin" });
+    cleanup_dir(dir, { "keep_resume.bin", "bye_abort.part", "overflow.part", "recreated.part", "recreated.new",
+                       "big1.bin", "big2.bin", "high_fd.bin" });
 }
 #endif
 
@@ -842,6 +952,10 @@ bool send_payload(const char * path, int port) {
 
 int main() {
     ::signal(SIGPIPE, SIG_IGN);
+#if defined(__linux__) && defined(__GLIBC__) && !defined(PS5LM_TEST_HAS_SANITIZER) && !defined(FTPSRV_FAULT_INJECT)
+    // Keep 4 MiB ftpsrv staging buffers mmap-backed across fork() so idle trim is observable via VmRSS.
+    (void) ::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
 #ifdef FTPSRV_FAULT_INJECT
     test_fault_injection_enobufs_oom_enospc();
     std::puts("ftpsrv_fault_test: ok");

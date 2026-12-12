@@ -70,17 +70,6 @@ std::mutex        g_log_mu;
 bool              g_said_used = false;
 Clock::time_point g_said_none{};
 
-template <typename Ftp>
-void abort_prompt_ftp(Ftp & ftp, bool & connected) {
-    if constexpr (requires { ftp.abort(); ftp.is_connected(); }) {
-        ftp.abort();
-        connected = ftp.is_connected();
-    } else {
-        ftp.close();
-        connected = false;
-    }
-}
-
 bool matches_active_path(const Channel & ch, const char * path) {
     if (!ch.in_xfer) {
         return false;
@@ -264,8 +253,8 @@ extern "C" int ps5lm_prompt_cache_write_ex(int channel, int op, const char * pat
             return 1;
         }
         case 3: {
-            bool conn = false;
-            abort_prompt_ftp(ch.ftp, conn);
+            ch.ftp.abort();
+            const bool conn = ch.ftp.is_connected();
             {
                 std::lock_guard<std::mutex> lock(ch.mu);
                 ch.connected = conn;

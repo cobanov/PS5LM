@@ -104,12 +104,12 @@ done
 ftpsrv_objs=()
 for src in srv.c cmd.c io.c notify.c self.c sha256.c io-linux.c cmd-linux.c self-linux.c; do
     if [[ -f "$ftpsrv_host/$src" ]]; then
-        clang -Wall -Werror -O2 -pthread -DVERSION_TAG=\"test\" -I"$ftpsrv_host" \
+        clang -Wall -Werror -O2 -pthread -DVERSION_TAG=\"test\" -DPS5W_IDLE_TRIM_MS=500 -I"$ftpsrv_host" \
             -c "$ftpsrv_host/$src" -o "$ftpsrv_host/${src%.c}.o"
         ftpsrv_objs+=("$ftpsrv_host/${src%.c}.o")
     fi
 done
-clang++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I"$ftpsrv_host" -Ips5/app \
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -DPS5W_IDLE_TRIM_MS=500 -I"$ftpsrv_host" -Ips5/app \
     ps5/app/ftpsrv_stor_test.cpp ps5/app/ftp_writer.cpp "${ftpsrv_objs[@]}" \
     -o "$output/tools/ftpsrv_stor_test"
 run_with_timeout 60 "$output/tools/ftpsrv_stor_test"
