@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -463,6 +464,20 @@ const Preset * find_preset(const ModelInfo & m) {
     return nullptr;
 }
 
+template <typename P, typename = void>
+struct has_moe_stream_member : std::false_type {};
+
+template <typename P>
+struct has_moe_stream_member<P, std::void_t<decltype(std::declval<const P &>().moe_stream)>> : std::true_type {};
+
+template <typename P>
+static bool plan_is_moe_stream(const P & plan) {
+    if constexpr (has_moe_stream_member<P>::value) {
+        return plan.moe_stream;
+    }
+    return false;
+}
+
 Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const char * kv_force, uint32_t ubatch,
                 const char * disk_cache_mode, uint32_t disk_cache_mib, const char * disk_cache_dir) {
     if (kv_force && (*kv_force == '\0' || std::strcmp(kv_force, "auto") == 0)) {
@@ -590,16 +605,41 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
                   p.total_gib, budget_gib);
     p.why = why;
 
+    // Headroom-gated Tier-1 GDDR6 RAM cache + abortable idle pre-save (Disk Cache v2):
+    // - Text-only non-MoE-streamed models with >= 1.75 GiB free headroom get a tightly
+    //   bounded Tier-1 RAM cache (256..512 MiB, 64 MiB steps) that spills older chats to SSD
+    //   and calls ps5lm_heap_trim(), always keeping >= 1.50 GiB untouched for GPU/compute.
+    // - Tight models (< 1.75 GiB headroom, e.g. 18B/27B), MoE-streamed models, and vision
+    //   models (!mmproj.empty(), per #75) keep -cram 0.
+    // - Enable abortable idle pre-save (3000 ms) whenever disk_enabled is active (including
+    //   alongside -cram > 0 for overflow slots that exceed Tier-1 RAM or the 768 MiB floor).
+    // - When disk_cache is off/disabled, args remain 100% identical to main (-cram 0).
+    uint32_t cram_mib = 0;
+    bool     presave_enabled = false;
+    if (disk_enabled) {
+        if (m.mmproj.empty() && !plan_is_moe_stream(p) && headroom_gib + 1e-6 >= 1.75) {
+            const uint32_t bounded = std::min<uint32_t>(
+                512u, (static_cast<uint32_t>((headroom_gib - 1.25) * 512.0 + 1e-3) / 64u) * 64u);
+            if (bounded >= 256u) {
+                cram_mib = bounded;
+            }
+        }
+        presave_enabled = true;
+    }
+
     p.args = { "-m", m.path, "-ngl", "999", "-fit", "off", "-lm", "none",
                "-c", std::to_string(p.ctx), "-fa", "on", "-ctk", p.kv_type, "-ctv", p.kv_type,
                "-b", std::to_string(causal_vision ? kVisionImageCap : std::max<uint32_t>(256, p.ubatch)),
                "-ub", std::to_string(p.ubatch), "-np", "1",
-               // One prompt checkpoint and no RAM cache: llama-server's defaults
+               // One prompt checkpoint and bounded/no RAM cache: llama-server's defaults
                // (32 checkpoints, 8 GiB) are for a PC, and the CPU shares this pool.
-               "-ctxcp", "1", "-cram", "0",
+               "-ctxcp", "1", "-cram", std::to_string(cram_mib),
                "--host", "0.0.0.0", "--port", "8081" };
     if (disk_enabled) {
         p.args.insert(p.args.end(), { "--cache-disk", disk_cache_dir, "--cache-disk-mib", std::to_string(disk_cache_mib) });
+        if (presave_enabled) {
+            p.args.insert(p.args.end(), { "--cache-disk-presave-ms", "3000" });
+        }
     }
     if (!m.mmproj.empty()) {
         p.args.insert(p.args.end(), { "--mmproj", m.mmproj });

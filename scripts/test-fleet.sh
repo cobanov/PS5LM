@@ -145,7 +145,7 @@ if [[ ${1:-} == --rpc ]]; then
         )
         dc_link_flags=()
         if [[ $(uname -s) == Darwin ]]; then
-            dc_link_flags=("${dc_libs[@]}" -Wl,-U,_ps5lm_activity_begin -Wl,-U,_ps5lm_activity_data -Wl,-U,_ps5lm_activity_end -Wl,-U,_ps5lm_rpc_cache_write -Wl,-U,_ps5lm_rpc_park_write -Wl,-U,_ps5lm_prompt_cache_write -Wl,-U,_ps5lm_prompt_cache_write_ex -Wl,-U,_ps5lm_heap_trim -lpthread -ldl -lm)
+            dc_link_flags=("${dc_libs[@]}" -Wl,-U,_ps5lm_activity_begin -Wl,-U,_ps5lm_activity_data -Wl,-U,_ps5lm_activity_end -Wl,-U,_ps5lm_rpc_cache_write -Wl,-U,_ps5lm_rpc_park_write -Wl,-U,_ps5lm_prompt_cache_write -Wl,-U,_ps5lm_prompt_cache_write_ex -Wl,-U,_ps5lm_heap_trim -Wl,-U,_ps5lm_direct_free_bytes -lpthread -ldl -lm)
         else
             dc_link_flags=(-Wl,--start-group "${dc_libs[@]}" -Wl,--end-group -lpthread -ldl -lm)
         fi

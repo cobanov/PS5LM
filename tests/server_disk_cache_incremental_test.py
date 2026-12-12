@@ -769,9 +769,9 @@ def run_hybrid_e2e(server_bin: Path, model_path: Path, template_path: Path, work
         t_a3l, _ = chat(port, msgs_a3l_rew, max_tokens=4)
         assert t_a3l["cache_n"] > t_a2l["cache_n"] + 200, f"A3_long Case 2 should hit new >256-stride chk, got {t_a3l}"
 
-    # Verify clean shutdown sweep leaves zero ps5lm_ckpt_* files
-    leftover = list(cache_dir.glob("ps5lm_ckpt_*"))
-    assert leftover == [], f"shutdown sweep left files: {leftover}"
+    # Verify clean shutdown with PMF1 leaves 0 .part temps and writes ps5lm_ckpt_manifest.bin
+    assert not list(cache_dir.glob("*.part")), f"leftover .part files: {list(cache_dir.glob('*.part'))}"
+    assert (cache_dir / "ps5lm_ckpt_manifest.bin").is_file(), f"missing PMF1 manifest: {list(cache_dir.iterdir())}"
 
     log_text = log_path.read_text(errors="replace")
     assert "saved incremental" in log_text, "missing incremental save log"
@@ -815,7 +815,8 @@ def run_corrupt_recovery_e2e(server_bin: Path, model_path: Path, template_path: 
         t3, _, _ = complete_tokens(port, toks_a_next + [271], n_predict=0)
         assert t3["cache_n"] == len(toks_a_next), f"post-recovery save/load failed: {t3}"
 
-    assert list(cache_dir.glob("ps5lm_ckpt_*")) == []
+    assert not list(cache_dir.glob("*.part"))
+    assert (cache_dir / "ps5lm_ckpt_manifest.bin").is_file()
     print("  E2E corrupt recovery: PASS (integrity failure detected, purged, clean recompute)")
 
 def run_gemma2_fallback_e2e(server_bin: Path, model_path: Path, template_path: Path, work_dir: Path):
@@ -841,7 +842,8 @@ def run_gemma2_fallback_e2e(server_bin: Path, model_path: Path, template_path: P
                               {"role": "user", "content": "gemma follow up"}], max_tokens=4)
         assert t_a2["cache_n"] > 0, f"gemma2 fallback restore failed: {t_a2}"
 
-    assert list(cache_dir.glob("ps5lm_ckpt_*")) == []
+    assert not list(cache_dir.glob("*.part"))
+    assert (cache_dir / "ps5lm_ckpt_manifest.bin").is_file()
     print("  E2E gemma2 (iSWA park_parts==0): PASS (clean fallback to PR A .seq+.chk)")
 
 
@@ -872,7 +874,8 @@ def run_qwen4exp_e2e(server_bin: Path, model_path: Path, template_path: Path, wo
         t_a3, _, _ = complete_tokens(port, toks_a3_rew, n_predict=2)
         assert t_a3["cache_n"] == 44, f"expected qwen4exp P1 rewind cache_n==44, got {t_a3}"
 
-    assert list(cache_dir.glob("ps5lm_ckpt_*")) == []
+    assert not list(cache_dir.glob("*.part"))
+    assert (cache_dir / "ps5lm_ckpt_manifest.bin").is_file()
     log_text = log_path.read_text(errors="replace")
     assert "prompt-cache: saved incremental" in log_text
     assert "prompt-cache: loaded incremental" in log_text
@@ -905,7 +908,8 @@ def run_kimi_k31_e2e(server_bin: Path, model_path: Path, template_path: Path, wo
         t4, _, _ = complete_tokens(port, toks_a_rew[:63] + [280, 281], n_predict=2)
         assert t4["cache_n"] > 0, t4
 
-    assert list(cache_dir.glob("ps5lm_ckpt_*")) == []
+    assert not list(cache_dir.glob("*.part"))
+    assert (cache_dir / "ps5lm_ckpt_manifest.bin").is_file()
     log_text = log_path.read_text(errors="replace")
     assert "rewound active slot from disk checkpoint" in log_text
     print("  E2E kimi-k31 (lockstep IDX + Case 1/2 + P1 rewind): PASS")
@@ -944,7 +948,8 @@ def run_dft_e2e(server_bin: Path, tgt_path: Path, dft_path: Path, template_path:
         t4, _, _ = complete_tokens(port, toks_a_rew[:63] + [280, 281], n_predict=3)
         assert t4["cache_n"] > 0, t4
 
-    assert list(cache_dir.glob("ps5lm_ckpt_*")) == []
+    assert not list(cache_dir.glob("*.part"))
+    assert (cache_dir / "ps5lm_ckpt_manifest.bin").is_file()
     log_text = log_path.read_text(errors="replace")
     assert "prompt-cache: saved incremental" in log_text
     assert "prompt-cache: loaded incremental" in log_text
