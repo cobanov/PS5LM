@@ -103,7 +103,7 @@ constexpr SettingCategory kCategories[] = {
     { "Model",
       { { Setting::ctx_cap, "Longest context", "The longest that fits, up to this; applies at the next load" },
         { Setting::kv_type, "Context cache", "Auto picks the best that fits; a fixed type trades length for quality" },
-        { Setting::disk_cache, "Disk cache spillover", "Save prompt cache to SSD so switched chats stay fast without using RAM" },
+        { Setting::disk_cache, "Disk cache spillover", "Spill prompt cache to SSD and expand context when VRAM is tight" },
         { Setting::disk_cache_mib, "Disk cache limit", "SSD space reserved for saved prompt cache files (2 GB - 32 GB)" } },
       4 },
     { "Chat",
@@ -129,8 +129,8 @@ constexpr SettingCategory kCategories[] = {
 constexpr int kCategoryCount = 7;
 constexpr int kDiagnostics = 6;
 
-constexpr uint32_t     kCtxSteps[] = { 4096, 8192, 16384, 32768, 65536, 131072, 196608, 262144 };
-constexpr const char * kKvSteps[] = { "auto", "f16", "q8_0", "q4_0" };
+constexpr uint32_t     kCtxSteps[] = { 4096, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 196608, 262144 };
+constexpr const char * kKvSteps[] = { "auto", "f16", "q8_0", "q8_0/q4_0", "q4_0" };
 constexpr const char * kDiskCacheSteps[] = { "off", "auto", "on" };
 constexpr uint32_t     kDiskCacheMibSteps[] = { 2048, 4096, 8192, 16384, 32768 };
 constexpr uint32_t     kScratchSteps[] = { 1, 2, 5, 10, 20 };
@@ -582,9 +582,14 @@ std::vector<Choice> choices_of(const Settings & s, Setting id, const std::vector
             }
             break;
         case Setting::kv_type: {
-            const char * notes[] = { "The best that fits", "Full quality, the most memory", "Near full quality, half the memory",
-                                     "A quarter of the memory" };
-            for (int i = 0; i < 4; ++i) {
+            const char * notes[] = {
+                "Best that fits",
+                "Full quality, most VRAM",
+                "Near full, half VRAM",
+                "Q8 keys, Q4 values",
+                "Smallest, quarter VRAM",
+            };
+            for (size_t i = 0; i < std::size(kKvSteps); ++i) {
                 const std::string t = kKvSteps[i];
                 add(i == 0 ? "Auto" : t, notes[i], s.kv_type == t, [&](Settings & v) { v.kv_type = t; });
             }
@@ -593,11 +598,11 @@ std::vector<Choice> choices_of(const Settings & s, Setting id, const std::vector
         case Setting::disk_cache: {
             const char * labels[] = { "Off", "Auto (when near full)", "Always on" };
             const char * notes[] = {
-                "RAM only; disables prompt cache spillover to SSD",
-                "Enable --cache-disk when headroom is under 0.75 GB",
-                "Always keep --cache-disk enabled on SSD"
+                "RAM only, no spillover",
+                "Spill when headroom low",
+                "Always use SSD cache",
             };
-            for (int i = 0; i < 3; ++i) {
+            for (size_t i = 0; i < std::size(kDiskCacheSteps); ++i) {
                 const std::string mode = kDiskCacheSteps[i];
                 add(labels[i], notes[i], s.disk_cache == mode, [mode](Settings & v) { v.disk_cache = mode; });
             }
@@ -1032,7 +1037,7 @@ void Dashboard::update_market(const hui::InputFrame & input, ui::Feedback & feed
             feedback.play(Cue::select);
         } else if (market_files_ && open && cursor < files) {
             const MarketFile & f = open->files[(size_t) cursor];
-            const double need = f.bytes / 1073741824.0 + 1.0;  // and 1 GiB spare, as Market::download wants
+            const double need = (f.total_bytes ? f.total_bytes : f.bytes) / 1073741824.0 + 1.0;  // and 1 GiB spare, as Market::download wants
             const Drive * to = nullptr;
             const Drive * other = nullptr;  // the roomiest other drive it fits on
             for (const auto & d : live_.drives) {
@@ -1886,7 +1891,7 @@ void Dashboard::draw_market(gfx::DrawList & l, const Rect & a) const {
                                                        ? "Press X or middle-click to check whether it fits"
                                                        : "Square checks whether it fits")
                                                 : m.plan;
-        put(l, f.regular, f.regular.font->fit(format("%.1f GB", m.bytes / 1073741824.0) + "    " + gb_text(plan), 20, a.w - 300), a.x + 28, y + 66,
+        put(l, f.regular, f.regular.font->fit(format("%.1f GB", (m.total_bytes ? m.total_bytes : m.bytes) / 1073741824.0) + "    " + gb_text(plan), 20, a.w - 300), a.x + 28, y + 66,
              20, kInk3);
         put(l, f.semibold, m.fits == 1 ? "Fits" : m.fits == 0 ? "Too big" : "", a.x + a.w - 28, y + 50, 22,
              m.fits == 1 ? kInk2 : kInk3, gfx::Align::right);
