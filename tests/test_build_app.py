@@ -199,5 +199,121 @@ class NativeBuildPreflightTests(unittest.TestCase):
                     self.assertFalse((root / '.deps').exists())
 
 
+
+class ApplyPatchesTests(unittest.TestCase):
+    SCRIPT = str(ROOT / 'scripts/apply-patches.sh')
+
+    def init_repo(self, root: Path) -> Path:
+        tree = root / 'tree'
+        tree.mkdir()
+        subprocess.run(['git', '-C', str(tree), 'init', '-q'], check=True)
+        subprocess.run(['git', '-C', str(tree), 'config', 'user.name', 'Test'], check=True)
+        subprocess.run(['git', '-C', str(tree), 'config', 'user.email', 'test@example.com'], check=True)
+        (tree / 'a.txt').write_text('line1\nline2\nline3\n', encoding='utf-8')
+        subprocess.run(['git', '-C', str(tree), 'add', 'a.txt'], check=True)
+        subprocess.run(['git', '-C', str(tree), 'commit', '-q', '-m', 'init'], check=True)
+        return tree
+
+    def make_patch(self, tree: Path, out: Path, files: dict, reset_after: bool = True) -> Path:
+        for rel, content in files.items():
+            target = tree / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding='utf-8')
+            subprocess.run(['git', '-C', str(tree), 'add', '-N', rel], check=True)
+        diff = subprocess.check_output(['git', '-C', str(tree), 'diff'], text=True)
+        out.write_text(diff, encoding='utf-8')
+        if reset_after:
+            subprocess.run(['git', '-C', str(tree), 'reset', '-q', '--hard', 'HEAD'], check=True)
+            subprocess.run(['git', '-C', str(tree), 'clean', '-q', '-fd'], check=True)
+        return out
+
+    def run_apply(self, tree: Path, *patches: Path):
+        return subprocess.run(
+            ['bash', self.SCRIPT, str(tree), *(str(p) for p in patches)],
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def test_idempotent_double_apply_with_overlapping_patches(self):
+        with tempfile.TemporaryDirectory(prefix='ps5lm-apply-overlap-') as d:
+            root = Path(d)
+            tree = self.init_repo(root)
+            p1 = self.make_patch(tree, root / '0001.patch', {'a.txt': 'line1\nline2_p1\nline3\n'}, reset_after=False)
+            subprocess.run(['git', '-C', str(tree), 'commit', '-q', '-am', 'p1'], check=True)
+            p2 = self.make_patch(tree, root / '0002.patch', {'a.txt': 'line1\nline2_p1\nline3_p2\n'}, reset_after=True)
+            subprocess.run(['git', '-C', str(tree), 'reset', '-q', '--hard', 'HEAD~1'], check=True)
+
+            r1 = self.run_apply(tree, p1, p2)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            r2 = self.run_apply(tree, p1, p2)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual((tree / 'a.txt').read_text(encoding='utf-8'), 'line1\nline2_p1\nline3_p2\n')
+
+    def test_edited_patch_resets_and_reapplies_cleanly(self):
+        with tempfile.TemporaryDirectory(prefix='ps5lm-apply-edit-') as d:
+            root = Path(d)
+            tree = self.init_repo(root)
+            p1 = self.make_patch(tree, root / '0001.patch', {'a.txt': 'line1\nline2_p1\nline3\n', 'new_hdr.h': '// v1\n'}, reset_after=False)
+            subprocess.run(['git', '-C', str(tree), 'add', 'new_hdr.h'], check=True)
+            subprocess.run(['git', '-C', str(tree), 'commit', '-q', '-am', 'p1'], check=True)
+            p2 = self.make_patch(tree, root / '0002.patch', {'a.txt': 'line1\nline2_p1\nline3_v2\n'}, reset_after=True)
+            subprocess.run(['git', '-C', str(tree), 'reset', '-q', '--hard', 'HEAD~1'], check=True)
+
+            self.assertEqual(self.run_apply(tree, p1, p2).returncode, 0)
+            self.assertEqual((tree / 'new_hdr.h').read_text(encoding='utf-8'), '// v1\n')
+
+            # Edit 0002.patch in place (simulating v2 -> v3opt patch update).
+            p2.write_text(p2.read_text(encoding='utf-8').replace('line3_v2', 'line3_v3'), encoding='utf-8')
+            r2 = self.run_apply(tree, p1, p2)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual((tree / 'a.txt').read_text(encoding='utf-8'), 'line1\nline2_p1\nline3_v3\n')
+
+    def test_modified_untracked_file_created_by_patch_is_detected(self):
+        with tempfile.TemporaryDirectory(prefix='ps5lm-apply-untracked-') as d:
+            root = Path(d)
+            tree = self.init_repo(root)
+            p1 = self.make_patch(tree, root / '0001.patch', {'new_hdr.h': '// pristine\n'})
+
+            self.assertEqual(self.run_apply(tree, p1).returncode, 0)
+            (tree / 'new_hdr.h').write_text('// manual edit\n', encoding='utf-8')
+
+            # Must NOT falsely report clean/up-to-date when an untracked patch file was altered.
+            r2 = self.run_apply(tree, p1)
+            self.assertNotEqual(r2.returncode, 0)
+
+    def test_appending_patch_preserves_existing_file_mtimes_while_removing_patch_resets(self):
+        with tempfile.TemporaryDirectory(prefix='ps5lm-apply-append-') as d:
+            root = Path(d)
+            tree = self.init_repo(root)
+            p1 = self.make_patch(tree, root / '0001.patch', {'a.txt': 'line1\nline2_p1\nline3\n'})
+            p2 = self.make_patch(tree, root / '0002.patch', {'b.txt': 'extra\n'})
+
+            self.assertEqual(self.run_apply(tree, p1).returncode, 0)
+            mtime_before = (tree / 'a.txt').stat().st_mtime_ns
+
+            # Appending p2 must keep a.txt untouched (same mtime) and add b.txt.
+            r_append = self.run_apply(tree, p1, p2)
+            self.assertEqual(r_append.returncode, 0, r_append.stderr)
+            self.assertEqual((tree / 'a.txt').stat().st_mtime_ns, mtime_before)
+            self.assertEqual((tree / 'b.txt').read_text(encoding='utf-8'), 'extra\n')
+
+            # Dropping p2 (like build-llama.sh without fleet patches) resets cleanly.
+            r_drop = self.run_apply(tree, p1)
+            self.assertEqual(r_drop.returncode, 0, r_drop.stderr)
+            self.assertFalse((tree / 'b.txt').exists())
+
+    def test_relative_patch_paths_work_from_any_cwd(self):
+        with tempfile.TemporaryDirectory(prefix='ps5lm-apply-rel-') as d:
+            root = Path(d)
+            tree = self.init_repo(root)
+            patches_dir = root / 'pdir'
+            patches_dir.mkdir()
+            p1 = self.make_patch(tree, patches_dir / '0001.patch', {'a.txt': 'line1\nline2_rel\nline3\n'})
+            res = subprocess.run(
+                ['bash', self.SCRIPT, str(tree), 'pdir/0001.patch'],
+                cwd=str(root), capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((tree / 'a.txt').read_text(encoding='utf-8'), 'line1\nline2_rel\nline3\n')
+
 if __name__ == '__main__':
     unittest.main()
