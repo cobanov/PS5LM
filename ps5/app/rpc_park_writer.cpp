@@ -86,7 +86,8 @@ extern "C" int ps5lm_rpc_park_write(int op, const char * path, const void * data
             return 1;
         }
         default:
-            drop();  // the transfer ends with the connection; the worker removes the piece
+            g_ftp.abort();
+            g_connected = g_ftp.is_connected();
             return 1;
     }
 }

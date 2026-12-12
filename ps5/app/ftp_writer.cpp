@@ -84,7 +84,7 @@ bool send_iovecs(int fd, struct iovec * iov, int cnt, std::string & error) {
 #ifdef MSG_NOSIGNAL
         struct msghdr msg{};
         msg.msg_iov    = &iov[idx];
-        msg.msg_iovlen = static_cast<size_t>(cnt - idx);
+        msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(cnt - idx);
         k              = ::sendmsg(fd, &msg, kSendFlags);
 #else
         k = ::writev(fd, &iov[idx], cnt - idx);

@@ -7,16 +7,17 @@ Subject: [PATCH] ftpsrv: add SITE PS5W persistent pipelined binary write
 Add SITE PS5W binary stream command on loopback reusing the session
 2x4 MiB double-buffered STOR writer across multiple files (OP_BEGIN,
 OP_DATA, OP_END, OP_ABORT, OP_RENAME, OP_SIZE, OP_BYE) with clean
-abort/error recovery, poll()-based idle wait with 5 s stor_buf2 trim,
+inode-checked abort/error recovery, poll()-based idle wait with
+configurable 60 s stor_buf2 trim (sleeping indefinitely once trimmed),
 and strict protocol validation.
 ---
- cmd.c | 648 +++++++++++++++++++++++++++++++++++++++++++++++++++++-----
+ cmd.c | 661 +++++++++++++++++++++++++++++++++++++++++++++++++++++-----
  cmd.h |   1 +
  srv.c |   1 +
- 3 files changed, 599 insertions(+), 51 deletions(-)
+ 3 files changed, 612 insertions(+), 51 deletions(-)
 
 diff --git a/cmd.c b/cmd.c
-index 0bb60b0..91f0d69 100644
+index 0bb60b0..7714616 100644
 --- a/cmd.c
 +++ b/cmd.c
 @@ -29,6 +29,7 @@ along with this program; see the file COPYING. If not, see
@@ -225,7 +226,7 @@ index 0bb60b0..91f0d69 100644
    }
  
    int open_err = ftp_data_xfer_start(env, 1);
-@@ -6864,3 +6915,498 @@ ftp_cmd_unknown(ftp_env_t *env, const char* arg) {
+@@ -6864,3 +6915,511 @@ ftp_cmd_unknown(ftp_env_t *env, const char* arg) {
    c-file-style: "gnu"
    End:
  */
@@ -233,6 +234,9 @@ index 0bb60b0..91f0d69 100644
 +#define PS5W_REQ_MAGIC 0x57355350U
 +#define PS5W_RSP_MAGIC 0x52355350U
 +#define PS5W_VER       1U
++#ifndef PS5W_IDLE_TRIM_MS
++#define PS5W_IDLE_TRIM_MS 60000
++#endif
 +
 +enum {
 +  PS5W_OP_BEGIN  = 1,
@@ -328,11 +332,21 @@ index 0bb60b0..91f0d69 100644
 +  }
 +  (void)ftp_stor_wait_idle(env, write_err);
 +  if(*tx_fd >= 0) {
++    if(*in_xfer && *tx_off_start == 0 && !(*tx_flags & 1U) && tx_path[0] != '\0') {
++      struct stat fd_st;
++      struct stat path_st;
++      if(fstat(*tx_fd, &fd_st) == 0 &&
++#ifdef S_IFLNK
++         lstat(tx_path, &path_st) == 0 &&
++#else
++         stat(tx_path, &path_st) == 0 &&
++#endif
++         fd_st.st_dev == path_st.st_dev && fd_st.st_ino == path_st.st_ino) {
++        (void)unlink(tx_path);
++      }
++    }
 +    close(*tx_fd);
 +    *tx_fd = -1;
-+  }
-+  if(*in_xfer && *tx_off_start == 0 && !(*tx_flags & 1U) && tx_path[0] != '\0') {
-+    (void)unlink(tx_path);
 +  }
 +  *in_xfer = 0;
 +  *in_flight = 0;
@@ -452,7 +466,7 @@ index 0bb60b0..91f0d69 100644
 +          pfds[1].revents = 0;
 +          nfds = 2;
 +        }
-+        int pr = poll(pfds, nfds, 5000);
++        int pr = poll(pfds, nfds, env->stor_buf2 ? PS5W_IDLE_TRIM_MS : -1);
 +        if(pr < 0) {
 +          if(errno == EINTR) {
 +            continue;

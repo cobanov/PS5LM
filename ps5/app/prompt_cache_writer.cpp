@@ -110,7 +110,8 @@ extern "C" int ps5lm_prompt_cache_write(int op, const char * path, const void * 
             return 1;
         }
         default:
-            drop();
+            g_ftp.abort();
+            g_connected = g_ftp.is_connected();
             return 1;
     }
 }
