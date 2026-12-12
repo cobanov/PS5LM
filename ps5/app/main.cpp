@@ -1531,9 +1531,9 @@ int main(int, char **) {
             case Dashboard::Request::market_open: market.open_repo(req.repo); break;
             case Dashboard::Request::market_plan: market.plan_file(req.repo, req.file); break;
             case Dashboard::Request::market_download: {
-                MarketJob job;
-                if (market.job(req.repo, req.file, req.path.empty() ? models.settings.download_dir : req.path, &job) &&
-                    !market.enqueue(job, free_gib(job.dir))) {
+                std::vector<MarketJob> jobs;
+                const std::string dir = req.path.empty() ? models.settings.download_dir : req.path;
+                if (market.jobs(req.repo, req.file, dir, &jobs) && !market.enqueue(jobs, free_gib(dir))) {
                     notify(("PS5LM: " + market.snapshot().note).c_str());
                 }
                 break;
@@ -1559,11 +1559,11 @@ int main(int, char **) {
             case Dashboard::Request::market_download_unload: {
                 // Unload by restarting (as the library does); the queue,
                 // saved to disk, starts the download in the new process.
-                MarketJob job;
-                if (market.job(req.repo, req.file, req.path.empty() ? models.settings.download_dir : req.path, &job) &&
-                    market.enqueue(job, free_gib(job.dir))) {
+                std::vector<MarketJob> jobs;
+                const std::string dir = req.path.empty() ? models.settings.download_dir : req.path;
+                if (market.jobs(req.repo, req.file, dir, &jobs) && market.enqueue(jobs, free_gib(dir))) {
                     std::ofstream(g_files.choice) << "none\n";
-                    ps5lm::log_line("restarting to download %s/%s without a model\n", job.repo.c_str(), job.file.c_str());
+                    ps5lm::log_line("restarting to download %s/%s without a model\n", jobs[0].repo.c_str(), jobs[0].file.c_str());
                     dash.set_busy("Unloading " + base_name(models.running), "The app restarts without it, then the download starts");
                     restart_at = n + 3;
                 }

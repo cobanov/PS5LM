@@ -1,6 +1,5 @@
 // Host check for settings.cpp: malformed JSON types/overflows never crash load_settings().
-//   c++ -std=c++20 -O2 -Wall -Wextra -Werror -I third_party/llama.cpp/vendor \
-//       ps5/app/settings_test.cpp ps5/app/settings.cpp -o build/settings_test
+//   c++ -std=c++20 -O2 -Wall -Wextra -Werror -I third_party/llama.cpp/vendor ps5/app/settings_test.cpp ps5/app/settings.cpp -o build/settings_test
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "settings.hpp"
 
@@ -91,6 +90,58 @@ int main() {
     assert(partial.disk_cache_mib == defaults.disk_cache_mib);
     assert(partial.sounds == false);
     assert(partial.download_dir == defaults.download_dir);
+
+    // 7. Semantic clamping and allowlisting on load.
+    {
+        std::ofstream out(path);
+        out << R"({
+            "ctx_cap": 0,
+            "disk_cache_mib": 0,
+            "scratch_limit_gib": 0,
+            "kv_type": "bogus",
+            "disk_cache": "bogus",
+            "download_dir": ""
+        })";
+    }
+    const ps5lm::Settings clamped_low = ps5lm::load_settings(path.c_str());
+    assert(clamped_low.ctx_cap == defaults.ctx_cap);  // 0 -> default 65536
+    assert(clamped_low.disk_cache_mib == 2048);
+    assert(clamped_low.scratch_limit_gib == 1);
+    assert(clamped_low.kv_type == "auto");
+    assert(clamped_low.disk_cache == "off");
+    assert(clamped_low.download_dir == defaults.download_dir);
+
+    {
+        std::ofstream out(path);
+        out << R"({
+            "ctx_cap": 1024,
+            "disk_cache_mib": 65536,
+            "scratch_limit_gib": 4,
+            "kv_type": "",
+            "disk_cache": ""
+        })";
+    }
+    const ps5lm::Settings clamped_bounds = ps5lm::load_settings(path.c_str());
+    assert(clamped_bounds.ctx_cap == 4096);
+    assert(clamped_bounds.disk_cache_mib == 32768);
+    assert(clamped_bounds.scratch_limit_gib == 4);
+    assert(clamped_bounds.kv_type == "auto");
+    assert(clamped_bounds.disk_cache == "off");
+
+    {
+        std::ofstream out(path);
+        out << R"({
+            "ctx_cap": 524288,
+            "disk_cache_mib": 16384,
+            "kv_type": "q4_0",
+            "disk_cache": "on"
+        })";
+    }
+    const ps5lm::Settings clamped_hi = ps5lm::load_settings(path.c_str());
+    assert(clamped_hi.ctx_cap == 262144);
+    assert(clamped_hi.disk_cache_mib == 16384);
+    assert(clamped_hi.kv_type == "q4_0");
+    assert(clamped_hi.disk_cache == "on");
 
     unlink(path.c_str());
     rmdir(dir);

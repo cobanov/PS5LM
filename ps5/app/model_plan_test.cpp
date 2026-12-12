@@ -388,11 +388,12 @@ int main(int argc, char ** argv) {
         assert(p18_keep_ub64.fits && p18_keep_ub64.ctx == 16384 && p18_keep_ub64.kv_type == "q8_0" &&
                has_args(p18_keep_ub64, "-ub", "64") && has_args(p18_keep_ub64, "-b", "256") &&
                has_args(p18_keep_ub64, "-ctxcp", "1") && has_args(p18_keep_ub64, "--cache-disk", "/data/PS5LM/cache/prompts"));
-        // At 11.80 GiB with 65536 cap, intermediate 24k step unlocks via tight compaction (-ub 32).
-        const ps5lm::Plan p18_24k = ps5lm::plan_model(moe18, 11.80, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "auto", 8192);
-        assert(p18_24k.fits && p18_24k.ctx == 24576 && p18_24k.kv_type == "q8_0" &&
-               has_args(p18_24k, "-ub", "32") && has_args(p18_24k, "-b", "256") &&
-               has_args(p18_24k, "--cache-disk", "/data/PS5LM/cache/prompts"));
+        // At 11.80 GiB with 65536 cap, 16k already fits at -ub 64 (>= 16384), so tight compaction refuses to drop to -ub 32
+        // (which would disable RADV use_dequant_kv); instead #132 adaptive -ub steps up to 128.
+        const ps5lm::Plan p18_keep16 = ps5lm::plan_model(moe18, 11.80, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "auto", 8192);
+        assert(p18_keep16.fits && p18_keep16.ctx == 16384 && p18_keep16.kv_type == "q8_0" &&
+               has_args(p18_keep16, "-ub", "128") && has_args(p18_keep16, "-b", "256") &&
+               has_args(p18_keep16, "--cache-disk", "/data/PS5LM/cache/prompts"));
         // Capped at 16384 on 11.80 GiB (and at 65536 cap on 11.85 GiB for 24k), #132 adaptive -ub steps up to 128.
         const ps5lm::Plan p18_auto_ub128 = ps5lm::plan_model(moe18, 11.80, 16384, "q8_0", ps5lm::kPromptUbatchAuto, "auto", 8192);
         assert(p18_auto_ub128.fits && p18_auto_ub128.ctx == 16384 && p18_auto_ub128.kv_type == "q8_0" &&
@@ -404,8 +405,8 @@ int main(int argc, char ** argv) {
                has_args(p18_fixed_ub64, "-ctxcp", "1") && has_args(p18_fixed_ub64, "--cache-disk", "/data/PS5LM/cache/prompts"));
 
         // Tight 27B hybrid (IQ2_M, 9.54 GiB + 160 MiB state):
-        // - "off" drops cleanly to 24k intermediate step at 11.66 GiB (-b 256 -ub 64 -ctxcp 1)
-        // - "auto" + q8_0 @ 11.66 GiB unlocks 32k q8_0 (-ub 32 -b 256 -ctxcp 1)
+        // - "off" drops cleanly to 24k intermediate step at 11.66 GiB (-b 512 -ub 512 -ctxcp 1)
+        // - "auto" + q8_0 @ 11.66 GiB keeps 24k q8_0 -ub 512 instead of dropping to 32k -ub 32
         // - "on" + q8_0 @ 11.30 GiB honors explicit q8_0 once >= 8k fits (#102-D fix)
         ps5lm::ModelInfo iq2_27b;
         iq2_27b.ok = true; iq2_27b.file_bytes = 10243816864ull; iq2_27b.n_layer = 64; iq2_27b.full_attn_every = 4;
@@ -430,10 +431,10 @@ int main(int argc, char ** argv) {
 
         const ps5lm::Plan p27_q8 = ps5lm::plan_model(iq2_27b, 11.66, 65536, "q8_0", ps5lm::kPromptUbatchAuto,
                                                      "auto", 2048, "/data/PS5LM/cache/prompts");
-        assert(p27_q8.fits && p27_q8.ctx == 32768 && p27_q8.kv_type == "q8_0" &&
-               has_args(p27_q8, "-b", "256") && has_args(p27_q8, "-ctxcp", "1") &&
+        assert(p27_q8.fits && p27_q8.ctx == 24576 && p27_q8.kv_type == "q8_0" &&
+               has_args(p27_q8, "-b", "512") && has_args(p27_q8, "-ctxcp", "1") &&
                !has_args(p27_q8, "-ctxcp", "0") && !has_args(p27_q8, "-ctxcp", "4") &&
-               has_args(p27_q8, "-ub", "32") &&
+               has_args(p27_q8, "-ub", "512") &&
                has_args(p27_q8, "--cache-disk", "/data/PS5LM/cache/prompts"));
 
         const ps5lm::Plan p27_on_1130 = ps5lm::plan_model(iq2_27b, 11.30, 65536, "q8_0", ps5lm::kPromptUbatchAuto,
@@ -497,11 +498,9 @@ int main(int argc, char ** argv) {
                has_args(lad_asym, "-ctk", "q8_0") && has_args(lad_asym, "-ctv", "q4_0") &&
                has_args(lad_asym, "-ub", "64"));
 
-        // 2. #102-E base_headroom_gib anchored before -ub step-up + Tier-1 >= 1.75 GiB reserve protection:
+        // 2. Monotonic #132 adaptive -ub step-up across 1.74 / 1.76 GiB headroom (no 1.75 GiB cliff in standalone #163):
         // Text model (eff_ff = 17408): base weights+state+reserve = 9.00 GiB, q8_0 16k = 0.53125 -> 9.53125 GiB.
-        // At budget = 11.35125 GiB, base_headroom_gib = 1.82 GiB (>= 1.75 GiB).
-        // -ub 128 adds 0.0394 GiB (leaves 1.7806 >= 1.75 GiB); -ub 256 adds 0.1183 GiB (leaves 1.7017 < 1.75 GiB).
-        // Planner must cap adaptive -ub at 128 so Tier-1 >= 1.75 GiB stays intact!
+        // Both 1.74 GiB (budget = 11.27125) and 1.76 GiB (budget = 11.29125) headroom must keep -ub 512 monotonically.
         Gguf q14_ff;
         q14_ff.kv("general.architecture", "qwen35").kv("qwen35.block_count", 64u)
             .kv("qwen35.full_attention_interval", 4u).kv("qwen35.attention.head_count", 24u)
@@ -509,8 +508,59 @@ int main(int argc, char ** argv) {
             .kv("qwen35.attention.key_length", 256u).kv("qwen35.attention.value_length", 256u)
             .kv("qwen35.feed_forward_length", 17408u).kv("qwen35.context_length", 16384u);
         const ps5lm::ModelInfo m14 = ps5lm::read_model_header("qwen14b.gguf", q14_ff.bytes(), (uint64_t) (8.25 * 1073741824.0));
-        const ps5lm::Plan t1_prot = ps5lm::plan_model(m14, 11.35125, 16384, "q8_0", ps5lm::kPromptUbatchAuto, "on", 4096);
-        assert(t1_prot.fits && t1_prot.ctx == 16384 && t1_prot.ubatch == 128 && (11.35125 - t1_prot.total_gib) + 1e-6 >= 1.75);
+        const ps5lm::Plan hr_174 = ps5lm::plan_model(m14, 9.53125 + 1.74, 16384, "q8_0", ps5lm::kPromptUbatchAuto, "on", 4096);
+        const ps5lm::Plan hr_176 = ps5lm::plan_model(m14, 9.53125 + 1.76, 16384, "q8_0", ps5lm::kPromptUbatchAuto, "on", 4096);
+        assert(hr_174.fits && hr_174.ctx == 16384 && hr_174.ubatch == 512 && has_args(hr_174, "-cram", "0"));
+        assert(hr_176.fits && hr_176.ctx == 16384 && hr_176.ubatch == 512 && has_args(hr_176, "-cram", "0"));
+        assert(hr_176.ubatch >= hr_174.ubatch);
+
+        // 2b. Auto KV prefers a KV type that keeps -ub >= 256 before accepting a heavier KV type forcing -ub < 256:
+        // Qwen3.8-27B-UD-Q2_K_XL (8.69 GiB weights, 160 MiB state, ff=17408) at 11.38 GiB:
+        // q8_0/q4_0 only fits at -ub 64 (23 MiB margin), while q4_0 fits -ub 512 (~247 MiB margin).
+        ps5lm::ModelInfo q27_xl = m14;
+        q27_xl.file_bytes       = (uint64_t) (8.69 * 1073741824.0);
+        q27_xl.n_ctx_train      = 262144;
+        q27_xl.state_bytes      = 157500000ull;  // ~150 MiB GDN state
+        for (const char * dm : { "off", "auto", "on" }) {
+            const ps5lm::Plan p27_xl = ps5lm::plan_model(q27_xl, 11.38, 65536, "auto", ps5lm::kPromptUbatchAuto, dm, 4096);
+            assert(p27_xl.fits && p27_xl.ctx == 65536 && p27_xl.kv_type == "q4_0" && p27_xl.ubatch == 512 &&
+                   (11.38 - p27_xl.total_gib) > 0.20);
+        }
+        // With ample headroom (e.g. heavier 9.45 GiB 27B on PS5 Pro 12.57 GiB, or 14B 8.37 GiB at 11.38 GiB),
+        // auto still picks q8_0/q4_0 when -ub >= 256 fits:
+        ps5lm::ModelInfo q27_pro = q27_xl;
+        q27_pro.file_bytes       = (uint64_t) (9.45 * 1073741824.0);
+        const ps5lm::Plan p27_pro = ps5lm::plan_model(q27_pro, 12.57, 65536, "auto", ps5lm::kPromptUbatchAuto, "on", 4096);
+        assert(p27_pro.fits && p27_pro.ctx == 65536 && p27_pro.kv_type == "q8_0/q4_0" && p27_pro.ubatch >= 256);
+
+        Gguf q14_dense;
+        q14_dense.kv("general.architecture", "qwen3").kv("qwen3.block_count", 40u)
+            .kv("qwen3.attention.head_count", 40u).kv("qwen3.attention.head_count_kv", 8u)
+            .kv("qwen3.embedding_length", 5120u).kv("qwen3.attention.key_length", 128u)
+            .kv("qwen3.attention.value_length", 128u).kv("qwen3.feed_forward_length", 17408u)
+            .kv("qwen3.context_length", 40960u);
+        const ps5lm::ModelInfo mq14 = ps5lm::read_model_header("Qwen3-14B-Q4_K_M.gguf", q14_dense.bytes(),
+                                                               (uint64_t) (8.37 * 1073741824.0));
+        const ps5lm::Plan pq14 = ps5lm::plan_model(mq14, 11.38, 65536, "auto", ps5lm::kPromptUbatchAuto, "on", 4096);
+        assert(pq14.fits && pq14.ctx == 32768 && pq14.kv_type == "q8_0/q4_0" && pq14.ubatch >= 256);
+
+        // If NO KV type fits with -ub 256 at a ctx tier, auto still keeps that ctx tier at -ub 64 (never drops ctx):
+        const double q27_64k_q4_ub64 = ps5lm::plan_model(q27_xl, 11.38, 65536, "q4_0", ps5lm::kPromptUbatch, "off").total_gib;
+        const ps5lm::Plan p27_floor = ps5lm::plan_model(q27_xl, q27_64k_q4_ub64 + 0.02, 65536, "auto", ps5lm::kPromptUbatchAuto, "off");
+        assert(p27_floor.fits && p27_floor.ctx == 65536 && p27_floor.kv_type == "q4_0" && p27_floor.ubatch == 64);
+
+        // 2c. Mistral-24B-IQ3_XXS @ 12.57 GiB (dmode="on", kv_force="q8_0") keeps 24k -ub 512 instead of 32k -ub 32:
+        Gguf mistral24;
+        mistral24.kv("general.architecture", "llama").kv("llama.block_count", 40u)
+            .kv("llama.attention.head_count", 32u).kv("llama.attention.head_count_kv", 8u)
+            .kv("llama.embedding_length", 5120u).kv("llama.attention.key_length", 128u)
+            .kv("llama.attention.value_length", 128u).kv("llama.feed_forward_length", 32768u)
+            .kv("llama.context_length", 32768u);
+        const ps5lm::ModelInfo mm24 = ps5lm::read_model_header("Mistral-24B-IQ3_XXS.gguf", mistral24.bytes(),
+                                                               (uint64_t) (9.18 * 1073741824.0));
+        const ps5lm::Plan pm24 = ps5lm::plan_model(mm24, 12.57, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "on", 4096);
+        assert(pm24.fits && pm24.ctx == 24576 && pm24.kv_type == "q8_0" && pm24.ubatch == 512 &&
+               has_args(pm24, "-ub", "512"));
 
         // 3. Intermediate 4096-aligned contexts (12k, 24k, 48k, 96k) and auto q8_0/q4_0 selection (#162 no composite in -ctk/-ctv):
         ps5lm::ModelInfo dense;
@@ -694,11 +744,11 @@ int main(int argc, char ** argv) {
 
         // KDA state size & underflow guards (block_count <= nextn, conv_kernel == 0, unknown GGUF scalar type):
         Gguf kda_g;
-        kda_g.kv("general.architecture", "kimi_linear").kv("kimi_linear.block_count", 20u)
-            .kv("kimi_linear.attention.head_count", 32u).kv("kimi_linear.attention.head_count_kv", 4u)
-            .kv("kimi_linear.embedding_length", 4096u).kv("kimi_linear.kda.head_dim", 128u)
-            .kv("kimi_linear.ssm.conv_kernel", 4u)
-            .kv("kimi_linear.attention.recurrent_layers", std::vector<bool>(20, true));
+        kda_g.kv("general.architecture", "kimi-linear").kv("kimi-linear.block_count", 20u)
+            .kv("kimi-linear.attention.head_count", 32u).kv("kimi-linear.attention.head_count_kv", 4u)
+            .kv("kimi-linear.embedding_length", 4096u).kv("kimi-linear.kda.head_dim", 128u)
+            .kv("kimi-linear.ssm.conv_kernel", 4u)
+            .kv("kimi-linear.attention.recurrent_layers", std::vector<bool>(20, true));
         const ps5lm::ModelInfo mkda = ps5lm::read_model_header("kimi.gguf", kda_g.bytes(), 2ull << 30);
         assert(mkda.ok && mkda.n_kv_layers() == 0 &&
                mkda.state_bytes == 20ull * (3ull * 3ull * 32ull * 128ull + 128ull * 128ull * 32ull) * 4ull);
@@ -767,6 +817,128 @@ int main(int argc, char ** argv) {
                has_args(vl_tight_auto, "-ub", "128") && has_args(vl_tight_auto, "-b", "1280") &&
                has_args(vl_tight_auto, "--image-max-tokens", "1280") &&
                vl_tight_auto.why.find("ub 128") != std::string::npos);
+
+        // 9. Local split GGUF sibling shard summing in read_model_info() (case-insensitive -of- & .gguf, of==0 guard):
+        {
+            char dir[] = "/tmp/model_plan_split.XXXXXX";
+            assert(mkdtemp(dir));
+            const std::string at = dir;
+            Gguf sg;
+            sg.kv("general.architecture", "llama").kv("llama.block_count", 32u)
+                .kv("llama.attention.head_count", 32u).kv("llama.attention.head_count_kv", 8u)
+                .kv("llama.embedding_length", 4096u).kv("llama.context_length", 32768u);
+            const std::string hdr = sg.bytes();
+            const std::string s1  = at + "/Qwen4-Split-00001-of-00002.gguf";
+            const std::string s2  = at + "/Qwen4-Split-00002-OF-00002.GGUF";
+            const std::string bad = at + "/-of-00002.gguf";
+            {
+                std::ofstream f1(s1, std::ios::binary);
+                f1 << hdr << std::string(4096, '\0');
+            }
+            {
+                std::ofstream f2(s2, std::ios::binary);
+                f2 << std::string(8192, '\0');
+            }
+            {
+                std::ofstream fb(bad, std::ios::binary);
+                fb << hdr;
+            }
+            const auto found = ps5lm::find_models({ at });
+            // Shard 2 (-OF-00002.GGUF) is skipped; shard 1 and degenerate -of-00002.gguf are listed cleanly.
+            assert(found.size() == 2);
+            const ps5lm::ModelInfo ms = ps5lm::read_model_info(s1);
+            assert(ms.ok && ms.file_bytes == hdr.size() + 4096u + 8192u);
+            const ps5lm::ModelInfo mb = ps5lm::read_model_info(bad);
+            assert(mb.ok && mb.file_bytes == hdr.size());
+            unlink(s1.c_str());
+            unlink(s2.c_str());
+            unlink(bad.c_str());
+            rmdir(dir);
+        }
+
+        // 10. Arch metadata & guard fixes:
+        // 10a. lfm2moe is full-attention (SWA_TYPE_NONE), never misclassified as SWA even if sliding_window is present.
+        Gguf lfm2m;
+        lfm2m.kv("general.architecture", "lfm2moe").kv("lfm2moe.block_count", 16u)
+            .kv("lfm2moe.attention.head_count", 32u)
+            .kv("lfm2moe.attention.head_count_kv", std::vector<uint32_t>{ 0, 0, 8, 0, 0, 8, 0, 0, 8, 0, 0, 8, 0, 0, 8, 0 })
+            .kv("lfm2moe.embedding_length", 2048u).kv("lfm2moe.shortconv.l_cache", 3u)
+            .kv("lfm2moe.attention.sliding_window", 1024u);
+        const ps5lm::ModelInfo mlfm2m = ps5lm::read_model_header("lfm2moe.gguf", lfm2m.bytes(), 2ull << 30);
+        assert(mlfm2m.ok && mlfm2m.n_kv_layers() == 5 && mlfm2m.n_swa_layers == 0 && mlfm2m.swa_window == 0);
+
+        // 10b. zaya1 and minimax-01 recurrent state_bytes match llama-hparams.cpp:224-269.
+        Gguf zaya;
+        zaya.kv("general.architecture", "zaya1").kv("zaya1.block_count", 40u)
+            .kv("zaya1.attention.head_count", 16u).kv("zaya1.attention.head_count_kv", 2u)
+            .kv("zaya1.embedding_length", 2048u).kv("zaya1.attention.key_length", 128u)
+            .kv("zaya1.attention.value_length", 128u).kv("zaya1.ssm.conv_kernel", 2u);
+        const ps5lm::ModelInfo mzaya = ps5lm::read_model_header("zaya1.gguf", zaya.bytes(), 4ull << 30);
+        assert(mzaya.ok && mzaya.n_kv_layers() == 40 &&
+               mzaya.state_bytes == 40ull * (2ull * 1ull * (16ull + 2ull) * 128ull + (2ull * 128ull) / 2ull) * 4ull);
+
+        Gguf mm01;
+        mm01.kv("general.architecture", "minimax-01").kv("minimax-01.block_count", 80u)
+            .kv("minimax-01.attention.head_count", 64u).kv("minimax-01.attention.head_count_kv", 8u)
+            .kv("minimax-01.embedding_length", 8192u).kv("minimax-01.attention.key_length", 128u)
+            .kv("minimax-01.attention.value_length", 128u);
+        const ps5lm::ModelInfo mmm01 = ps5lm::read_model_header("minimax-01.gguf", mm01.bytes(), 4ull << 30);
+        assert(mmm01.ok && mmm01.full_attn_every == 8 && mmm01.n_kv_layers() == 10 &&
+               mmm01.state_bytes == 70ull * 128ull * 128ull * 64ull * 4ull);
+
+        // 10c. idx_dim % 32 != 0 sets has_unaligned_kv_head (forces f16).
+        Gguf q4_bad_idx;
+        q4_bad_idx.kv("general.architecture", "qwen4exp").kv("qwen4exp.block_count", 16u)
+            .kv("qwen4exp.attention.head_count", 16u).kv("qwen4exp.attention.head_count_kv", 4u)
+            .kv("qwen4exp.embedding_length", 2048u).kv("qwen4exp.attention.key_length", 128u)
+            .kv("qwen4exp.attention.value_length", 128u)
+            .kv("qwen4exp.attention.indexer.key_length", 48u).kv("qwen4exp.attention.compress_ratios", 4u);
+        const ps5lm::ModelInfo mq4bi = ps5lm::read_model_header("q4-bad-idx.gguf", q4_bad_idx.bytes(), 2ull << 30);
+        assert(mq4bi.ok && mq4bi.has_unaligned_kv_head && !ps5lm::kv_type_supported(mq4bi, "q8_0") &&
+               ps5lm::kv_type_supported(mq4bi, "f16"));
+
+        // 10d. glm5-next / kimi-k3 / kimi-k31 fall back missing attention.value_length to attention.kv_lora_rank.
+        Gguf glm5n;
+        glm5n.kv("general.architecture", "glm5-next").kv("glm5-next.block_count", 8u)
+            .kv("glm5-next.attention.head_count", 32u)
+            .kv("glm5-next.attention.head_count_kv", std::vector<uint32_t>{ 0, 1, 0, 1, 0, 1, 0, 1 })
+            .kv("glm5-next.embedding_length", 5120u).kv("glm5-next.attention.key_length", 576u)
+            .kv("glm5-next.attention.key_length_mla", 576u).kv("glm5-next.attention.value_length_mla", 512u)
+            .kv("glm5-next.attention.kv_lora_rank", 512u)
+            .kv("glm5-next.attention.indexer.key_length", 128u).kv("glm5-next.attention.indexer.top_k", 2048u);
+        const ps5lm::ModelInfo mglm5 = ps5lm::read_model_header("glm5-next.gguf", glm5n.bytes(), 4ull << 30);
+        assert(mglm5.ok && mglm5.value_length == 512 && !mglm5.has_unaligned_kv_head &&
+               ps5lm::kv_type_supported(mglm5, "q8_0"));
+
+        // 10e. t5 rejects quantized V cache and keeps f16.
+        Gguf t5;
+        t5.kv("general.architecture", "t5").kv("t5.block_count", 12u)
+            .kv("t5.attention.head_count", 12u).kv("t5.attention.head_count_kv", 12u)
+            .kv("t5.embedding_length", 768u).kv("t5.attention.key_length", 64u)
+            .kv("t5.attention.value_length", 64u).kv("t5.context_length", 16384u);
+        const ps5lm::ModelInfo mt5 = ps5lm::read_model_header("t5.gguf", t5.bytes(), 1ull << 30);
+        assert(mt5.ok && !ps5lm::kv_type_supported(mt5, "q8_0") && !ps5lm::kv_type_supported(mt5, "q8_0/q4_0") &&
+               !ps5lm::kv_type_supported(mt5, "q4_0") && ps5lm::kv_type_supported(mt5, "f16"));
+
+        // 10f. qwen35 / qwen35moe / qwen3next / qwen4exp default full_attention_interval = 4 when omitted.
+        assert(c.full_attn_every == 4 && c.n_kv_layers() == 8);
+        assert(mq4bi.full_attn_every == 4 && mq4bi.n_kv_layers() == 4);
+
+        // 10g. Negative signed ints (I8/I16/I32/I64) in GGUF metadata clamp to 0 in read_int().
+        Gguf neg;
+        const int8_t  n8  = -5;
+        const int16_t n16 = -100;
+        const int32_t n32 = -1;
+        const int64_t n64 = -42;
+        neg.kv("general.architecture", "llama").kv("llama.block_count", 32u)
+            .kv("llama.attention.head_count", 32u).kv("llama.attention.head_count_kv", 8u)
+            .kv("llama.embedding_length", 4096u)
+            .kv_raw("llama.attention.sliding_window", 5u, Gguf::raw(n32))  // I32 = -1 -> 0
+            .kv_raw("llama.feed_forward_length", 11u, Gguf::raw(n64))      // I64 = -42 -> 0
+            .kv_raw("llama.expert_count", 3u, Gguf::raw(n16))              // I16 = -100 -> 0
+            .kv_raw("llama.nextn_predict_layers", 1u, Gguf::raw(n8));      // I8 = -5 -> 0
+        const ps5lm::ModelInfo mneg = ps5lm::read_model_header("neg.gguf", neg.bytes(), 2ull << 30);
+        assert(mneg.ok && mneg.n_layer == 32 && mneg.swa_window == 0 && mneg.n_ff == 0 && mneg.n_expert == 0);
     }
 
     if (argc < 2) {

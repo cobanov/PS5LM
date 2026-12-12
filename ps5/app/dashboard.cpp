@@ -28,7 +28,6 @@
 #include "ui/glyphs.hpp"
 
 #include <algorithm>
-#include <iterator>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -1038,7 +1037,7 @@ void Dashboard::update_market(const hui::InputFrame & input, ui::Feedback & feed
             feedback.play(Cue::select);
         } else if (market_files_ && open && cursor < files) {
             const MarketFile & f = open->files[(size_t) cursor];
-            const double need = f.bytes / 1073741824.0 + 1.0;  // and 1 GiB spare, as Market::download wants
+            const double need = (f.total_bytes ? f.total_bytes : f.bytes) / 1073741824.0 + 1.0;  // and 1 GiB spare, as Market::download wants
             const Drive * to = nullptr;
             const Drive * other = nullptr;  // the roomiest other drive it fits on
             for (const auto & d : live_.drives) {

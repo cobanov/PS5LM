@@ -83,34 +83,51 @@ bool contains_ci(const std::string & s, const char * needle) {
     return low.find(needle) != std::string::npos;
 }
 
-// Identifies sibling split GGUF parts such as "...-00001-of-00004.gguf".
-// Returns true if `path` is a split shard; sets `group_key` and `is_first`.
-bool split_gguf_shard(const std::string & path, std::string * group_key, bool * is_first) {
-    const size_t of = path.rfind("-of-");
-    if (of == std::string::npos || of + 4 >= path.size() - 5) {
+// Identifies sibling split GGUF parts such as "...-00001-of-00004.gguf" (case-insensitive -of- & .gguf).
+// Returns true if `path` is a split shard; sets lowercase `group_key`, 1-based `part_num`, and `total_num`.
+bool split_gguf_shard(const std::string & path, std::string * group_key, uint64_t * part_num_out, uint64_t * total_num_out) {
+    if (!ends_with_gguf_ci(path)) {
         return false;
     }
-    const size_t dash = path.rfind('-', of - 1);
+    std::string low;
+    low.reserve(path.size());
+    for (unsigned char c : path) {
+        low.push_back((char) std::tolower(c));
+    }
+    const size_t stem_end = low.size() - 5;
+    const size_t of       = low.rfind("-of-");
+    if (of == std::string::npos || of == 0 || of + 4 >= stem_end) {
+        return false;
+    }
+    const size_t dash = low.rfind('-', of - 1);
     if (dash == std::string::npos || dash + 1 >= of) {
         return false;
     }
-    for (size_t i = dash + 1; i < of; ++i) {
-        if (!std::isdigit((unsigned char) path[i])) {
-            return false;
-        }
+    const size_t part_len = of - (dash + 1);
+    const size_t tot_len  = stem_end - (of + 4);
+    if (part_len > 9 || tot_len > 9) {
+        return false;
     }
-    for (size_t i = of + 4; i < path.size() - 5; ++i) {
-        if (!std::isdigit((unsigned char) path[i])) {
-            return false;
-        }
-    }
-    const std::string part = path.substr(dash + 1, of - (dash + 1));
     uint64_t part_num = 0;
-    for (char c : part) {
-        part_num = part_num * 10 + (uint64_t) (c - '0');
+    for (size_t i = dash + 1; i < of; ++i) {
+        if (!std::isdigit((unsigned char) low[i])) {
+            return false;
+        }
+        part_num = part_num * 10 + (uint64_t) (low[i] - '0');
     }
-    *is_first  = (part_num == 1);
-    *group_key = path.substr(0, dash) + "-of-" + path.substr(of + 4);
+    uint64_t total_num = 0;
+    for (size_t i = of + 4; i < stem_end; ++i) {
+        if (!std::isdigit((unsigned char) low[i])) {
+            return false;
+        }
+        total_num = total_num * 10 + (uint64_t) (low[i] - '0');
+    }
+    if (part_num == 0 || total_num == 0 || part_num > total_num) {
+        return false;
+    }
+    *part_num_out  = part_num;
+    *total_num_out = total_num;
+    *group_key     = low.substr(0, dash) + "-of-" + low.substr(of + 4);
     return true;
 }
 
@@ -121,6 +138,31 @@ Plan plan_with_settings(const ModelInfo & m, double budget_gib, const Settings &
 }
 
 }  // namespace
+
+Market::~Market() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        shutting_down_ = true;
+        stop_          = 1;
+        plans_.clear();
+    }
+    std::thread browse_t, plan_t, worker_t;
+    {
+        std::lock_guard<std::mutex> tlock(thread_mu_);
+        browse_t = std::move(browse_thread_);
+        plan_t   = std::move(plan_thread_);
+        worker_t = std::move(worker_thread_);
+    }
+    if (browse_t.joinable()) {
+        browse_t.join();
+    }
+    if (plan_t.joinable()) {
+        plan_t.join();
+    }
+    if (worker_t.joinable()) {
+        worker_t.join();
+    }
+}
 
 void Market::start(double budget_gib, const Settings & settings, const std::string & cache_dir) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -149,28 +191,39 @@ std::vector<MarketFile> Market::parse_tree(const std::string & json_body) {
     if (!j.is_array()) {
         return files;
     }
-    struct GroupSum {
-        std::string key;
-        uint64_t    total = 0;
+    struct ShardEntry {
+        uint64_t    part = 0;
+        MarketShard shard;
     };
-    std::vector<GroupSum>    groups;
+    struct GroupData {
+        std::string             key;
+        uint64_t                total = 0;
+        std::vector<ShardEntry> shards;
+    };
+    std::vector<GroupData>   groups;
     std::vector<std::string> file_groups;
-    auto add_group = [&](const std::string & key, uint64_t bytes) {
+    auto add_shard = [&](const std::string & key, uint64_t part, const MarketShard & sh) {
         for (auto & g : groups) {
             if (g.key == key) {
-                g.total += bytes;
+                for (const auto & existing : g.shards) {
+                    if (existing.part == part) {
+                        return;
+                    }
+                }
+                g.total += sh.bytes;
+                g.shards.push_back({ part, sh });
                 return;
             }
         }
-        groups.push_back({ key, bytes });
+        groups.push_back({ key, sh.bytes, { { part, sh } } });
     };
-    auto find_group_total = [&](const std::string & key) -> uint64_t {
-        for (const auto & g : groups) {
+    auto find_group = [&](const std::string & key) -> GroupData * {
+        for (auto & g : groups) {
             if (g.key == key) {
-                return g.total;
+                return &g;
             }
         }
-        return 0;
+        return nullptr;
     };
     for (const auto & e : j) {
         if (!e.is_object()) {
@@ -198,15 +251,16 @@ std::vector<MarketFile> Market::parse_tree(const std::string & json_body) {
             }
         }
         std::string group_key;
-        bool        is_first = true;
-        const bool  is_split = split_gguf_shard(path, &group_key, &is_first);
+        uint64_t    part_num  = 0;
+        uint64_t    total_num = 0;
+        const bool  is_split  = split_gguf_shard(path, &group_key, &part_num, &total_num);
         if (is_split) {
-            add_group(group_key, sz);
-            if (!is_first) {
+            const size_t      slash = path.find_last_of('/');
+            const std::string base  = slash == std::string::npos ? path : path.substr(slash + 1);
+            add_shard(group_key, part_num, { path, base, sha, sz });
+            if (part_num != 1) {
                 continue;
             }
-        } else if (path.find("-of-") != std::string::npos && path.find("-00001-of-") == std::string::npos) {
-            continue;
         }
         MarketFile f;
         f.name        = path;
@@ -220,13 +274,34 @@ std::vector<MarketFile> Market::parse_tree(const std::string & json_body) {
     }
     for (size_t i = 0; i < files.size(); ++i) {
         if (!file_groups[i].empty()) {
-            const uint64_t tot = find_group_total(file_groups[i]);
-            if (tot > files[i].bytes) {
-                files[i].total_bytes = tot;
+            if (GroupData * g = find_group(file_groups[i])) {
+                std::sort(g->shards.begin(), g->shards.end(), [](const ShardEntry & a, const ShardEntry & b) {
+                    return a.part != b.part ? a.part < b.part : a.shard.path < b.shard.path;
+                });
+                files[i].shards.reserve(g->shards.size());
+                for (const auto & se : g->shards) {
+                    files[i].shards.push_back(se.shard);
+                }
+                if (g->total > files[i].bytes) {
+                    files[i].total_bytes = g->total;
+                }
             }
         }
     }
     return files;
+}
+
+std::vector<MarketJob> Market::jobs_for(const std::string & repo, const MarketFile & f, const std::string & dir) {
+    std::vector<MarketJob> out;
+    if (!f.shards.empty()) {
+        out.reserve(f.shards.size());
+        for (const auto & sh : f.shards) {
+            out.push_back({ repo, sh.path, sh.sha, dir, sh.bytes, {}, {} });
+        }
+    } else if (!f.name.empty()) {
+        out.push_back({ repo, f.name, f.sha256, dir, f.bytes, {}, {} });
+    }
+    return out;
 }
 
 MarketView Market::snapshot() {
@@ -237,13 +312,36 @@ MarketView Market::snapshot() {
 }
 
 void Market::run(std::atomic<bool> & flag, std::function<void()> job) {
-    if (flag.exchange(true)) {
+    if (shutting_down_ || flag.exchange(true)) {
         return;  // one at a time; the screen shows it is busy
     }
-    std::thread([&flag, job = std::move(job)] {
+    std::lock_guard<std::mutex> tlock(thread_mu_);
+    if (shutting_down_) {
+        flag = false;
+        return;
+    }
+    if (browse_thread_.joinable()) {
+        browse_thread_.join();
+    }
+    browse_thread_ = std::thread([&flag, job = std::move(job)] {
         job();
         flag = false;
-    }).detach();
+    });
+}
+
+void Market::ensure_worker() {
+    if (shutting_down_ || working_.exchange(true)) {
+        return;
+    }
+    std::lock_guard<std::mutex> tlock(thread_mu_);
+    if (shutting_down_) {
+        working_ = false;
+        return;
+    }
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
+    worker_thread_ = std::thread([this] { worker(); });
 }
 
 void Market::search(const std::string & query) {
@@ -325,15 +423,23 @@ void Market::plan_file(int repo, int file) {
         f.checking = true;
         plans_.push_back({ view_.repos[(size_t) repo].id, f.name, f.bytes, f.total_bytes });
     }
-    if (planning_.exchange(true)) {
+    if (shutting_down_ || planning_.exchange(true)) {
         return;  // the running thread takes it
     }
-    std::thread([this] {
+    std::lock_guard<std::mutex> tlock(thread_mu_);
+    if (shutting_down_) {
+        planning_ = false;
+        return;
+    }
+    if (plan_thread_.joinable()) {
+        plan_thread_.join();
+    }
+    plan_thread_ = std::thread([this] {
         for (;;) {
             PlanJob job;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (plans_.empty()) {
+                if (shutting_down_ || plans_.empty()) {
                     planning_ = false;
                     return;
                 }
@@ -364,7 +470,7 @@ void Market::plan_file(int repo, int file) {
                 }
             }
         }
-    }).detach();
+    });
 }
 
 bool Market::job(int repo, int file, const std::string & dir, MarketJob * out) {
@@ -375,6 +481,16 @@ bool Market::job(int repo, int file, const std::string & dir, MarketJob * out) {
     const MarketFile & f = view_.repos[(size_t) repo].files[(size_t) file];
     *out = { view_.repos[(size_t) repo].id, f.name, f.sha256, dir, f.bytes, {}, {} };
     return true;
+}
+
+bool Market::jobs(int repo, int file, const std::string & dir, std::vector<MarketJob> * out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (repo < 0 || repo >= (int) view_.repos.size() || file < 0 || file >= (int) view_.repos[(size_t) repo].files.size()) {
+        return false;
+    }
+    const MarketFile & f = view_.repos[(size_t) repo].files[(size_t) file];
+    *out = jobs_for(view_.repos[(size_t) repo].id, f, dir);
+    return !out->empty();
 }
 
 namespace {
@@ -431,93 +547,102 @@ void Market::load_queue() {
     if (!j.is_array()) {
         return;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (const auto & e : j) {
-        Download d;
-        d.repo = e.value("repo", std::string());
-        d.file = e.value("file", std::string());
-        d.sha256 = e.value("sha256", std::string());
-        d.dir = e.value("dir", std::string());
-        d.bytes = e.value("bytes", (uint64_t) 0);
-        d.note = e.value("note", std::string());
-        d.save_as = e.value("save_as", std::string());
-        d.revision = e.value("revision", std::string());
-        // Queued before Suggested entries were pinned: a file of one of them
-        // goes to its revision, so the resumed download gets the pinned file.
-        if (d.revision.empty()) {
-            for (const Suggestion & s : kSuggestions) {
-                for (const SuggestedFile * f : { &s.model, &s.mmproj }) {
-                    if (f->file && d.repo == s.repo && d.file == f->file && d.sha256 == f->sha256) {
-                        d.revision = s.revision;
+    bool has_queued = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto & e : j) {
+            Download d;
+            d.repo = e.value("repo", std::string());
+            d.file = e.value("file", std::string());
+            d.sha256 = e.value("sha256", std::string());
+            d.dir = e.value("dir", std::string());
+            d.bytes = e.value("bytes", (uint64_t) 0);
+            d.note = e.value("note", std::string());
+            d.save_as = e.value("save_as", std::string());
+            d.revision = e.value("revision", std::string());
+            // Queued before Suggested entries were pinned: a file of one of them
+            // goes to its revision, so the resumed download gets the pinned file.
+            if (d.revision.empty()) {
+                for (const Suggestion & s : kSuggestions) {
+                    for (const SuggestedFile * f : { &s.model, &s.mmproj }) {
+                        if (f->file && d.repo == s.repo && d.file == f->file && d.sha256 == f->sha256) {
+                            d.revision = s.revision;
+                        }
                     }
                 }
             }
-        }
-        const std::string st = e.value("state", std::string());
-        // Running when the app stopped: carry on.
-        d.state = st == "paused" ? DownloadState::paused : st == "failed" ? DownloadState::failed
-                : st == "done" ? DownloadState::done : DownloadState::queued;
-        // v0.7 queues had no "resume": their partial files were written in order.
-        d.resume = e.value("resume", file_size(part_path(d)));
-        d.done = d.state == DownloadState::done ? d.bytes : d.resume;
-        if (!d.repo.empty() && !d.file.empty()) {
-            view_.downloads.push_back(d);
+            const std::string st = e.value("state", std::string());
+            // Running when the app stopped: carry on.
+            d.state = st == "paused" ? DownloadState::paused : st == "failed" ? DownloadState::failed
+                    : st == "done" ? DownloadState::done : DownloadState::queued;
+            // v0.7 queues had no "resume": their partial files were written in order.
+            d.resume = e.value("resume", file_size(part_path(d)));
+            d.done = d.state == DownloadState::done ? d.bytes : d.resume;
+            if (!d.repo.empty() && !d.file.empty()) {
+                if (d.state == DownloadState::queued) {
+                    has_queued = true;
+                }
+                view_.downloads.push_back(d);
+            }
         }
     }
-    if (!working_.exchange(true)) {
-        std::thread([this] { worker(); }).detach();
+    if (has_queued) {
+        ensure_worker();
     }
 }
 
 bool Market::enqueue(const MarketJob & job, double free) { return enqueue(std::vector<MarketJob>{ job }, free); }
 
 bool Market::enqueue(const std::vector<MarketJob> & jobs, double free) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (jobs.empty()) {
-        return false;
-    }
-    for (const auto & job : jobs) {
-        for (const auto & d : view_.downloads) {
-            if (d.repo == job.repo && d.file == job.file && d.state != DownloadState::done) {
-                view_.note = job.file + " is in Downloads already";
-                return false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (jobs.empty()) {
+            return false;
+        }
+        for (const auto & job : jobs) {
+            for (const auto & d : view_.downloads) {
+                if (d.repo == job.repo && d.file == job.file && d.state != DownloadState::done) {
+                    view_.note = job.file + " is in Downloads already";
+                    return false;
+                }
             }
         }
-    }
-    // Room for the files, the downloads queued to the same drive before them,
-    // and 1 GiB to spare, so a download never fills a drive (a full /data
-    // upsets the system, not only this app) and never stops halfway for want
-    // of room. A model and its image projector are asked for together.
-    const std::string & dir = jobs[0].dir;
-    double need = 0, queued = 0;
-    for (const auto & job : jobs) {
-        need += job.bytes / 1073741824.0;
-    }
-    for (const auto & d : view_.downloads) {
-        if (d.dir == dir && d.state != DownloadState::done) {
-            queued += (double) (d.bytes - std::min(d.done, d.bytes)) / 1073741824.0;
+        // Room for the files, the downloads queued to the same drive before them,
+        // and 1 GiB to spare, so a download never fills a drive (a full /data
+        // upsets the system, not only this app) and never stops halfway for want
+        // of room. A model and its image projector (or split GGUF shards) are checked together.
+        const std::string & dir = jobs[0].dir;
+        double need = 0, queued = 0;
+        for (const auto & job : jobs) {
+            need += job.bytes / 1073741824.0;
         }
+        for (const auto & d : view_.downloads) {
+            if (d.dir == dir && d.state != DownloadState::done) {
+                queued += (double) (d.bytes - std::min(d.done, d.bytes)) / 1073741824.0;
+            }
+        }
+        const bool has_mmproj = jobs.size() == 2 && contains_ci(jobs[1].file, "mmproj");
+        if (free >= 0 && free - queued < need + 1.0) {
+            const char * extra = jobs.size() <= 1 ? "" : has_mmproj ? " and its image projector" : " and its split parts";
+            char text[320];
+            std::snprintf(text, sizeof(text), "Not enough space: %s%s needs %.1f GiB and 1 GiB spare, %s has %.1f GiB free%s",
+                          jobs[0].file.c_str(), extra, need, drive_name(dir).c_str(),
+                          std::max(0.0, free - queued), queued > 0 ? " after the downloads queued there" : "");
+            view_.note = text;
+            ps5lm::log_line("download %s/%s: %s\n", jobs[0].repo.c_str(), jobs[0].file.c_str(), text);
+            return false;
+        }
+        for (const auto & job : jobs) {
+            Download d;
+            static_cast<MarketJob &>(d) = job;
+            d.resume = d.done = 0;  // ponytail: a stray partial file is fetched again, its progress is not known
+            view_.downloads.push_back(d);
+        }
+        view_.note = jobs[0].file + (jobs.size() > 1 && !has_mmproj ? " (" + std::to_string(jobs.size()) + " parts)" : "") +
+                     " added to Downloads";
+        save_queue();
     }
-    if (free >= 0 && free - queued < need + 1.0) {
-        char text[320];
-        std::snprintf(text, sizeof(text), "Not enough space: %s%s needs %.1f GiB and 1 GiB spare, %s has %.1f GiB free%s",
-                      jobs[0].file.c_str(), jobs.size() > 1 ? " and its image projector" : "", need, drive_name(dir).c_str(),
-                      std::max(0.0, free - queued), queued > 0 ? " after the downloads queued there" : "");
-        view_.note = text;
-        ps5lm::log_line("download %s/%s: %s\n", jobs[0].repo.c_str(), jobs[0].file.c_str(), text);
-        return false;
-    }
-    for (const auto & job : jobs) {
-        Download d;
-        static_cast<MarketJob &>(d) = job;
-        d.resume = d.done = 0;  // ponytail: a stray partial file is fetched again, its progress is not known
-        view_.downloads.push_back(d);
-    }
-    view_.note = jobs[0].file + " added to Downloads";
-    save_queue();
-    if (!working_.exchange(true)) {
-        std::thread([this] { worker(); }).detach();
-    }
+    ensure_worker();
     return true;
 }
 
@@ -536,19 +661,23 @@ void Market::pause(int i) {
 }
 
 void Market::resume(int i) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (i < 0 || i >= (int) view_.downloads.size()) {
-        return;
-    }
-    Download & d = view_.downloads[(size_t) i];
-    if (d.state == DownloadState::paused || d.state == DownloadState::failed) {
-        d.state = DownloadState::queued;
-        d.attempt = 0;
-        d.note.clear();
-        save_queue();
-        if (!working_.exchange(true)) {
-            std::thread([this] { worker(); }).detach();
+    bool start_worker = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (i < 0 || i >= (int) view_.downloads.size()) {
+            return;
         }
+        Download & d = view_.downloads[(size_t) i];
+        if (d.state == DownloadState::paused || d.state == DownloadState::failed) {
+            d.state = DownloadState::queued;
+            d.attempt = 0;
+            d.note.clear();
+            save_queue();
+            start_worker = true;
+        }
+    }
+    if (start_worker) {
+        ensure_worker();
     }
 }
 
@@ -574,6 +703,10 @@ void Market::worker() {
         Download d;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (shutting_down_) {
+                working_ = false;
+                return;
+            }
             auto it = std::find_if(view_.downloads.begin(), view_.downloads.end(),
                                    [](const Download & x) { return x.state == DownloadState::queued; });
             if (it == view_.downloads.end()) {
@@ -831,11 +964,13 @@ bool Market::fetch(Download & d) {
             window_t = now;
             window_bytes = d.done;
         }
-        if (!running || stop_ != 0) {
+        if (!running || stop_ != 0 || shutting_down_) {
             break;
         }
         publish(tick % 10 == 0);
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        for (int s = 0; s < 20 && stop_ == 0 && !shutting_down_; ++s) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
     }
     for (auto & t : threads) {
         t.join();

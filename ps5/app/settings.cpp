@@ -3,6 +3,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <fstream>
 #include <limits>
 
@@ -67,6 +68,25 @@ Settings load_settings(const char * path) {
     read_string(j, "download_dir", s.download_dir);
     read_bool(j, "report_kernel_log", s.report_kernel_log);
     read_bool(j, "report_explained", s.report_explained);
+
+    const Settings defaults;
+    if (s.ctx_cap == 0) {
+        s.ctx_cap = defaults.ctx_cap;
+    } else {
+        s.ctx_cap = std::clamp<uint32_t>(s.ctx_cap, 4096u, 262144u);
+    }
+    s.disk_cache_mib    = std::clamp<uint32_t>(s.disk_cache_mib, 2048u, 32768u);
+    s.scratch_limit_gib = std::max<uint32_t>(1u, s.scratch_limit_gib);
+    if (s.kv_type != "auto" && s.kv_type != "f16" && s.kv_type != "q8_0" &&
+        s.kv_type != "q8_0/q4_0" && s.kv_type != "q4_0") {
+        s.kv_type = defaults.kv_type;
+    }
+    if (s.disk_cache != "off" && s.disk_cache != "auto" && s.disk_cache != "on") {
+        s.disk_cache = defaults.disk_cache;
+    }
+    if (s.download_dir.empty()) {
+        s.download_dir = defaults.download_dir;
+    }
     return s;
 }
 

@@ -95,9 +95,45 @@ int main() {
     assert(parsed[0].bytes == 2ull * gib);
     assert(parsed[0].total_bytes == 8ull * gib);
     assert(parsed[0].fits == -1);
+    assert(parsed[0].shards.size() == 3);
+    assert(parsed[0].shards[0].path == "Q4_K_M/Split-Q4_K_M-00001-of-00003.gguf" &&
+           parsed[0].shards[0].name == "Split-Q4_K_M-00001-of-00003.gguf" &&
+           parsed[0].shards[0].sha == "a" && parsed[0].shards[0].bytes == 2ull * gib);
+    assert(parsed[0].shards[1].path == "Q4_K_M/Split-Q4_K_M-00002-of-00003.gguf" &&
+           parsed[0].shards[1].name == "Split-Q4_K_M-00002-of-00003.gguf" &&
+           parsed[0].shards[1].sha == "b" && parsed[0].shards[1].bytes == 4ull * gib);
+    assert(parsed[0].shards[2].path == "Q4_K_M/Split-Q4_K_M-00003-of-00003.gguf" &&
+           parsed[0].shards[2].name == "Split-Q4_K_M-00003-of-00003.gguf" &&
+           parsed[0].shards[2].sha == "c" && parsed[0].shards[2].bytes == 2ull * gib);
     assert(parsed[1].name == "Big-MoE-Q4_K_M.gguf");
     assert(parsed[1].bytes == 20ull * gib && parsed[1].total_bytes == 20ull * gib);
+    assert(parsed[1].shards.empty());
     assert(parsed[1].fits == -1);  // oversized MoE candidate is NOT pre-rejected pre-header
+
+    // Case-insensitive -OF- / .GGUF group normalization and of == 0 underflow guard:
+    const std::string ci_tree = std::string(R"([
+        {"path":"Sub/Mix-00002-OF-00002.GGUF","size":100,"lfs":{"oid":"s2","size":)") +
+                                std::to_string(3ull * gib) + R"(}},
+        {"path":"sub/mix-00001-of-00002.gguf","size":100,"lfs":{"oid":"s1","size":)" +
+                                std::to_string(2ull * gib) + R"(}},
+        {"path":"-of-00002.gguf","size":100,"lfs":{"oid":"bad","size":1024}}
+    ])";
+    const auto ci_parsed = ps5lm::Market::parse_tree(ci_tree);
+    assert(ci_parsed.size() == 2);
+    assert(ci_parsed[0].name == "sub/mix-00001-of-00002.gguf");
+    assert(ci_parsed[0].bytes == 2ull * gib && ci_parsed[0].total_bytes == 5ull * gib);
+    assert(ci_parsed[0].shards.size() == 2);
+    assert(ci_parsed[0].shards[0].sha == "s1" && ci_parsed[0].shards[1].sha == "s2");
+    assert(ci_parsed[1].name == "-of-00002.gguf" && ci_parsed[1].shards.empty());
+
+    // jobs_for() produces all shards in order for split GGUFs and 1 job for single files:
+    const auto split_jobs = ps5lm::Market::jobs_for("test/split-moe", parsed[0], tmpdir);
+    assert(split_jobs.size() == 3);
+    assert(split_jobs[0].file == "Q4_K_M/Split-Q4_K_M-00001-of-00003.gguf" && split_jobs[0].bytes == 2ull * gib);
+    assert(split_jobs[1].file == "Q4_K_M/Split-Q4_K_M-00002-of-00003.gguf" && split_jobs[1].bytes == 4ull * gib);
+    assert(split_jobs[2].file == "Q4_K_M/Split-Q4_K_M-00003-of-00003.gguf" && split_jobs[2].bytes == 2ull * gib);
+    const auto single_jobs = ps5lm::Market::jobs_for("test/split-moe", parsed[1], tmpdir);
+    assert(single_jobs.size() == 1 && single_jobs[0].file == "Big-MoE-Q4_K_M.gguf" && single_jobs[0].bytes == 20ull * gib);
 
     // 2. End-to-end search -> open_repo -> plan_file -> replan(settings) with zero network refetch:
     Gguf g;
@@ -113,59 +149,78 @@ int main() {
     s.disk_cache     = "off";
     s.disk_cache_mib = 4096;
 
-    ps5lm::Market mkt;
-    mkt.start(11.38, s, std::string(tmpdir) + "/prompts");
-    mkt.search("split");
-    for (int i = 0; i < 200; ++i) {
-        const auto v = mkt.snapshot();
-        if (!v.busy && !v.repos.empty()) {
-            break;
+    {
+        ps5lm::Market mkt;
+        mkt.start(11.38, s, std::string(tmpdir) + "/prompts");
+        mkt.search("split");
+        for (int i = 0; i < 200; ++i) {
+            const auto v = mkt.snapshot();
+            if (!v.busy && !v.repos.empty()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    mkt.open_repo(0);
-    for (int i = 0; i < 200; ++i) {
-        const auto v = mkt.snapshot();
-        if (!v.busy && !v.repos.empty() && !v.repos[0].files.empty()) {
-            break;
+        mkt.open_repo(0);
+        for (int i = 0; i < 200; ++i) {
+            const auto v = mkt.snapshot();
+            if (!v.busy && !v.repos.empty() && !v.repos[0].files.empty()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    mkt.plan_file(0, 0);
-    for (int i = 0; i < 200; ++i) {
-        const auto v = mkt.snapshot();
-        if (!v.repos[0].files[0].checking && v.repos[0].files[0].fits != -1) {
-            break;
+        mkt.plan_file(0, 0);
+        for (int i = 0; i < 200; ++i) {
+            const auto v = mkt.snapshot();
+            if (!v.repos[0].files[0].checking && v.repos[0].files[0].fits != -1) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    const auto v1 = mkt.snapshot();
-    assert(v1.repos[0].files[0].has_info && v1.repos[0].files[0].info.ok);
-    assert(v1.repos[0].files[0].info.file_bytes == 8ull * gib);  // planned with summed total_bytes
-    assert(v1.repos[0].files[0].fits == 1);
-    assert(v1.repos[0].files[0].plan.find("32k context") != std::string::npos);
-    assert(v1.repos[0].files[0].plan.find("q8_0/q4_0 cache") != std::string::npos);
+        const auto v1 = mkt.snapshot();
+        assert(v1.repos[0].files[0].has_info && v1.repos[0].files[0].info.ok);
+        assert(v1.repos[0].files[0].info.file_bytes == 8ull * gib);  // planned with summed total_bytes
+        assert(v1.repos[0].files[0].fits == 1);
+        assert(v1.repos[0].files[0].plan.find("32k context") != std::string::npos);
+        assert(v1.repos[0].files[0].plan.find("q8_0/q4_0 cache") != std::string::npos);
 
-    // Market::job() preserves shard 1 bytes for Range download.
-    ps5lm::MarketJob job;
-    assert(mkt.job(0, 0, tmpdir, &job) && job.bytes == 2ull * gib);
+        // Market::job() preserves shard 1 bytes for Range download; Market::jobs() expands all 3 shards.
+        ps5lm::MarketJob job;
+        assert(mkt.job(0, 0, tmpdir, &job) && job.bytes == 2ull * gib);
+        std::vector<ps5lm::MarketJob> all_jobs;
+        assert(mkt.jobs(0, 0, tmpdir, &all_jobs) && all_jobs.size() == 3);
+        assert(all_jobs[0].bytes == 2ull * gib && all_jobs[1].bytes == 4ull * gib && all_jobs[2].bytes == 2ull * gib);
 
-    const int calls_before_replan = g_http_calls.load();
-    ps5lm::Settings s2 = s;
-    s2.ctx_cap = 16384;
-    s2.kv_type = "f16";
-    mkt.replan(s2);
-    const auto v2 = mkt.snapshot();
-    assert(g_http_calls.load() == calls_before_replan);
-    assert(v2.repos[0].files[0].fits == 1);
-    assert(v2.repos[0].files[0].plan.find("16k context") != std::string::npos);
-    assert(v2.repos[0].files[0].plan.find("f16 cache") != std::string::npos);
+        // Multi-shard space check rejects when total (8 GiB + 1 GiB spare) exceeds free space (5 GiB),
+        // even though shard 1 alone (2 GiB) would have fit.
+        assert(!mkt.enqueue(all_jobs, 5.0));
+        assert(mkt.snapshot().downloads.empty());
+        assert(mkt.snapshot().note.find("split parts") != std::string::npos);
 
-    // Allow detached planner/browser threads to exit cleanly before Market destructor.
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // With 12 GiB free, all 3 shards enqueue atomically and ~Market() cleanly stops + joins worker without sleep.
+        assert(mkt.enqueue(all_jobs, 12.0));
+        const auto vq = mkt.snapshot();
+        assert(vq.downloads.size() == 3);
+        assert(vq.downloads[0].file == "Q4_K_M/Split-Q4_K_M-00001-of-00003.gguf");
+        assert(vq.downloads[1].file == "Q4_K_M/Split-Q4_K_M-00002-of-00003.gguf");
+        assert(vq.downloads[2].file == "Q4_K_M/Split-Q4_K_M-00003-of-00003.gguf");
 
-    // Clean up any temp files created by Market::start/save_queue if any.
+        const int calls_before_replan = g_http_calls.load();
+        ps5lm::Settings s2 = s;
+        s2.ctx_cap = 16384;
+        s2.kv_type = "f16";
+        mkt.replan(s2);
+        const auto v2 = mkt.snapshot();
+        assert(g_http_calls.load() == calls_before_replan);
+        assert(v2.repos[0].files[0].fits == 1);
+        assert(v2.repos[0].files[0].plan.find("16k context") != std::string::npos);
+        assert(v2.repos[0].files[0].plan.find("f16 cache") != std::string::npos);
+    }  // ~Market() joins browse/plan/worker threads deterministically (no sleep_for needed).
+
+    // Clean up any temp files created by Market::save_queue / worker fetch.
     unlink((std::string(tmpdir) + "/downloads.json").c_str());
+    unlink((std::string(tmpdir) + "/Split-Q4_K_M-00001-of-00003.gguf.part").c_str());
+    unlink((std::string(tmpdir) + "/Split-Q4_K_M-00002-of-00003.gguf.part").c_str());
+    unlink((std::string(tmpdir) + "/Split-Q4_K_M-00003-of-00003.gguf.part").c_str());
     rmdir(tmpdir);
     std::puts("market_test: ok");
     return 0;

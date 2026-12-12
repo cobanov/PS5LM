@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -122,13 +123,25 @@ uint64_t scalar_size(uint32_t t) {
 uint64_t read_int(Reader & r, uint32_t t) {
     switch (t) {
         case U8: return r.get<uint8_t>();
-        case I8: return (uint64_t) r.get<int8_t>();
+        case I8: {
+            const int8_t v = r.get<int8_t>();
+            return v < 0 ? 0 : (uint64_t) v;
+        }
         case U16: return r.get<uint16_t>();
-        case I16: return (uint64_t) r.get<int16_t>();
+        case I16: {
+            const int16_t v = r.get<int16_t>();
+            return v < 0 ? 0 : (uint64_t) v;
+        }
         case U32: return r.get<uint32_t>();
-        case I32: return (uint64_t) r.get<int32_t>();
+        case I32: {
+            const int32_t v = r.get<int32_t>();
+            return v < 0 ? 0 : (uint64_t) v;
+        }
         case U64: return r.get<uint64_t>();
-        case I64: return (uint64_t) r.get<int64_t>();
+        case I64: {
+            const int64_t v = r.get<int64_t>();
+            return v < 0 ? 0 : (uint64_t) v;
+        }
         case BOOL: return r.get<uint8_t>();
         case F32: {
             const float v = r.get<float>();
@@ -155,6 +168,83 @@ std::string lower(std::string s) {
         c = (char) std::tolower((unsigned char) c);
     }
     return s;
+}
+
+// Parses split GGUF basenames such as "Model-00001-of-00002.gguf" (case-insensitive -of- & .gguf).
+bool parse_split_gguf_name(const std::string & fname, std::string * prefix_low, uint64_t * part_out, uint64_t * total_out) {
+    const std::string low = lower(fname);
+    if (low.size() <= 5 || low.compare(low.size() - 5, 5, ".gguf") != 0) {
+        return false;
+    }
+    const size_t stem_end = low.size() - 5;
+    const size_t of       = low.rfind("-of-");
+    if (of == std::string::npos || of == 0 || of + 4 >= stem_end) {
+        return false;
+    }
+    const size_t dash = low.rfind('-', of - 1);
+    if (dash == std::string::npos || dash + 1 >= of) {
+        return false;
+    }
+    const size_t part_len = of - (dash + 1);
+    const size_t tot_len  = stem_end - (of + 4);
+    if (part_len > 9 || tot_len > 9) {
+        return false;
+    }
+    uint64_t part_num = 0;
+    for (size_t i = dash + 1; i < of; ++i) {
+        if (!std::isdigit((unsigned char) low[i])) {
+            return false;
+        }
+        part_num = part_num * 10 + (uint64_t) (low[i] - '0');
+    }
+    uint64_t total_num = 0;
+    for (size_t i = of + 4; i < stem_end; ++i) {
+        if (!std::isdigit((unsigned char) low[i])) {
+            return false;
+        }
+        total_num = total_num * 10 + (uint64_t) (low[i] - '0');
+    }
+    if (part_num == 0 || total_num == 0 || part_num > total_num) {
+        return false;
+    }
+    *prefix_low = low.substr(0, dash);
+    *part_out   = part_num;
+    *total_out  = total_num;
+    return true;
+}
+
+uint64_t sum_split_gguf_bytes(const std::string & path, uint64_t shard_bytes) {
+    const size_t slash = path.find_last_of('/');
+    const std::string dir   = slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+    const std::string fname = slash == std::string::npos ? path : path.substr(slash + 1);
+    std::string prefix;
+    uint64_t    part = 0, total = 0;
+    if (!parse_split_gguf_name(fname, &prefix, &part, &total) || total <= 1) {
+        return shard_bytes;
+    }
+    DIR * d = opendir(dir.c_str());
+    if (!d) {
+        return shard_bytes;
+    }
+    std::set<uint64_t> seen_parts;
+    uint64_t           sum = 0;
+    while (dirent * e = readdir(d)) {
+        std::string eprefix;
+        uint64_t    epart = 0, etotal = 0;
+        if (!parse_split_gguf_name(e->d_name, &eprefix, &epart, &etotal)) {
+            continue;
+        }
+        if (eprefix != prefix || etotal != total || seen_parts.count(epart)) {
+            continue;
+        }
+        struct stat st = {};
+        if (stat((dir + "/" + e->d_name).c_str(), &st) == 0 && st.st_size > 0) {
+            seen_parts.insert(epart);
+            sum += (uint64_t) st.st_size;
+        }
+    }
+    closedir(d);
+    return std::max(shard_bytes, sum);
 }
 
 ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_bytes);
@@ -379,13 +469,22 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
     m.n_embd                = (uint32_t) n_embd;
     const uint64_t head_dim = n_head ? n_embd / n_head : 0;
     m.key_length            = (uint32_t) num("attention.key_length", head_dim);
-    m.value_length          = (uint32_t) num("attention.value_length", head_dim);
+    uint64_t val_def        = head_dim;
+    if (m.arch == "glm5-next" || m.arch == "kimi-k3" || m.arch == "kimi-k31") {
+        if (const uint64_t lora_kv = num("attention.kv_lora_rank"); lora_kv > 0) {
+            val_def = lora_kv;
+        }
+    }
+    m.value_length          = (uint32_t) num("attention.value_length", val_def);
     const uint64_t key_swa  = num("attention.key_length_swa", m.key_length);
     const uint64_t val_swa  = num("attention.value_length_swa", m.value_length);
     const uint64_t mla_k    = num("attention.key_length_mla");
     const uint64_t mla_v    = num("attention.value_length_mla");
     m.has_mla               = (mla_k > 0 && mla_v > 0);
-    const uint64_t def_int  = (m.arch == "minimax-01") ? 8 : 1;
+    const uint64_t def_int  = (m.arch == "minimax-01") ? 8
+                            : (m.arch == "qwen35" || m.arch == "qwen35moe" ||
+                               m.arch == "qwen3next" || m.arch == "qwen4exp") ? 4
+                            : 1;
     m.full_attn_every       = (uint32_t) std::max<uint64_t>(1, num("full_attention_interval", def_int));
     m.n_ctx_train           = (uint32_t) num("context_length");
 
@@ -408,6 +507,10 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
         } else if (has_rec_scalar) {
             is_rec[il] = rec_scalar_val;
             is_kv[il]  = !rec_scalar_val;
+        } else if (m.arch == "falcon-h1" || m.arch == "zaya1" ||
+                   m.arch == "inkling2" || m.arch == "inkling2_loop") {
+            is_kv[il]  = 1;
+            is_rec[il] = 1;
         } else if (hkv != arrs.end()) {
             const bool attn = il >= hkv->second.size() || hkv->second[il] != 0;
             const bool ff   = ffs == arrs.end() || il >= ffs->second.size() || ffs->second[il] != 0;
@@ -415,10 +518,6 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
             is_rec[il] = !attn && !(nemotron_h && ff);
         } else if (pure_recr_arch) {
             is_kv[il]  = 0;
-            is_rec[il] = 1;
-        } else if (m.arch == "falcon-h1" || m.arch == "zaya1" ||
-                   m.arch == "inkling2" || m.arch == "inkling2_loop") {
-            is_kv[il]  = 1;
             is_rec[il] = 1;
         } else if (m.full_attn_every > 1) {
             is_kv[il]  = (il + 1) % m.full_attn_every == 0;
@@ -454,7 +553,7 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
         swa_win = 4096;
     } else if (m.arch == "exaone4" && base_layers == 64 && swa_win == 0) {
         swa_win = 4096;
-    } else if (m.arch == "phi3" || m.arch == "moshi") {
+    } else if (m.arch == "phi3" || m.arch == "moshi" || m.arch == "lfm2moe") {
         swa_win = 0;
     }
     const auto swa_arr       = arrs.find(a + "attention.sliding_window_pattern");
@@ -488,7 +587,7 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
             apply_swa(6, false);
         } else if (m.arch == "gemma3n" || m.arch == "ricursive") {
             apply_swa(5, false);
-        } else if (m.arch == "lfm2" || m.arch == "lfm2moe") {
+        } else if (m.arch == "lfm2") {
             apply_swa(0, false);
         } else if (m.arch == "afmoe" || m.arch == "cohere2" || m.arch == "exaone-moe" ||
                    m.arch == "llama4" || m.arch == "limite" || m.arch == "mellum" ||
@@ -578,6 +677,9 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
                 ++qsa_layers;
             }
         }
+        if (qsa_layers > 0 && idx_dim % 32 != 0) {
+            m.has_unaligned_kv_head = true;
+        }
         if (kpool > 1) {
             m.idx_kpool          = (uint32_t) kpool;
             m.idx_dim            = (uint32_t) idx_dim;
@@ -606,6 +708,9 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
                 ++n_idx_layers;
             }
         }
+        if (n_idx_layers > 0 && idx_dim % 32 != 0) {
+            m.has_unaligned_kv_head = true;
+        }
         m.idx_kv_k_elems += (double) n_idx_layers * (double) idx_row * (double) idx_dim;
     }
 
@@ -630,11 +735,19 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
             sconv_ch = 2 * max_k_gqa + 2 * n_embd;
         }
         m.state_bytes = n_rec * sconv_ch * (l_cache - 1) * 4;
+    } else if (m.arch == "zaya1" && n_head > 0 && m.key_length > 0) {
+        const uint64_t conv      = num("ssm.conv_kernel", 2);
+        const uint64_t conv_cols = conv > 1 ? conv - 1 : 0;
+        const uint64_t n_cca_qk  = (n_head + (uint64_t) m.n_head_kv) * (uint64_t) m.key_length;
+        const uint64_t v_half    = ((uint64_t) m.n_head_kv * (uint64_t) m.value_length) / 2;
+        m.state_bytes = n_rec * (2 * conv_cols * n_cca_qk + v_half) * 4;
     } else if (kda > 0 && n_head > 0) {
         const uint64_t conv      = num("ssm.conv_kernel");
         const uint64_t conv_cols = conv > 0 ? conv - 1 : 3;
         const uint64_t d_inner   = n_head * kda;
         m.state_bytes = n_rec * (3 * conv_cols * d_inner + kda * kda * n_head) * 4;
+    } else if (m.arch == "minimax-01" && n_head > 0 && m.key_length > 0) {
+        m.state_bytes = n_rec * (uint64_t) m.key_length * (uint64_t) m.key_length * n_head * 4;
     } else if (inner && state) {
         const uint64_t groups    = num("ssm.group_count", 1);
         const uint64_t conv      = num("ssm.conv_kernel", 4);
@@ -659,6 +772,9 @@ ModelInfo read_model_info(const std::string & path) {
         std::setvbuf(r.f, nullptr, _IOFBF, 1 << 20);
     }
     ModelInfo m = parse_model_info(r, path, 0);
+    if (m.ok) {
+        m.file_bytes = sum_split_gguf_bytes(path, m.file_bytes);
+    }
     m.mmproj = find_mmproj(path, m.n_embd);
     if (!m.mmproj.empty()) {
         struct stat st = {};
@@ -739,8 +855,8 @@ bool kv_type_supported(const ModelInfo & m, const std::string & type) {
         (m.value_length && m.value_length % 32 != 0)) {
         return false;
     }
-    if (m.arch == "grok") {
-        // llama.cpp forces flash_attn off for Grok and rejects any quantized V cache.
+    if (m.arch == "grok" || m.arch == "t5" || m.arch == "t5encoder") {
+        // llama.cpp forces flash_attn off for Grok/T5 and rejects quantized V cache.
         return false;
     }
     if (type == "q8_0/q4_0") {
@@ -923,34 +1039,59 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
                               m.idx_kv_k_elems == 0 && m.idx_compact_layers == 0;
     const auto try_fit = [&](const char * only_type, uint32_t plan_ubatch, double reserve, double fit_budget,
                              Plan & out, uint32_t max_ctx = 0) {
-        const uint32_t limit = max_ctx ? std::min(ctx_cap, max_ctx) : ctx_cap;
+        const uint32_t limit        = max_ctx ? std::min(ctx_cap, max_ctx) : ctx_cap;
+        const bool     prefer_ub256 = !only_type && auto_ubatch && plan_ubatch == kPromptUbatch;
+        const double   res256       = prefer_ub256 ? reserve_for(256u, true) : 0.0;
+        const auto     type_allowed = [&](uint32_t ctx, const char * t) -> bool {
+            if (!kv_type_supported(m, t)) {
+                return false;
+            }
+            if (only_type && std::strcmp(t, only_type) != 0) {
+                return false;
+            }
+            // f16 only where it is cheap unless no KV cache or quantized KV is unsupported.
+            if (!only_type && !pure_recr && can_quant_kv && std::strcmp(t, "f16") == 0 &&
+                (ctx > 8192 || plan_ubatch < kPromptUbatch)) {
+                return false;
+            }
+            return true;
+        };
+        const auto fits_at = [&](uint32_t ctx, const char * t, uint32_t ub, double res) -> bool {
+            const double kv    = kv_for(ctx, t, ub);
+            const double bias  = m.bias_bytes * ctx * ub / kGiB;
+            const double total = p.weights_gib + kv + bias + p.state_gib + res;
+            return total <= fit_budget;
+        };
+        const auto commit_fit = [&](uint32_t ctx, const char * t) {
+            const double kv    = kv_for(ctx, t, plan_ubatch);
+            const double bias  = m.bias_bytes * ctx * plan_ubatch / kGiB;
+            const double total = p.weights_gib + kv + bias + p.state_gib + reserve;
+            out.fits        = true;
+            out.ctx         = ctx;
+            out.ubatch      = plan_ubatch;
+            out.reserve_gib = reserve;
+            out.kv_type     = t;
+            out.kv_gib      = kv;
+            out.total_gib   = total;
+        };
         for (uint32_t ctx : ctxs) {
             if (ctx > limit) {
                 continue;
             }
+            // In auto KV + auto -ub mode, prefer a KV type that keeps at least -ub 256
+            // at this ctx tier before accepting a heavier KV type that forces -ub < 256.
+            if (prefer_ub256) {
+                for (const char * t : types) {
+                    if (type_allowed(ctx, t) && fits_at(ctx, t, 256u, res256) &&
+                        fits_at(ctx, t, plan_ubatch, reserve)) {
+                        commit_fit(ctx, t);
+                        return;
+                    }
+                }
+            }
             for (const char * t : types) {
-                if (!kv_type_supported(m, t)) {
-                    continue;
-                }
-                if (only_type && std::strcmp(t, only_type) != 0) {
-                    continue;
-                }
-                // f16 only where it is cheap unless no KV cache or quantized KV is unsupported.
-                if (!only_type && !pure_recr && can_quant_kv && std::strcmp(t, "f16") == 0 &&
-                    (ctx > 8192 || plan_ubatch < kPromptUbatch)) {
-                    continue;
-                }
-                const double kv    = kv_for(ctx, t, plan_ubatch);
-                const double bias  = m.bias_bytes * ctx * plan_ubatch / kGiB;
-                const double total = p.weights_gib + kv + bias + p.state_gib + reserve;
-                if (total <= fit_budget) {
-                    out.fits        = true;
-                    out.ctx         = ctx;
-                    out.ubatch      = plan_ubatch;
-                    out.reserve_gib = reserve;
-                    out.kv_type     = t;
-                    out.kv_gib      = kv;
-                    out.total_gib   = total;
+                if (type_allowed(ctx, t) && fits_at(ctx, t, plan_ubatch, reserve)) {
+                    commit_fit(ctx, t);
                     return;
                 }
             }
@@ -1008,13 +1149,18 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     bool overflow_kv_step = try_kv_ladder(kv_force, p.ubatch, base_reserve, p, ctx_cap);
     bool compact_compute  = false;
 
-    // Tight compute compaction (text 64 -> 32 or causal vision 256 -> 128) when disk cache is enabled
-    // and budget cannot reach ctx_cap (or only reached it by stepping down explicit kv_force).
+    // Tight compute compaction (text 64 -> 32 or causal vision 256 -> 128) when disk cache is enabled.
+    // For text models, -ub 32 disables RADV use_dequant_kv (requires neq1 >= 64), so restrict it strictly
+    // to rescuing !p.fits or p.ctx < 16384 (never drop >= 16k high-ubatch plans to -ub 32).
     // Physics-based reclaim avoids arbitrary fudge constants (#102-C).
-    const bool can_compact = m.decision.empty() && dmode != "off" && (!p.fits || p.ctx < ctx_cap || overflow_kv_step) &&
-                             ((!wide && !causal_vision && (auto_ubatch || ubatch == kPromptUbatch)) || causal_vision);
+    const uint32_t text_rescue_cap   = std::min<uint32_t>(ctx_cap, 16384u);
+    const bool     need_text_compact = !wide && !causal_vision && (auto_ubatch || ubatch == kPromptUbatch) &&
+                                       (!p.fits || (p.ctx < 16384u && (p.ctx < ctx_cap || overflow_kv_step)));
+    const bool     need_vis_compact  = causal_vision && (!p.fits || p.ctx < ctx_cap || overflow_kv_step);
+    const bool     can_compact       = m.decision.empty() && dmode != "off" && (need_text_compact || need_vis_compact);
     if (can_compact) {
         const uint32_t tight_ubatch  = causal_vision ? 128u : 32u;
+        const uint32_t tight_max_ctx = causal_vision ? ctx_cap : text_rescue_cap;
         double         tight_reserve = base_reserve;
         if (causal_vision) {
             tight_reserve = std::max(0.50, std::min(reserve_for(tight_ubatch, false),
@@ -1033,8 +1179,8 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
             out.fits    = false;
             out.ctx     = 0;
             did_kv_step = false;
-            try_fit(kv_force, tight_ubatch, reserve, budget_gib, out, ctx_cap);
-            did_kv_step = try_kv_ladder(kv_force, tight_ubatch, reserve, out, ctx_cap);
+            try_fit(kv_force, tight_ubatch, reserve, budget_gib, out, tight_max_ctx);
+            did_kv_step = try_kv_ladder(kv_force, tight_ubatch, reserve, out, tight_max_ctx);
         };
 
         Plan tight_plan    = p;
@@ -1050,14 +1196,11 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     }
 
     // #102-E: capture base_headroom_gib BEFORE #132 adaptive -ub step-up so step-up never silently
-    // flips near_full_vram or steals the >= 1.75 GiB reserve needed by #136 Tier-1 (-cram >= 256 MiB).
+    // flips near_full_vram. Standalone #163 always emits -cram 0, so -ub steps monotonically up to budget_gib.
     const double base_headroom_gib = p.fits ? std::max(0.0, budget_gib - p.total_gib) : 0.0;
     const bool   near_full_vram    = p.fits && (base_headroom_gib < 0.75 || compact_compute);
-    const bool   preserve_tier1    = p.fits && dmode == "on" && disk_supported && m.mmproj.empty() &&
-                                     (base_headroom_gib + 1e-6 >= 1.75);
-    const double step_ub_budget    = preserve_tier1 ? (budget_gib - 1.75 + 1e-6) : budget_gib;
 
-    // Step -ub up when headroom allows without giving up context length, KV precision, or Tier-1 reserve (#102-D/E).
+    // Step -ub up monotonically when headroom allows without giving up context length or KV precision (#102-D/E).
     if (p.fits && auto_ubatch && !compact_compute && !overflow_kv_step) {
         static const uint32_t candidates[] = { 512, 256, 128 };
         for (uint32_t ub : candidates) {
@@ -1065,7 +1208,7 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
             const double kv    = kv_for(p.ctx, p.kv_type.c_str(), ub);
             const double bias  = m.bias_bytes * p.ctx * ub / kGiB;
             const double total = p.weights_gib + kv + bias + p.state_gib + res;
-            if (total <= step_ub_budget) {
+            if (total <= budget_gib) {
                 p.ubatch      = ub;
                 p.reserve_gib = res;
                 p.kv_gib      = kv;
@@ -1148,9 +1291,12 @@ std::vector<std::string> find_models(const std::vector<std::string> & dirs) {
                 continue;
             }
             // Split models: only the first part, which llama.cpp opens.
-            const auto split = n.find("-of-");
-            if (split != std::string::npos && n.find("-00001-of-") == std::string::npos) {
-                continue;
+            std::string split_prefix;
+            uint64_t    split_part = 0, split_total = 0;
+            if (parse_split_gguf_name(n, &split_prefix, &split_part, &split_total)) {
+                if (split_part != 1) {
+                    continue;
+                }
             }
             // Vision projectors are not models on their own.
             if (lower(n).find("mmproj") != std::string::npos) {
