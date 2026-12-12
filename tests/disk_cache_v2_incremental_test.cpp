@@ -1787,13 +1787,56 @@ static void test_queued_prefetch_edge_boundaries() {
         CHECK(!qr_err.read(&dummy, 1));
         qr_err.close();
     }
+
+    // Exercise copy_to_dst AVX2 NT 64 KiB boundary sizes (dst_is_cached=false default & true) + unaligned dst.
+    {
+        TempDir td3("dc_v2_qnt");
+        const std::vector<size_t> nt_sizes = { 65535u, 65536u, 65537u, 131091u };
+        std::vector<queued_prefetch_disk_stream_reader::QueueEntry> entries3;
+        std::vector<std::vector<uint8_t>> payloads3;
+        std::vector<uint64_t> hashes3;
+        for (size_t i = 0; i < nt_sizes.size(); ++i) {
+            const size_t sz = nt_sizes[i];
+            std::vector<uint8_t> buf(sz);
+            for (size_t j = 0; j < sz; ++j) {
+                buf[j] = static_cast<uint8_t>((i * 53u + j * 97u + 19u) & 0xFFu);
+            }
+            const fs::path p = td3.path / ("nt_" + std::to_string(i) + ".bin");
+            std::ofstream ofs(p, std::ios::binary);
+            ofs.write(reinterpret_cast<const char *>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            CHECK(ofs.good());
+            hashes3.push_back(fast_hash64(buf.data(), buf.size()));
+            payloads3.push_back(std::move(buf));
+            entries3.push_back({ p.string(), sz, sz });
+        }
+        for (const bool cached : { false, true }) {
+            queued_prefetch_disk_stream_reader qr3(256u << 10);
+            CHECK(!qr3.dst_is_cached());
+            qr3.set_dst_is_cached(cached);
+            CHECK(qr3.dst_is_cached() == cached);
+            CHECK(qr3.open_queue(entries3));
+            CHECK(qr3.active_buffer_bytes() <= (512u << 10));
+            for (size_t i = 0; i < nt_sizes.size(); ++i) {
+                CHECK(qr3.advance_job(i));
+                // Offset by 3 bytes to test head-alignment + AVX2 NT loop + tail bytes.
+                std::vector<uint8_t> padded(nt_sizes[i] + 35u, 0xCC);
+                CHECK(qr3.read(padded.data() + 3u, nt_sizes[i]));
+                CHECK(qr3.at_eof());
+                CHECK(std::memcmp(padded.data() + 3u, payloads3[i].data(), nt_sizes[i]) == 0);
+                CHECK(padded[0] == 0xCC && padded[2] == 0xCC && padded[nt_sizes[i] + 3u] == 0xCC);
+                CHECK(qr3.checksum() == hashes3[i]);
+            }
+            qr3.close();
+            CHECK(qr3.active_buffer_bytes() == 0);
+        }
+    }
     std::printf("[PASS] test_queued_prefetch_edge_boundaries\n");
 }
 
 // ---- Test 20: P1 Turn-3 in-slot rewind_active_slot_from_disk() ----
 
 static void test_p1_in_slot_rewind_from_disk(const fs::path & qwen35_path) {
-    std::printf("[20/23] test_p1_in_slot_rewind_from_disk...\n");
+    std::printf("[20/26] test_p1_in_slot_rewind_from_disk...\n");
     MiniModel m(qwen35_path, /*n_ctx=*/512);
     TempDir tmp("p1_rewind");
     server_prompt_cache cache(0, 0, tmp.path.string(), 64);
@@ -1837,7 +1880,7 @@ static void test_p1_in_slot_rewind_from_disk(const fs::path & qwen35_path) {
 // ---- Test 21: Qwen4exp compact_kpool (CPK1 v2, unaligned trim guard, atomic state_drop rollback) ----
 
 static void test_qwen4exp_compact_kpool_and_atomic_rollback(const fs::path & qwen4exp_path) {
-    std::printf("[21/23] test_qwen4exp_compact_kpool_and_atomic_rollback...\n");
+    std::printf("[21/26] test_qwen4exp_compact_kpool_and_atomic_rollback...\n");
     MiniModel mq(qwen4exp_path, /*n_ctx=*/512, /*n_seq_max=*/2);
     CHECK(llama_state_seq_park_parts(mq.ctx) ==
           ((1u << LLAMA_STATE_PARK_ATTN) | (1u << LLAMA_STATE_PARK_RECR) | (1u << LLAMA_STATE_PARK_IDX)));
@@ -1865,7 +1908,6 @@ static void test_qwen4exp_compact_kpool_and_atomic_rollback(const fs::path & qwe
     CHECK(st.disk_idx_tail.file != nullptr);
     CHECK(st.disk_idx_kpool == 4);
     CHECK(st.disk_idx_pool_end >= 24);
-    const std::string idx_path = st.disk_idx_tail.file->path;
 
     // Case 2 rewind to prefix 30 (< 36): must skip unaligned ck26 and pick kpool-aligned ck24!
     llama_tokens div = toks;
@@ -1893,13 +1935,101 @@ static void test_qwen4exp_compact_kpool_and_atomic_rollback(const fs::path & qwe
     CHECK(!cache.load(fail_l, server_tokens(div, false), {}, mq.ctx, nullptr, 0));
     // Atomic rollback MUST leave zero dangling cells in seq 0!
     CHECK(llama_memory_seq_pos_max(llama_get_memory(mq.ctx), 0) < 0);
+
+    // 21b. Mid-CPK1 truncation rollback: triggers state_park_sync_from_cache() populating no_alloc mem_idx,
+    // then throws mid-park_compact_read_rows() -> state_drop() -> mem_idx->state_clear() (must NOT SIGABRT!).
+    decode_range(mq.ctx, 0, div, 0, 52);
+    server_prompt p_trunc;
+    p_trunc.tokens = server_tokens(llama_tokens(div.begin(), div.begin() + 52), false);
+    cache.states.clear();
+    CHECK(cache.save(p_trunc, mq.ctx, nullptr, 0));
+    const std::string trunc_idx = cache.states.back().disk_idx_tail.file->path;
+    CHECK(fs::file_size(trunc_idx) > 40 + 16);
+    fs::resize_file(trunc_idx, 40 + 16);
+    llama_memory_seq_rm(llama_get_memory(mq.ctx), 0, -1, -1);
+    server_prompt fail_trunc;
+    CHECK(!cache.load(fail_trunc, server_tokens(div, false), {}, mq.ctx, nullptr, 0));
+    CHECK(llama_memory_seq_pos_max(llama_get_memory(mq.ctx), 0) < 0);
+
+    // 21c. Direct CPK1 restore onto non-empty mem_idx (state_park_sync_from_cache -> state_clear)
+    // and CPK1 header corruption rollback on populated mem_idx (state_drop -> state_clear).
+    decode_range(mq.ctx, 0, div, 0, 36);
+    auto collect_cb = [](void * ud, struct ggml_tensor * t, size_t off, size_t sz, size_t) -> bool {
+        auto * out = static_cast<std::vector<uint8_t> *>(ud);
+        const size_t cur = out->size();
+        out->resize(cur + sz);
+        ggml_backend_tensor_get(t, out->data() + cur, off, sz);
+        return true;
+    };
+    struct FeedBuf {
+        const std::vector<uint8_t> * buf = nullptr;
+        size_t off = 0;
+    };
+    auto feed_cb = [](void * ud, struct ggml_tensor * t, size_t off, size_t sz, size_t) -> bool {
+        auto * f = static_cast<FeedBuf *>(ud);
+        if (f->off + sz > f->buf->size()) {
+            return false;
+        }
+        if (t != nullptr) {
+            ggml_backend_tensor_set(t, f->buf->data() + f->off, off, sz);
+        }
+        f->off += sz;
+        return true;
+    };
+
+    size_t attn_tbytes = 0;
+    const size_t attn_meta_sz = llama_state_seq_park_get(
+            mq.ctx, 0, LLAMA_STATE_PARK_ATTN, 0, nullptr, 0, nullptr, nullptr, &attn_tbytes);
+    CHECK(attn_meta_sz > 0 && attn_tbytes > 0);
+    std::vector<uint8_t> attn_meta(attn_meta_sz), attn_payload;
+    attn_payload.reserve(attn_tbytes);
+    CHECK(llama_state_seq_park_get(
+            mq.ctx, 0, LLAMA_STATE_PARK_ATTN, 0, attn_meta.data(), attn_meta.size(),
+            collect_cb, &attn_payload, nullptr) == attn_meta_sz);
+
+    size_t idx_tbytes = 0;
+    const size_t idx_meta_sz = llama_state_seq_park_get(
+            mq.ctx, 0, LLAMA_STATE_PARK_IDX, 0, nullptr, 0, nullptr, nullptr, &idx_tbytes);
+    CHECK(idx_meta_sz >= 44 && idx_tbytes > 0);
+    std::vector<uint8_t> idx_meta(idx_meta_sz), idx_payload;
+    idx_payload.reserve(idx_tbytes);
+    CHECK(llama_state_seq_park_get(
+            mq.ctx, 0, LLAMA_STATE_PARK_IDX, 0, idx_meta.data(), idx_meta.size(),
+            collect_cb, &idx_payload, nullptr) == idx_meta_sz);
+    CHECK(idx_payload.size() == idx_tbytes);
+
+    // Park-set ATTN (populates park_sinfos[0] while leaving mem_idx STILL populated with 36 cells!),
+    // then park-set valid CPK1 IDX onto non-empty mem_idx -> exercises state_park_sync_from_cache -> state_clear!
+    FeedBuf feed_attn{ &attn_payload, 0 };
+    CHECK(llama_state_seq_park_set(
+            mq.ctx, 0, LLAMA_STATE_PARK_ATTN, false, attn_meta.data(), attn_meta.size(),
+            feed_cb, &feed_attn) == attn_meta_sz);
+    FeedBuf feed_ok{ &idx_payload, 0 };
+    CHECK(llama_state_seq_park_set(
+            mq.ctx, 0, LLAMA_STATE_PARK_IDX, false, idx_meta.data(), idx_meta.size(),
+            feed_cb, &feed_ok) == idx_meta_sz);
+    CHECK(feed_ok.off == idx_tbytes);
+
+    // Corrupt CPK1 header magic while mem_idx is STILL populated -> triggers state_drop -> mem_idx->state_clear!
+    std::vector<uint8_t> bad_meta = idx_meta;
+    bad_meta[bad_meta.size() - 44] ^= 0xFF;
+    FeedBuf feed_bad{ &idx_payload, 0 };
+    CHECK(llama_state_seq_park_set(
+            mq.ctx, 0, LLAMA_STATE_PARK_IDX, false, bad_meta.data(), bad_meta.size(),
+            feed_cb, &feed_bad) == 0);
+    CHECK(llama_memory_seq_pos_max(llama_get_memory(mq.ctx), 0) < 0);
+
+    // Verify clean decode still works right after atomic rollback.
+    auto got_after = decode_range(mq.ctx, 0, div, 0, 48);
+    assert_logits_close(got_after, reference_logits(mq.ctx, llama_tokens(div.begin(), div.begin() + 48)));
     std::printf("  PASS\n");
 }
 
 // ---- Test 22: 1-layer ctx_dft + ckpt v2 (data_dft + data_spec) + P1 rewind ----
 
-static void test_ctx_dft_ckpt_v2_and_spec(const fs::path & qwen35_path, const fs::path & dft_1l_path) {
-    std::printf("[22/23] test_ctx_dft_ckpt_v2_and_spec...\n");
+static void test_ctx_dft_ckpt_v2_and_spec(
+        const fs::path & qwen35_path, const fs::path & llama_path, const fs::path & dft_1l_path) {
+    std::printf("[22/26] test_ctx_dft_ckpt_v2_and_spec...\n");
     MiniModel mt(qwen35_path);
     MiniModel md(dft_1l_path);
     TempDir tmp("dft_v2");
@@ -1952,13 +2082,109 @@ static void test_ctx_dft_ckpt_v2_and_spec(const fs::path & qwen35_path, const fs
     auto got_d2 = decode_range(md.ctx, 0, div, 28, 48);
     assert_logits_close(got_t2, reference_logits(mt.ctx, div));
     assert_logits_close(got_d2, reference_logits(md.ctx, div));
+
+    // 22b. Case 2 disk restore (case2_ckpt) with ctx_dft != nullptr restores ck28 data_dft + data_spec (not tail_spec).
+    llama_memory_seq_rm(llama_get_memory(mt.ctx), 0, -1, -1);
+    llama_memory_seq_rm(llama_get_memory(md.ctx), 0, -1, -1);
+    decode_range(mt.ctx, 0, toks, 0, 36);
+    decode_range(md.ctx, 0, toks, 0, 36);
+    cache.states.clear();
+    cache.release_slot_lineage(0, false);
+    CHECK(cache.save(p, mt.ctx, md.ctx, 0, &tail_spec));
+    llama_memory_seq_rm(llama_get_memory(mt.ctx), 0, -1, -1);
+    llama_memory_seq_rm(llama_get_memory(md.ctx), 0, -1, -1);
+    server_prompt l_c2;
+    std::vector<uint8_t> c2_spec = { 0xEE };
+    CHECK(cache.load(l_c2, server_tokens(div, false), {}, mt.ctx, md.ctx, 0, &c2_spec));
+    CHECK(l_c2.tokens.size() == 28);
+    CHECK(c2_spec == (std::vector<uint8_t>{ 11, 22, 33, 44 }));
+    CHECK(llama_memory_seq_pos_max(llama_get_memory(mt.ctx), 0) == 27);
+    CHECK(llama_memory_seq_pos_max(llama_get_memory(md.ctx), 0) == 27);
+    auto got_tc2 = decode_range(mt.ctx, 0, div, 28, 48);
+    auto got_dc2 = decode_range(md.ctx, 0, div, 28, 48);
+    assert_logits_close(got_tc2, reference_logits(mt.ctx, div));
+    assert_logits_close(got_dc2, reference_logits(md.ctx, div));
+
+    // 22c. Exact-tail ckpt MUST NOT suppress disk_recr_tail when need_dft is true (has_exact_tail_ckpt && !need_dft).
+    llama_memory_seq_rm(llama_get_memory(mt.ctx), 0, -1, -1);
+    llama_memory_seq_rm(llama_get_memory(md.ctx), 0, -1, -1);
+    decode_range(mt.ctx, 0, toks, 0, 36);
+    decode_range(md.ctx, 0, toks, 0, 36);
+    auto ck36 = make_checkpoint(mt.ctx, 0, 36);
+    ck36->update_dft(md.ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    ck36->data_spec = { 51, 52 };
+    server_prompt p_exact;
+    p_exact.tokens = server_tokens(llama_tokens(toks.begin(), toks.begin() + 36), false);
+    p_exact.checkpoints.push_back(ck36);
+    const std::vector<uint8_t> exact_tail_spec = { 71, 72, 73 };
+    cache.states.clear();
+    cache.release_slot_lineage(0, false);
+    CHECK(cache.save(p_exact, mt.ctx, md.ctx, 0, &exact_tail_spec));
+    CHECK(cache.states.back().disk_recr_tail.file != nullptr);
+    llama_memory_seq_rm(llama_get_memory(mt.ctx), 0, -1, -1);
+    llama_memory_seq_rm(llama_get_memory(md.ctx), 0, -1, -1);
+    server_prompt l_exact;
+    std::vector<uint8_t> out_exact_spec;
+    CHECK(cache.load(l_exact, server_tokens(toks, false), {}, mt.ctx, md.ctx, 0, &out_exact_spec));
+    CHECK(l_exact.tokens.size() == 36);
+    CHECK(out_exact_spec == exact_tail_spec);
+    auto got_te = decode_range(mt.ctx, 0, toks, 36, 48);
+    auto got_de = decode_range(md.ctx, 0, toks, 36, 48);
+    assert_logits_close(got_te, reference_logits(mt.ctx, toks));
+    assert_logits_close(got_de, reference_logits(md.ctx, toks));
+
+    // 22d. attn_only partial match with ctx_dft != nullptr MUST NOT restore mismatched tail out_spec.
+    {
+        MiniModel ml(llama_path);
+        TempDir tmp_attn("dft_attn_only");
+        server_prompt_cache acache(0, 0, tmp_attn.path.string(), 64);
+        llama_memory_seq_rm(llama_get_memory(md.ctx), 0, -1, -1);
+        decode_range(ml.ctx, 0, toks, 0, 36);
+        decode_range(md.ctx, 0, toks, 0, 36);
+        server_prompt pa;
+        pa.tokens = server_tokens(llama_tokens(toks.begin(), toks.begin() + 36), false);
+        const std::vector<uint8_t> attn_tail_spec = { 81, 82, 83 };
+        CHECK(acache.save(pa, ml.ctx, md.ctx, 0, &attn_tail_spec));
+
+        llama_tokens div24 = toks;
+        div24[24] = (llama_token) (259 + ((div24[24] - 259 + 9) % 26));
+        llama_memory_seq_rm(llama_get_memory(ml.ctx), 0, -1, -1);
+        llama_memory_seq_rm(llama_get_memory(md.ctx), 0, -1, -1);
+        server_prompt lp;
+        std::vector<uint8_t> part_spec = { 0xDD };
+        CHECK(acache.load(lp, server_tokens(div24, false), {}, ml.ctx, md.ctx, 0, &part_spec));
+        CHECK(lp.tokens.size() == 24);
+        CHECK(part_spec.empty());
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(ml.ctx), 0) == 23);
+        CHECK(llama_memory_seq_pos_max(llama_get_memory(md.ctx), 0) == 23);
+        auto got_lp = decode_range(ml.ctx, 0, div24, 24, 48);
+        auto got_dp = decode_range(md.ctx, 0, div24, 24, 48);
+        assert_logits_close(got_lp, reference_logits(ml.ctx, div24));
+        assert_logits_close(got_dp, reference_logits(md.ctx, div24));
+
+        // Full match on attn_only MUST still restore attn_tail_spec.
+        llama_memory_seq_rm(llama_get_memory(ml.ctx), 0, -1, -1);
+        llama_memory_seq_rm(llama_get_memory(md.ctx), 0, -1, -1);
+        decode_range(ml.ctx, 0, toks, 0, 36);
+        decode_range(md.ctx, 0, toks, 0, 36);
+        acache.states.clear();
+        acache.release_slot_lineage(0, false);
+        CHECK(acache.save(pa, ml.ctx, md.ctx, 0, &attn_tail_spec));
+        llama_memory_seq_rm(llama_get_memory(ml.ctx), 0, -1, -1);
+        llama_memory_seq_rm(llama_get_memory(md.ctx), 0, -1, -1);
+        server_prompt lf;
+        std::vector<uint8_t> full_spec;
+        CHECK(acache.load(lf, server_tokens(toks, false), {}, ml.ctx, md.ctx, 0, &full_spec));
+        CHECK(lf.tokens.size() == 36);
+        CHECK(full_spec == attn_tail_spec);
+    }
     std::printf("  PASS\n");
 }
 
 // ---- Test 23: alora reject, release_slot_lineage leaks, retained-ckpt fallback & real before-after eviction ----
 
 static void test_alora_reject_release_leaks_retained_fallback_and_eviction(const fs::path & qwen35_path) {
-    std::printf("[23/23] test_alora_reject_release_leaks_retained_fallback_and_eviction...\n");
+    std::printf("[23/26] test_alora_reject_release_leaks_retained_fallback_and_eviction...\n");
     MiniModel m(qwen35_path);
     TempDir tmp("alora_evict");
     server_prompt_cache cache(0, 0, tmp.path.string(), 64);
@@ -2035,6 +2261,208 @@ static void test_alora_reject_release_leaks_retained_fallback_and_eviction(const
     std::printf("  PASS\n");
 }
 
+// ---- Test 24: compact_kpool save() guards for limit_ram > 0 (with & without disk_dir) & non-incremental fallback ----
+
+static void test_qwen4exp_compact_kpool_save_ram_and_fallback_guards(const fs::path & qwen4exp_path) {
+    std::printf("[24/26] test_qwen4exp_compact_kpool_save_ram_and_fallback_guards...\n");
+    MiniModel mq(qwen4exp_path, /*n_ctx=*/512, /*n_seq_max=*/2);
+    CHECK(llama_state_seq_park_is_compact(mq.ctx));
+
+    llama_tokens toks = make_token_seq(48, 24001);
+    decode_range(mq.ctx, 0, toks, 0, 24);
+    auto ck24 = make_checkpoint(mq.ctx, 0, 24);
+    decode_range(mq.ctx, 0, toks, 24, 36);
+
+    server_prompt p;
+    p.tokens = server_tokens(llama_tokens(toks.begin(), toks.begin() + 36), false);
+    p.checkpoints.push_back(ck24);
+
+    // 24a. limit_ram > 0 WITH disk_dir: must bypass RAM alloc & save incrementally without SIGABRT.
+    TempDir tmp("q4_cram");
+    server_prompt_cache cache_ram_disk(/*limit_size_mib=*/64, 0, tmp.path.string(), 64);
+    CHECK(!cache_ram_disk.ram_disabled && !cache_ram_disk.disk_disabled);
+    CHECK(cache_ram_disk.save(p, mq.ctx, nullptr, 0));
+    CHECK(cache_ram_disk.states.size() == 1);
+    CHECK(cache_ram_disk.states.back().disk_is_incremental);
+    CHECK(cache_ram_disk.ram_size() == 0);
+    CHECK(cache_ram_disk.disk_size() > 0);
+
+    // Verify incremental reload from limit_ram > 0 cache matches reference logits.
+    llama_memory_seq_rm(llama_get_memory(mq.ctx), 0, -1, -1);
+    server_prompt loaded;
+    CHECK(cache_ram_disk.load(loaded, server_tokens(toks, false), {}, mq.ctx, nullptr, 0));
+    CHECK(loaded.tokens.size() == 36);
+    auto got = decode_range(mq.ctx, 0, toks, 36, 48);
+    assert_logits_close(got, reference_logits(mq.ctx, toks));
+
+    // 24b. limit_ram > 0 WITHOUT disk_dir: must return false cleanly without SIGABRT.
+    llama_memory_seq_rm(llama_get_memory(mq.ctx), 0, -1, -1);
+    decode_range(mq.ctx, 0, toks, 0, 36);
+    server_prompt_cache cache_ram_only(/*limit_size_mib=*/64, 0, "", -1);
+    CHECK(!cache_ram_only.ram_disabled && cache_ram_only.disk_disabled);
+    CHECK(!cache_ram_only.save(p, mq.ctx, nullptr, 0));
+    CHECK(cache_ram_only.states.empty());
+
+    // 24c. Non-incremental fallback (e.g. mismatched token length so can_use_incremental_disk()==false)
+    // with disk_dir (both limit_ram > 0 and limit_ram == 0) must return false without monolithic .seq SIGABRT!
+    server_prompt p_non_incr;
+    p_non_incr.tokens = server_tokens(llama_tokens(toks.begin(), toks.begin() + 30), false); // pos_max+1 == 36 != 30
+    CHECK(!cache_ram_disk.save(p_non_incr, mq.ctx, nullptr, 0));
+    TempDir tmp2("q4_fb");
+    server_prompt_cache cache_disk_only(0, 0, tmp2.path.string(), 64);
+    CHECK(!cache_disk_only.save(p_non_incr, mq.ctx, nullptr, 0));
+    CHECK(cache_disk_only.states.empty());
+    std::printf("  PASS\n");
+}
+
+// ---- Test 25: compact_kpool retained_disk_ckpt_pos_max() / should_skip_prefill_checkpoint() alignment ----
+
+static void test_qwen4exp_retained_disk_ckpt_kpool_alignment(const fs::path & qwen4exp_path) {
+    std::printf("[25/26] test_qwen4exp_retained_disk_ckpt_kpool_alignment...\n");
+    MiniModel mq(qwen4exp_path, /*n_ctx=*/512, /*n_seq_max=*/2);
+    CHECK(llama_state_seq_park_is_compact(mq.ctx));
+    TempDir tmp("q4_align");
+    server_prompt_cache cache(0, 0, tmp.path.string(), 64);
+
+    llama_tokens toks = make_token_seq(320, 25001);
+    // kpool == 4: ck24 (pos_max=23) is kpool-aligned; ck26 (pos_max=25) is unaligned (< pool_end=36).
+    decode_range(mq.ctx, 0, toks, 0, 24);
+    auto ck24 = make_checkpoint(mq.ctx, 0, 24);
+    decode_range(mq.ctx, 0, toks, 24, 26);
+    auto ck26 = make_checkpoint(mq.ctx, 0, 26);
+    decode_range(mq.ctx, 0, toks, 26, 36);
+
+    server_tokens st_40(llama_tokens(toks.begin(), toks.begin() + 40), false);
+    server_tokens st_280(llama_tokens(toks.begin(), toks.begin() + 280), false);
+    server_tokens st_282(llama_tokens(toks.begin(), toks.begin() + 282), false);
+
+    // 25a. states with ONLY unaligned ck26 must skip it (return -1, do NOT skip prefill checkpoint).
+    server_prompt p_unaligned;
+    p_unaligned.tokens = server_tokens(llama_tokens(toks.begin(), toks.begin() + 36), false);
+    p_unaligned.checkpoints.push_back(ck26);
+    CHECK(cache.save(p_unaligned, mq.ctx, nullptr, 0));
+    CHECK(cache.states.size() == 1);
+    CHECK(cache.states.back().disk_idx_kpool == 4 && cache.states.back().disk_idx_pool_end == 36);
+    CHECK(cache.retained_disk_ckpt_pos_max(0, st_40, {}, mq.ctx) == -1);
+    CHECK(!cache.should_skip_prefill_checkpoint(0, st_40, {}, 40, 1, mq.ctx));
+
+    // 25b. states with BOTH ck24 & ck26 must return pos_max=23 (ck24) and skip unaligned ck26 (pos_max=25).
+    cache.states.clear();
+    server_prompt p_both;
+    p_both.tokens = server_tokens(llama_tokens(toks.begin(), toks.begin() + 36), false);
+    p_both.checkpoints.push_back(ck24);
+    p_both.checkpoints.push_back(ck26);
+    CHECK(cache.save(p_both, mq.ctx, nullptr, 0));
+    CHECK(cache.retained_disk_ckpt_pos_max(0, st_40, {}, mq.ctx) == 23);
+    CHECK(cache.should_skip_prefill_checkpoint(0, st_280, {}, 280, 1, mq.ctx));   // 280 - 24 == 256 <= 256
+    CHECK(!cache.should_skip_prefill_checkpoint(0, st_282, {}, 282, 1, mq.ctx));  // 282 - 24 == 258 > 256 (ck26 would falsely give 256!)
+
+    // 25c. active_slots after Case 1 load into slot 0: can_trim(0, 26) == false -> must still skip ck26!
+    llama_memory_seq_rm(llama_get_memory(mq.ctx), 0, -1, -1);
+    server_prompt loaded;
+    CHECK(cache.load(loaded, st_40, {}, mq.ctx, nullptr, 0));
+    CHECK(cache.states.empty());
+    CHECK(!llama_state_seq_park_can_trim(mq.ctx, 0, 26));
+    CHECK(llama_state_seq_park_can_trim(mq.ctx, 0, 24));
+    CHECK(cache.retained_disk_ckpt_pos_max(0, st_40, {}, mq.ctx) == 23);
+    CHECK(cache.should_skip_prefill_checkpoint(0, st_280, {}, 280, 1, mq.ctx));
+    CHECK(!cache.should_skip_prefill_checkpoint(0, st_282, {}, 282, 1, mq.ctx));
+    std::printf("  PASS\n");
+}
+
+// ---- Test 26: compact_kpool LIFO reverse release preserves coalesced ascending [0..N-1] slots across 4 restores ----
+
+static void test_qwen4exp_coalesced_ascending_slots_4_restores(const fs::path & qwen4exp_path) {
+    std::printf("[26/26] test_qwen4exp_coalesced_ascending_slots_4_restores...\n");
+    MiniModel mq(qwen4exp_path, /*n_ctx=*/512, /*n_seq_max=*/2);
+    CHECK(llama_state_seq_park_is_compact(mq.ctx));
+    TempDir tmp("q4_coal4");
+    server_prompt_cache cache(0, 0, tmp.path.string(), 64);
+
+    // 36 tokens with kpool == 4 -> exactly 9 pools (0..8), 0 tail rows.
+    llama_tokens toks = make_token_seq(48, 26001);
+
+    decode_range(mq.ctx, 0, toks, 0, 36);
+    server_prompt p0;
+    p0.tokens = server_tokens(llama_tokens(toks.begin(), toks.begin() + 36), false);
+    CHECK(cache.save(p0, mq.ctx, nullptr, 0));
+
+    // Measure baseline number of QSA pool layers & row size on the fresh initial layout.
+    struct CoalesceProbe {
+        size_t pool_calls = 0;
+        size_t raw_calls  = 0;
+        size_t expected_pool_bytes = 0;
+        bool   all_offset_zero     = true;
+        bool   all_full_size       = true;
+    };
+    auto probe_cb = [](void * ud, struct ggml_tensor * t, size_t off, size_t sz, size_t) -> bool {
+        auto * pr = static_cast<CoalesceProbe *>(ud);
+        if (t && std::strncmp(t->name, "idx_pool_k_l", 12) == 0) {
+            pr->pool_calls++;
+            const size_t row_sz = ggml_row_size(t->type, t->ne[0]);
+            const size_t exp_sz = 9u * row_sz;
+            if (pr->expected_pool_bytes == 0) {
+                pr->expected_pool_bytes = exp_sz;
+            }
+            if (off != 0) {
+                pr->all_offset_zero = false;
+            }
+            if (sz != exp_sz) {
+                pr->all_full_size = false;
+            }
+        } else if (t && std::strncmp(t->name, "idx_raw_k_l", 11) == 0) {
+            pr->raw_calls++;
+        }
+        return true;
+    };
+
+    size_t init_meta_sz = llama_state_seq_park_get(
+            mq.ctx, 0, LLAMA_STATE_PARK_IDX, 0, nullptr, 0, nullptr, nullptr, nullptr);
+    std::vector<uint8_t> meta_buf(init_meta_sz);
+    CoalesceProbe init_probe;
+    CHECK(llama_state_seq_park_get(
+            mq.ctx, 0, LLAMA_STATE_PARK_IDX, 0, meta_buf.data(), meta_buf.size(),
+            probe_cb, &init_probe, nullptr) == init_meta_sz);
+    CHECK(init_probe.pool_calls > 0 && init_probe.raw_calls == 0);
+    CHECK(init_probe.all_offset_zero && init_probe.all_full_size);
+    const size_t n_qsa_layers = init_probe.pool_calls;
+
+    // Perform 4 consecutive restores (1st, 2nd, 3rd, 4th) interleaved with growing to 48 tokens (12 pools)
+    // and clearing seq 0: EVERY restore (especially even #2 and #4) must keep ascending [0..8] coalesced!
+    std::vector<std::vector<float>> got_restores;
+    got_restores.reserve(4);
+    for (int r = 1; r <= 4; ++r) {
+        llama_memory_seq_rm(llama_get_memory(mq.ctx), 0, -1, -1);
+        server_prompt loaded;
+        CHECK(cache.load(loaded, server_tokens(toks, false), {}, mq.ctx, nullptr, 0));
+        CHECK(loaded.tokens.size() == 36);
+
+        const size_t msz = llama_state_seq_park_get(
+                mq.ctx, 0, LLAMA_STATE_PARK_IDX, 0, nullptr, 0, nullptr, nullptr, nullptr);
+        meta_buf.resize(msz);
+        CoalesceProbe pr;
+        CHECK(llama_state_seq_park_get(
+                mq.ctx, 0, LLAMA_STATE_PARK_IDX, 0, meta_buf.data(), meta_buf.size(),
+                probe_cb, &pr, nullptr) == msz);
+        CHECK(pr.pool_calls == n_qsa_layers);
+        CHECK(pr.raw_calls == 0);
+        CHECK(pr.all_offset_zero);
+        CHECK(pr.all_full_size);
+
+        if (r < 4) {
+            CHECK(cache.save(loaded, mq.ctx, nullptr, 0));
+        }
+
+        // Grow to 48 tokens (12 pools) and capture logits to verify exact parity across all 4 restores.
+        got_restores.push_back(decode_range(mq.ctx, 0, toks, 36, 48));
+    }
+    const auto ref_48 = reference_logits(mq.ctx, toks);
+    for (const auto & got : got_restores) {
+        assert_logits_close(got, ref_48);
+    }
+    std::printf("  PASS\n");
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: %s <fixtures_dir>\n", argv[0]);
@@ -2064,10 +2492,13 @@ int main(int argc, char ** argv) {
     test_queued_prefetch_edge_boundaries();
     test_p1_in_slot_rewind_from_disk(fdir / "tiny-qwen35.gguf");
     test_qwen4exp_compact_kpool_and_atomic_rollback(fdir / "tiny-qwen4exp.gguf");
-    test_ctx_dft_ckpt_v2_and_spec(fdir / "tiny-qwen35.gguf", fdir / "tiny-llama-dft-1l.gguf");
+    test_ctx_dft_ckpt_v2_and_spec(fdir / "tiny-qwen35.gguf", fdir / "tiny-llama.gguf", fdir / "tiny-llama-dft-1l.gguf");
     test_alora_reject_release_leaks_retained_fallback_and_eviction(fdir / "tiny-qwen35.gguf");
+    test_qwen4exp_compact_kpool_save_ram_and_fallback_guards(fdir / "tiny-qwen4exp.gguf");
+    test_qwen4exp_retained_disk_ckpt_kpool_alignment(fdir / "tiny-qwen4exp.gguf");
+    test_qwen4exp_coalesced_ascending_slots_4_restores(fdir / "tiny-qwen4exp.gguf");
 
     llama_backend_free();
-    std::printf("disk_cache_v2_incremental_test: ALL 23 TESTS PASSED\n");
+    std::printf("disk_cache_v2_incremental_test: ALL 26 TESTS PASSED\n");
     return 0;
 }

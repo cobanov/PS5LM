@@ -745,7 +745,8 @@ def run_hybrid_e2e(server_bin: Path, model_path: Path, template_path: Path, work
             assert c2_gen == c2_gen_base, f"Case 1 token mismatch: {c2_gen} vs {c2_gen_base}"
 
         # Verify P1: short Turn A2 (gap < 256) reused A1's _chk_0.bin (0 MiB new chk!) and A3 rewinds via it.
-        a1_chks = [p for p in cache_dir.glob("ps5lm_ckpt_*_chk_*.bin")]
+        a1_chks = {p.name for p in cache_dir.glob("ps5lm_ckpt_*_chk_*.bin")}
+        assert len(a1_chks) >= 1, f"expected retained chk files before A3 rewind, got {a1_chks}"
         alt_a2 = "zz" if not rep_a2.startswith("z") else "qq"
         msgs_a3_rew = msgs_a2_full + [{"role": "assistant", "content": alt_a2},
                                       {"role": "user", "content": "alpha turn three rewound " * 2}]
@@ -761,11 +762,12 @@ def run_hybrid_e2e(server_bin: Path, model_path: Path, template_path: Path, work
         t_a2l, rep_a2l = chat(port, msgs_a2_long, max_tokens=4)
         assert t_a2l["cache_n"] >= t_a1["prompt_n"] - 8 and t_a2l["cache_n"] > 0, f"A2_long should reuse A2 prefix, got {t_a2l}"
         chat(port, [sys_b, usr_b1], max_tokens=4)  # force A2_long save to disk
+        after_long_chks = {p.name for p in cache_dir.glob("ps5lm_ckpt_*_chk_*.bin")}
+        assert after_long_chks - a1_chks, f"expected new >256-stride chk file, before={a1_chks} after={after_long_chks}"
         msgs_a3l_rew = msgs_a2_long + [{"role": "assistant", "content": "zz" if not rep_a2l.startswith("z") else "qq"},
                                        {"role": "user", "content": "omega rewind"}]
         t_a3l, _ = chat(port, msgs_a3l_rew, max_tokens=4)
         assert t_a3l["cache_n"] > t_a2l["cache_n"] + 200, f"A3_long Case 2 should hit new >256-stride chk, got {t_a3l}"
-        assert len(a1_chks) >= 0
 
     # Verify clean shutdown sweep leaves zero ps5lm_ckpt_* files
     leftover = list(cache_dir.glob("ps5lm_ckpt_*"))
