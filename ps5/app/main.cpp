@@ -534,6 +534,23 @@ std::mutex  g_report_mutex;
 std::string g_report_status;         // for the Settings row
 std::atomic<bool> g_report_busy{ false };
 
+// Boot warmup (one-shot): the first request after boot otherwise pays a ~3 s
+// cold tax - one-time engine init plus general warmup, measured at 85-91%
+// recovery and independent of prompt content (boot-warmup decomposition,
+// PPSA99580). Fire a synthetic ~500-token request from a detached thread
+// (http_post blocks) so the first real request meets a warm engine; the
+// ~493-token prompt mirrors the measured condition. Best-effort: retry
+// briefly if the server is not accepting yet; on failure the tax remains.
+std::atomic<bool> g_warmup_fired{ false };
+void boot_warmup() {
+    static const std::string body = R"JSON({"model":"x","messages":[{"role":"system","content":"You are a helpful coding agent. ability three compare wind sweet challenge want earth base turn defense afford title continue woman tell church weather either book unit develop always top cover yard thick close which subject cancer various door arm traditional danger yourself threat company win surface chair wall early bank try deep affect tired content without television choose wear eight body union determine also tool course write there clock whether style campaign value dog argue trade damage your thousand community will sure certain walk each ball trust decision admit tip contain within technology choice weapon egg bit understand detail already too country worth theory client when stuff camera usual doctor area track cut young thought common wild support century wait during away true decide add tiny consider wish team child weak effort billion under desire along tonight count worry thank clear what study call user direct appear town customer you though come wife supply center vote dry attention trouble death act time confirm winter teacher check way education between unable design alone tone could world than clean western student buy useful dinner answer toward current yet those color wide sun carry voice drop ask trip deal across ticket conference winner tax charge wave edge benefit typical describe almost tomorrow cost work text class west structure business used difficult another tour cultural yesterday third college whose summer career visit drive article tree dead above thus condition wing talk character water easy below type democracy allow token corner word terrible claim welcome street build use difference animal touch crime yes think collect whole suffer car village dream art treat daughter about throw concern wine table change watch east begin twenty demand air together cool wood term city weight strong budget upon die amount total credit yellow thing cold white sudden capital view draw arrive travel data able through computer window system chance war ease beautiful twelve degree agree today control wonder ten citizen week electric born university device among topic create year thin coach while success candidate very doubt around training dark ability three compare wind sweet challenge want earth base turn defense afford title continue woman tell church weather either book unit develop always top cover yard thick close which subject cancer various door arm traditional danger yourself threat company win surface chair wall early bank try deep affect tired content without television choose wear eight body union determine also tool course write there clock whether style campaign value dog argue trade damage your thousand community will sure certain walk each ball trust decision admit tip contain within technology choice weapon egg bit understand detail already too country worth theory client when stuff camera usual doctor area track cut young thought common wild support century wait"},{"role":"user","content":"Reply with exactly one word: ready."}],"max_tokens":1,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}})JSON";
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const std::string r = http_post(kPort, "/v1/chat/completions", body, 60);
+        if (r.find("\"choices\"") != std::string::npos) return;  // completion received
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+    }
+}
+
 void write_report(ReportJob job) {
     const auto gib = [](double v) { char t[32]; std::snprintf(t, sizeof(t), "%.2f GiB", v); return std::string(t); };
     ReportInput in;
@@ -1354,6 +1371,7 @@ int main(int, char **) {
         if (serving && !was_serving) {
             notify(live.decision.empty() ? "PS5LM: ready, chat in a browser on this network" : "PS5LM: ready for decisions at /v1/systemone");
             log_memory("when ready");  // the weights, the cache and the compute buffers are all allocated by now
+            if (!g_warmup_fired.exchange(true)) std::thread(boot_warmup).detach();  // lever #5: boot warmup
         }
         was_serving = serving;
         // What a request freed goes back to the pool: 0.25 s after a request
