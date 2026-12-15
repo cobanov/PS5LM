@@ -1,18 +1,8 @@
-diff --git a/common/common.h b/common/common.h
---- a/common/common.h
-+++ b/common/common.h
-@@ -679,6 +679,7 @@
-     std::string sys_cache_dir   = "";
-     int32_t sys_cache_mib       = 1024;  // 0 = no limit, -1 = disable, >0 = MiB budget on disk
-     int32_t sys_cache_entries   = 8;     // 0 = no limit, >0 = max prefix states kept on disk
-+    int32_t sys_cache_anchors   = 4;     // 0 = no learned anchors, >0 = max anchors (shared prefixes)
- 
-     // llama-connect params
-     bool        server_connect      = false;
 diff --git a/common/arg.cpp b/common/arg.cpp
+index 0bb1f2369..89ff7d597 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1749,6 +1749,13 @@
+@@ -1759,6 +1759,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.sys_cache_entries = value;
          }
      ).set_env("LLAMA_ARG_SYS_CACHE_ENTRIES").set_examples({LLAMA_EXAMPLE_SERVER}));
@@ -26,23 +16,23 @@ diff --git a/common/arg.cpp b/common/arg.cpp
      add_opt(common_arg(
          {"-kvu", "--kv-unified"},
          {"-no-kvu", "--no-kv-unified"},
-diff --git a/common/speculative.h b/common/speculative.h
---- a/common/speculative.h
-+++ b/common/speculative.h
-@@ -99,6 +99,9 @@
- bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
- void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+diff --git a/common/common.h b/common/common.h
+index 41106ec35..cfa62ec84 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -680,6 +680,7 @@ struct common_params {
+     std::string sys_cache_dir   = "";
+     int32_t sys_cache_mib       = 1024;  // 0 = no limit, -1 = disable, >0 = MiB budget on disk
+     int32_t sys_cache_entries   = 8;     // 0 = no limit, >0 = max prefix states kept on disk
++    int32_t sys_cache_anchors   = 4;     // 0 = no learned anchors, >0 = max anchors (shared prefixes)
  
-+// drop any pending state for the sequence (restoring a snapshot that has none)
-+void common_speculative_clear_state(common_speculative * spec, llama_seq_id seq_id);
-+
- // print statistics about the speculative decoding
- void common_speculative_print_stats(const common_speculative * spec);
- 
+     // llama-connect params
+     bool        server_connect      = false;
 diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 09d8f0974..b6c2bc8fb 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -215,6 +215,7 @@
+@@ -215,6 +215,7 @@ struct common_speculative_impl {
      // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
      virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
      virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
@@ -50,7 +40,7 @@ diff --git a/common/speculative.cpp b/common/speculative.cpp
  };
  
  struct common_speculative_impl_draft_simple : public common_speculative_impl {
-@@ -978,6 +979,13 @@
+@@ -978,6 +979,13 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
          pending_g_last[seq_id].resize(n_embd_dec);
          std::memcpy(pending_g_last[seq_id].data(), data.data() + sizeof(llama_pos), (size_t) n_embd_dec * sizeof(float));
      }
@@ -64,7 +54,7 @@ diff --git a/common/speculative.cpp b/common/speculative.cpp
  };
  
  // DFlash: block-diffusion drafting with a draft-side KV cache injection
-@@ -2320,6 +2328,13 @@
+@@ -2320,6 +2328,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          }
          std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
      }
@@ -78,7 +68,7 @@ diff --git a/common/speculative.cpp b/common/speculative.cpp
  };
  
  // state of self-speculation (simple implementation, not ngram-map)
-@@ -3583,6 +3598,16 @@
+@@ -3583,6 +3598,16 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
      }
  }
  
@@ -95,100 +85,211 @@ diff --git a/common/speculative.cpp b/common/speculative.cpp
  void common_speculative_print_stats(const common_speculative * spec) {
      if (spec == nullptr) {
          return;
-diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
---- a/tools/server/server-slot-sched.h
-+++ b/tools/server/server-slot-sched.h
-@@ -168,18 +168,22 @@
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f35..16537fc50 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -99,6 +99,9 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
  
-     std::string path_seq;
-     std::string path_dft;
-+    std::string path_spec;
- 
--    size_t   size_seq = 0;
--    size_t   size_dft = 0;
--    uint64_t hash_seq = 0;
--    uint64_t hash_dft = 0;
-+    size_t   size_seq  = 0;
-+    size_t   size_dft  = 0;
-+    size_t   size_spec = 0;
-+    uint64_t hash_seq  = 0;
-+    uint64_t hash_dft  = 0;
-+    uint64_t hash_spec = 0;
- 
-     std::filesystem::file_time_type last_write {};
--    uint64_t use_seq = 0; // last use, eviction order
-+    uint64_t use_seq = 0; // last use, eviction order (0 = never used since scan)
-+    bool     anchor  = false; // learned divergence prefix, shared by prompts that differ later
- };
- 
- struct server_sys_cache {
--    server_sys_cache(std::string dir, uint64_t fp, int32_t limit_mib, size_t limit_entries = 8);
-+    server_sys_cache(std::string dir, uint64_t fp, int32_t limit_mib, size_t limit_entries = 8, size_t limit_anchors = 4);
- 
-     // reads the headers in dir, keeping the entries made for this model/context
-     void scan();
-@@ -190,28 +194,52 @@
-     // the longest stored prefix that is a prefix of tokens, or nullptr
-     const server_sys_cache_entry * find(const server_tokens & tokens) const;
- 
-+    // the longest prefix shared with ANY stored entry, including the entries that
-+    // continue past the divergence (find() returns none of those). 0 when nothing matches.
-+    size_t lcp_scan(const server_tokens & tokens) const;
++// drop any pending state for the sequence (restoring a snapshot that has none)
++void common_speculative_clear_state(common_speculative * spec, llama_seq_id seq_id);
 +
-+    // true when a previous save of the first n tokens failed: do not try it again
-+    bool anchor_blocked(const server_tokens & tokens, size_t n) const;
+ // print statistics about the speculative decoding
+ void common_speculative_print_stats(const common_speculative * spec);
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index f76e0b6c2..e0f63ccb3 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -599,6 +599,9 @@ struct server_slot {
+     int32_t n_keep  = 0;
+     int32_t i_batch = -1;
+ 
++    // PS5LM: where to snapshot a learned system-prefix anchor, -1 when this prompt learns none
++    int32_t anchor_pos = -1;
 +
-+    size_t count_anchors() const;
+     // effective generation limit for the current task, -1 means unlimited
+     int32_t n_predict_max = -1;
+ 
+@@ -2191,7 +2194,8 @@ private:
+         if (!params_base.sys_cache_dir.empty() && params_base.sys_cache_mib >= 0) {
+             sys_cache = std::make_unique<server_sys_cache>(
+                     params_base.sys_cache_dir, sys_cache_fingerprint(), params_base.sys_cache_mib,
+-                    params_base.sys_cache_entries > 0 ? (size_t) params_base.sys_cache_entries : 0);
++                    params_base.sys_cache_entries > 0 ? (size_t) params_base.sys_cache_entries : 0,
++                    params_base.sys_cache_anchors > 0 ? (size_t) params_base.sys_cache_anchors : 0);
+         }
+         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+ 
+@@ -2254,6 +2258,13 @@ private:
+         mix_u64((uint64_t) llama_n_ctx(ctx_tgt));
+         mix_u64((uint64_t) params_base.cache_type_k);
+         mix_u64((uint64_t) params_base.cache_type_v);
++        // the speculative pending state is stored with the entry: another mode's blob
++        // must not be restored into it
++        mix_u64((uint64_t) params_base.speculative.types.size());
++        for (const auto t : params_base.speculative.types) {
++            mix_u64((uint64_t) t);
++        }
 +
-     // mark every entry that is a prefix of tokens as recently used (the best one
--    // and the fallbacks below it), so eviction keeps the chain a prompt can use
-+    // and the fallbacks below it), so eviction keeps the chain that a prompt can
-+    // actually fall back to
-     void touch(const server_tokens & tokens);
+         mix_u64(ctx_dft != nullptr ? 1 : 0);
+         if (ctx_dft != nullptr) {
+             // the draft KV cache is stored in the same state file: restoring a state
+@@ -3450,6 +3461,32 @@ private:
+         return true;
+     }
  
--    // snapshot the slot state, which covers exactly the tokens
--    bool save(const llama_tokens & tokens, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
-+    // snapshot the slot state, which covers exactly the tokens; anchor marks a learned
-+    // divergence prefix, kept in preference to the per-prompt leaves when space runs out.
-+    // spec, when given, is the speculative/draft pending state to restore with the state
-+    bool save(const llama_tokens & tokens, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
-+              bool anchor = false, const std::vector<uint8_t> * spec = nullptr);
++    // the speculative pending state belongs with the snapshot: without it a restore starts
++    // with a stale (or missing) deferred boundary and the draft acceptance drops
++    std::vector<uint8_t> sys_spec_state(int32_t id_slot) const {
++        std::vector<uint8_t> data;
++        if (spec) {
++            common_speculative_get_state(spec.get(), id_slot, data);
++        }
++        return data;
++    }
 +
-+    // read the speculative state stored with an entry, false when there is none
-+    bool load_spec(const server_sys_cache_entry & entry, std::vector<uint8_t> & out) const;
- 
-     // restore a snapshot into the slot
-     bool load(const server_sys_cache_entry & entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
- 
--    // drop the least recently used entries until the count/byte limits fit
--    void enforce_limits();
-+    // drop an entry and its files (corrupt state, failed load, stale fingerprint)
-+    void remove(const server_sys_cache_entry & entry);
++    // PS5LM: a learned anchor is a prefix shared by prompts that diverge later. It only
++    // lives on disk; keeping it in RAM would cost a pinned checkpoint per prompt.
++    void save_sys_anchor(server_slot & slot, const int64_t n_tokens_cur) {
++        if (!sys_cache) {
++            return;
++        }
++        const auto & all = slot.prompt.tokens.get_tokens();
++        const size_t n = (size_t) std::min<int64_t>((int64_t) all.size(), (int64_t) (slot.prompt.n_tokens() - n_tokens_cur));
++        if (n == 0) {
++            return;
++        }
++        const llama_tokens prefix(all.begin(), all.begin() + n);
++        const auto spec_state = sys_spec_state(slot.id);
++        sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id, /*anchor=*/true, spec_state.empty() ? nullptr : &spec_state);
++    }
 +
-+    // drop the least recently used entries until the count/byte limits fit; keep_path
-+    // (when given) is the entry just saved and is evicted only as the last resort
-+    void enforce_limits(const std::string * keep_path = nullptr);
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false, bool sys_boundary = false) {
+         const int id_task = slot.task->id;
+@@ -3528,11 +3565,15 @@ private:
  
-     std::string dir;
-     uint64_t    fp          = 0;
-     size_t      limit_bytes = 0; // 0 = no limit
-     size_t      limit_count = 8; // 0 = no limit
-+    size_t      limit_anchors = 4; // 0 = no learned anchors
-+    size_t      limit_anchor_bytes = 0; // anchors may use at most this much (half of the budget)
+         // the state here covers exactly [0, n_tokens_start): keep it on disk so a restart
+         // can start a new conversation from the same system/tools prefix
+-        if (sys_boundary && sys_cache) {
++        const auto first_user_pos = slot.task ? slot.task->params.message_spans.first_user_message_pos() : -1;
++        const bool near_boundary = first_user_pos >= 0 && cur.n_tokens < first_user_pos &&
++                                   first_user_pos - cur.n_tokens < 64;
++        if (sys_boundary && sys_cache && !near_boundary) {
+             const auto & all = slot.prompt.tokens.get_tokens();
+             const size_t n = (size_t) std::min<int64_t>((int64_t) all.size(), (int64_t) cur.n_tokens);
+             const llama_tokens prefix(all.begin(), all.begin() + n);
+-            sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id);
++            // the checkpoint already captured the speculative state, reuse it
++            sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id, /*anchor=*/false, cur.data_spec.empty() ? nullptr : &cur.data_spec);
+         }
+     }
  
-     std::vector<server_sys_cache_entry> entries;
+@@ -5065,6 +5106,19 @@ private:
+                                             slot.prompt.tokens    = server_tokens(e->tokens, false);
+                                             slot.prompt.checkpoints.clear();
+                                             n_past = (int32_t) e->tokens.size();
++
++                                            // the speculative pending state travels with the prefix;
++                                            // without it the draft acceptance drops on the restore
++                                            if (spec) {
++                                                std::vector<uint8_t> spec_state;
++                                                if (sys_cache->load_spec(*e, spec_state)) {
++                                                    common_speculative_set_state(spec.get(), slot.id, spec_state);
++                                                } else {
++                                                    // no stored state: drop a stale deferred boundary
++                                                    common_speculative_clear_state(spec.get(), slot.id);
++                                                }
++                                            }
++
+                                             SLT_INF(slot, "system cache: restored %d tokens of system/tools prefix\n", n_past);
+                                         } else {
+                                             // the snapshot was made by another build: drop the partial
+@@ -5217,6 +5271,48 @@ private:
  
-   private:
-     uint64_t next_use_seq_ = 1;
-+    std::string in_use_path; // the entry the slot is using, never evicted while it is in use
-+    std::unordered_set<uint64_t> failed_anchor_saves; // tokens hashes whose save failed permanently (budget)
- };
+                         slot.prompt.tokens.keep_first(n_past);
  
- // what the scheduler needs to know about a slot
++                        // PS5LM: where this prompt diverges from the stored prefixes, snapshot a
++                        // shared anchor during the prefill that follows. A new conversation that
++                        // differs only later (another cwd, another project memory path) then
++                        // restores everything before the divergence instead of re-prefilling it.
++                        slot.anchor_pos = -1;
++                        if (sys_cache && slot.task->params.cache_prompt && sys_cache->limit_anchors > 0 &&
++                                !slot.task->tokens.has_mtmd) {
++                            constexpr size_t kAnchorMinPos  = 2048; // below this the pre-tail pays less
++                            constexpr size_t kAnchorMinGain = 1024; // must beat the current restore by this much
++                            constexpr size_t kAnchorSnap    = 256;  // snap back to a line start within this window
++
++                            const auto & toks = slot.task->tokens;
++                            const int64_t first_user_pos = slot.task->params.message_spans.first_user_message_pos();
++
++                            // the pre-tail checkpoint already covers a change this close to the end
++                            if (first_user_pos > 0) {
++                                const size_t lcp = sys_cache->lcp_scan(toks);
++                                if (lcp >= kAnchorMinPos && lcp + (size_t) n_batch < (size_t) first_user_pos) {
++                                    // snap back to a line start, so prompts whose paths differ
++                                    // mid-line land on the same anchor
++                                    size_t d = lcp;
++                                    const size_t lowest = lcp > kAnchorSnap ? lcp - kAnchorSnap : 0;
++                                    for (size_t i = lcp; i > lowest; --i) {
++                                        const std::string piece = common_token_to_piece(vocab, toks[i - 1], false);
++                                        if (!piece.empty() && piece.back() == '\n') {
++                                            d = i;
++                                            break;
++                                        }
++                                    }
++                                    const bool worth = d >= kAnchorMinPos &&
++                                        (int64_t) d >= (int64_t) n_past + (int64_t) kAnchorMinGain &&
++                                        (int64_t) d < (int64_t) toks.size() - (int64_t) n_batch &&
++                                        !sys_cache->anchor_blocked(toks, d);
++                                    if (worth) {
++                                        slot.anchor_pos = (int32_t) d;
++                                        SLT_INF(slot, "system cache: will learn an anchor at %zu (lcp %zu, restore %d, reprocess %zu)\n",
++                                                d, lcp, n_past, toks.size() - d);
++                                    }
++                                }
++                            }
++                        }
++
+                         // this is to signal the client that the request has started processing
+                         if (slot.task->params.stream) {
+                             if (slot.task->params.return_progress) {
+@@ -5447,6 +5543,12 @@ private:
+                         }
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
++                        // PS5LM: end the batch exactly at the learned anchor position, so the
++                        // next iteration snapshots a state that covers precisely [0, anchor)
++                        if (slot.anchor_pos >= 0 && slot.prompt.n_tokens() == slot.anchor_pos) {
++                            break;
++                        }
++
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+@@ -5536,7 +5638,13 @@ private:
+                             slot.prompt.checkpoints.empty() ||
+                             is_last_user_message || near_prompt_end ||
+                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+-                    SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
++                    const bool is_anchor = slot.anchor_pos >= 0 && n_tokens_start == slot.anchor_pos;
++                    if (is_anchor) {
++                        // in addition to any regular checkpoint at this position, not instead of it
++                        save_sys_anchor(slot, n_tokens_cur);
++                        slot.anchor_pos = -1;
++                    }
++                    SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d, anchor = %s\n", do_checkpoint ? "yes" : "no", pos_min, pos_max, is_anchor ? "yes" : "no");
+ 
+                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
+                     //       yet processed and therefore it is not part of the checkpoint.
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 0a3add07a..c7ebd28f3 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
-@@ -1581,7 +1581,11 @@
+@@ -5620,7 +5620,11 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
  namespace {
  
  constexpr uint32_t kSysMagic   = 0x4B535953u; // "SYSK"
@@ -201,7 +302,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
  
  struct sys_hdr {
      uint32_t magic;
-@@ -1589,18 +1593,32 @@
+@@ -5628,11 +5632,13 @@ struct sys_hdr {
      uint64_t fp;
      uint64_t tok_hash;
      uint32_t n_tokens;
@@ -215,29 +316,8 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
 +    uint64_t hash_spec;
  };
  
-+constexpr uint64_t kSysFnvOffset = 14695981039346656037ull;
-+constexpr uint64_t kSysFnvPrime  = 1099511628211ull;
-+
-+uint64_t sys_fnv1a(uint64_t h, const void * data, size_t size) {
-+    const uint8_t * p = static_cast<const uint8_t *>(data);
-+    for (size_t i = 0; i < size; ++i) {
-+        h ^= uint64_t(p[i]);
-+        h *= kSysFnvPrime;
-+    }
-+    return h;
-+}
-+
- uint64_t sys_hash_tokens(const llama_tokens & tokens) {
--    uint64_t h = kFnv1aOffset;
-+    uint64_t h = kSysFnvOffset;
-     for (const auto t : tokens) {
-         const uint32_t v = (uint32_t) t;
--        h = fnv1a_update(h, &v, sizeof(v));
-+        h = sys_fnv1a(h, &v, sizeof(v));
-     }
-     return h;
- }
-@@ -1611,16 +1629,54 @@
+ constexpr uint64_t kSysFnvOffset = 14695981039346656037ull;
+@@ -5662,16 +5668,54 @@ std::string sys_hex64(uint64_t v) {
      return buf;
  }
  
@@ -295,7 +375,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
  
      std::error_code ec;
      std::filesystem::create_directories(dir, ec);
-@@ -1630,12 +1686,22 @@
+@@ -5681,12 +5725,22 @@ server_sys_cache::server_sys_cache(std::string dir_, uint64_t fp_, int32_t limit
          return;
      }
      scan();
@@ -318,7 +398,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
      for (const auto & it : std::filesystem::directory_iterator(dir, ec)) {
          if (ec) {
              break;
-@@ -1644,43 +1710,79 @@
+@@ -5695,43 +5749,79 @@ void server_sys_cache::scan() {
          if (path.size() < 5 || path.compare(path.size() - 4, 4, ".hdr") != 0) {
              continue;
          }
@@ -403,7 +483,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
          e.last_write = std::filesystem::last_write_time(path, ec_time);
          if (ec_time) {
              e.last_write = std::filesystem::last_write_time(e.path_seq, ec_time);
-@@ -1714,7 +1816,7 @@
+@@ -5765,7 +5855,7 @@ bool server_sys_cache::has(const llama_tokens & tokens) const {
  const server_sys_cache_entry * server_sys_cache::find(const server_tokens & tokens) const {
      const server_sys_cache_entry * best = nullptr;
      for (const auto & e : entries) {
@@ -412,7 +492,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
              continue;
          }
          if (best != nullptr && e.tokens.size() <= best->tokens.size()) {
-@@ -1734,15 +1836,52 @@
+@@ -5785,15 +5875,52 @@ const server_sys_cache_entry * server_sys_cache::find(const server_tokens & toke
      return best;
  }
  
@@ -465,7 +545,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
      for (auto & e : entries) {
          if (e.tokens.size() > tokens.size()) {
              continue;
-@@ -1759,6 +1898,7 @@
+@@ -5810,6 +5937,7 @@ void server_sys_cache::touch(const server_tokens & tokens) {
          }
  
          e.use_seq = next_use_seq_++;
@@ -473,7 +553,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
  
          // keep the on-disk order in sync: a restart starts from the header mtime.
          // last_write_time() does not update it on the console's filesystem, so
-@@ -1768,42 +1908,74 @@
+@@ -5819,42 +5947,74 @@ void server_sys_cache::touch(const server_tokens & tokens) {
              continue;
          }
          path_hdr.replace(path_hdr.size() - 4, 4, ".hdr");
@@ -573,7 +653,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
      const llama_token dummy_tok = 0;
  
      auto stream_write_cb = [](const void * data, size_t size, void * ud) -> bool {
-@@ -1824,6 +1996,9 @@
+@@ -5875,6 +6035,9 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
          if (!path_dft.empty()) {
              std::filesystem::remove(path_dft, ec);
          }
@@ -583,7 +663,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
      };
  
      const auto t_start = std::chrono::steady_clock::now();
-@@ -1834,14 +2009,14 @@
+@@ -5885,14 +6048,14 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
          disk_stream_writer writer(2u << 20);
          if (!writer.open(path_seq)) {
              SRV_WRN("system cache: cannot open %s\n", path_seq.c_str());
@@ -600,7 +680,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
          }
          size_tgt = n;
          hash_tgt = writer.checksum();
-@@ -1854,67 +2029,121 @@
+@@ -5905,67 +6068,121 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
          if (!writer.open(path_dft)) {
              remove_files();
              SRV_WRN("system cache: cannot open %s\n", path_dft.c_str());
@@ -755,7 +835,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
      auto stream_read_cb = [](void * data, size_t size, void * ud) -> bool {
          return static_cast<disk_stream_reader *>(ud)->read(data, size);
      };
-@@ -1960,17 +2189,78 @@
+@@ -6011,17 +6228,78 @@ bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context
      return true;
  }
  
@@ -843,7 +923,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
  
          std::error_code ec;
          std::filesystem::remove(it->path_seq, ec);
-@@ -1978,12 +2268,48 @@
+@@ -6029,12 +6307,48 @@ void server_sys_cache::enforce_limits() {
          if (!it->path_dft.empty()) {
              std::filesystem::remove(it->path_dft, ec);
          }
@@ -893,7 +973,7 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
              break;
          }
      }
-@@ -1994,9 +2320,9 @@
+@@ -6045,9 +6359,9 @@ void server_sys_cache::enforce_limits() {
      while (!entries.empty()) {
          size_t total = 0;
          for (const auto & e : entries) {
@@ -905,188 +985,94 @@ diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched
              break;
          }
      }
-diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
---- a/tools/server/server-context.cpp
-+++ b/tools/server/server-context.cpp
-@@ -599,6 +599,9 @@
-     int32_t n_keep  = 0;
-     int32_t i_batch = -1;
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 6e0eb7bfe..ed664be41 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -676,18 +676,22 @@ struct server_sys_cache_entry {
  
-+    // PS5LM: where to snapshot a learned system-prefix anchor, -1 when this prompt learns none
-+    int32_t anchor_pos = -1;
-+
-     // effective generation limit for the current task, -1 means unlimited
-     int32_t n_predict_max = -1;
+     std::string path_seq;
+     std::string path_dft;
++    std::string path_spec;
  
-@@ -1997,7 +2000,8 @@
-         if (!params_base.sys_cache_dir.empty() && params_base.sys_cache_mib >= 0) {
-             sys_cache = std::make_unique<server_sys_cache>(
-                     params_base.sys_cache_dir, sys_cache_fingerprint(), params_base.sys_cache_mib,
--                    params_base.sys_cache_entries > 0 ? (size_t) params_base.sys_cache_entries : 0);
-+                    params_base.sys_cache_entries > 0 ? (size_t) params_base.sys_cache_entries : 0,
-+                    params_base.sys_cache_anchors > 0 ? (size_t) params_base.sys_cache_anchors : 0);
-         }
-         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+-    size_t   size_seq = 0;
+-    size_t   size_dft = 0;
+-    uint64_t hash_seq = 0;
+-    uint64_t hash_dft = 0;
++    size_t   size_seq  = 0;
++    size_t   size_dft  = 0;
++    size_t   size_spec = 0;
++    uint64_t hash_seq  = 0;
++    uint64_t hash_dft  = 0;
++    uint64_t hash_spec = 0;
  
-@@ -2060,6 +2064,13 @@
-         mix_u64((uint64_t) llama_n_ctx(ctx_tgt));
-         mix_u64((uint64_t) params_base.cache_type_k);
-         mix_u64((uint64_t) params_base.cache_type_v);
-+        // the speculative pending state is stored with the entry: another mode's blob
-+        // must not be restored into it
-+        mix_u64((uint64_t) params_base.speculative.types.size());
-+        for (const auto t : params_base.speculative.types) {
-+            mix_u64((uint64_t) t);
-+        }
-+
-         mix_u64(ctx_dft != nullptr ? 1 : 0);
-         if (ctx_dft != nullptr) {
-             // the draft KV cache is stored in the same state file: restoring a state
-@@ -3148,6 +3159,32 @@
-         return true;
-     }
+     std::filesystem::file_time_type last_write {};
+-    uint64_t use_seq = 0; // last use, eviction order
++    uint64_t use_seq = 0; // last use, eviction order (0 = never used since scan)
++    bool     anchor  = false; // learned divergence prefix, shared by prompts that differ later
+ };
  
-+    // the speculative pending state belongs with the snapshot: without it a restore starts
-+    // with a stale (or missing) deferred boundary and the draft acceptance drops
-+    std::vector<uint8_t> sys_spec_state(int32_t id_slot) const {
-+        std::vector<uint8_t> data;
-+        if (spec) {
-+            common_speculative_get_state(spec.get(), id_slot, data);
-+        }
-+        return data;
-+    }
-+
-+    // PS5LM: a learned anchor is a prefix shared by prompts that diverge later. It only
-+    // lives on disk; keeping it in RAM would cost a pinned checkpoint per prompt.
-+    void save_sys_anchor(server_slot & slot, const int64_t n_tokens_cur) {
-+        if (!sys_cache) {
-+            return;
-+        }
-+        const auto & all = slot.prompt.tokens.get_tokens();
-+        const size_t n = (size_t) std::min<int64_t>((int64_t) all.size(), (int64_t) (slot.prompt.n_tokens() - n_tokens_cur));
-+        if (n == 0) {
-+            return;
-+        }
-+        const llama_tokens prefix(all.begin(), all.begin() + n);
-+        const auto spec_state = sys_spec_state(slot.id);
-+        sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id, /*anchor=*/true, spec_state.empty() ? nullptr : &spec_state);
-+    }
-+
-     // n_tokens_cur: the number of tokens added to the batch for the current slot
-     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false, bool sys_boundary = false) {
-         const int id_task = slot.task->id;
-@@ -3226,11 +3263,15 @@
+ struct server_sys_cache {
+-    server_sys_cache(std::string dir, uint64_t fp, int32_t limit_mib, size_t limit_entries = 8);
++    server_sys_cache(std::string dir, uint64_t fp, int32_t limit_mib, size_t limit_entries = 8, size_t limit_anchors = 4);
  
-         // the state here covers exactly [0, n_tokens_start): keep it on disk so a restart
-         // can start a new conversation from the same system/tools prefix
--        if (sys_boundary && sys_cache) {
-+        const auto first_user_pos = slot.task ? slot.task->params.message_spans.first_user_message_pos() : -1;
-+        const bool near_boundary = first_user_pos >= 0 && cur.n_tokens < first_user_pos &&
-+                                   first_user_pos - cur.n_tokens < 64;
-+        if (sys_boundary && sys_cache && !near_boundary) {
-             const auto & all = slot.prompt.tokens.get_tokens();
-             const size_t n = (size_t) std::min<int64_t>((int64_t) all.size(), (int64_t) cur.n_tokens);
-             const llama_tokens prefix(all.begin(), all.begin() + n);
--            sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id);
-+            // the checkpoint already captured the speculative state, reuse it
-+            sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id, /*anchor=*/false, cur.data_spec.empty() ? nullptr : &cur.data_spec);
-         }
-     }
+     // reads the headers in dir, keeping the entries made for this model/context
+     void scan();
+@@ -698,28 +702,52 @@ struct server_sys_cache {
+     // the longest stored prefix that is a prefix of tokens, or nullptr
+     const server_sys_cache_entry * find(const server_tokens & tokens) const;
  
-@@ -4750,6 +4791,19 @@
-                                             slot.prompt.tokens    = server_tokens(e->tokens, false);
-                                             slot.prompt.checkpoints.clear();
-                                             n_past = (int32_t) e->tokens.size();
++    // the longest prefix shared with ANY stored entry, including the entries that
++    // continue past the divergence (find() returns none of those). 0 when nothing matches.
++    size_t lcp_scan(const server_tokens & tokens) const;
 +
-+                                            // the speculative pending state travels with the prefix;
-+                                            // without it the draft acceptance drops on the restore
-+                                            if (spec) {
-+                                                std::vector<uint8_t> spec_state;
-+                                                if (sys_cache->load_spec(*e, spec_state)) {
-+                                                    common_speculative_set_state(spec.get(), slot.id, spec_state);
-+                                                } else {
-+                                                    // no stored state: drop a stale deferred boundary
-+                                                    common_speculative_clear_state(spec.get(), slot.id);
-+                                                }
-+                                            }
++    // true when a previous save of the first n tokens failed: do not try it again
++    bool anchor_blocked(const server_tokens & tokens, size_t n) const;
 +
-                                             SLT_INF(slot, "system cache: restored %d tokens of system/tools prefix\n", n_past);
-                                         } else {
-                                             // the snapshot was made by another build: drop the partial
-@@ -4884,6 +4938,48 @@
++    size_t count_anchors() const;
++
+     // mark every entry that is a prefix of tokens as recently used (the best one
+-    // and the fallbacks below it), so eviction keeps the chain a prompt can use
++    // and the fallbacks below it), so eviction keeps the chain that a prompt can
++    // actually fall back to
+     void touch(const server_tokens & tokens);
  
-                         slot.prompt.tokens.keep_first(n_past);
+-    // snapshot the slot state, which covers exactly the tokens
+-    bool save(const llama_tokens & tokens, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
++    // snapshot the slot state, which covers exactly the tokens; anchor marks a learned
++    // divergence prefix, kept in preference to the per-prompt leaves when space runs out.
++    // spec, when given, is the speculative/draft pending state to restore with the state
++    bool save(const llama_tokens & tokens, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
++              bool anchor = false, const std::vector<uint8_t> * spec = nullptr);
++
++    // read the speculative state stored with an entry, false when there is none
++    bool load_spec(const server_sys_cache_entry & entry, std::vector<uint8_t> & out) const;
  
-+                        // PS5LM: where this prompt diverges from the stored prefixes, snapshot a
-+                        // shared anchor during the prefill that follows. A new conversation that
-+                        // differs only later (another cwd, another project memory path) then
-+                        // restores everything before the divergence instead of re-prefilling it.
-+                        slot.anchor_pos = -1;
-+                        if (sys_cache && slot.task->params.cache_prompt && sys_cache->limit_anchors > 0 &&
-+                                !slot.task->tokens.has_mtmd) {
-+                            constexpr size_t kAnchorMinPos  = 2048; // below this the pre-tail pays less
-+                            constexpr size_t kAnchorMinGain = 1024; // must beat the current restore by this much
-+                            constexpr size_t kAnchorSnap    = 256;  // snap back to a line start within this window
-+
-+                            const auto & toks = slot.task->tokens;
-+                            const int64_t first_user_pos = slot.task->params.message_spans.first_user_message_pos();
-+
-+                            // the pre-tail checkpoint already covers a change this close to the end
-+                            if (first_user_pos > 0) {
-+                                const size_t lcp = sys_cache->lcp_scan(toks);
-+                                if (lcp >= kAnchorMinPos && lcp + (size_t) n_batch < (size_t) first_user_pos) {
-+                                    // snap back to a line start, so prompts whose paths differ
-+                                    // mid-line land on the same anchor
-+                                    size_t d = lcp;
-+                                    const size_t lowest = lcp > kAnchorSnap ? lcp - kAnchorSnap : 0;
-+                                    for (size_t i = lcp; i > lowest; --i) {
-+                                        const std::string piece = common_token_to_piece(vocab, toks[i - 1], false);
-+                                        if (!piece.empty() && piece.back() == '\n') {
-+                                            d = i;
-+                                            break;
-+                                        }
-+                                    }
-+                                    const bool worth = d >= kAnchorMinPos &&
-+                                        (int64_t) d >= (int64_t) n_past + (int64_t) kAnchorMinGain &&
-+                                        (int64_t) d < (int64_t) toks.size() - (int64_t) n_batch &&
-+                                        !sys_cache->anchor_blocked(toks, d);
-+                                    if (worth) {
-+                                        slot.anchor_pos = (int32_t) d;
-+                                        SLT_INF(slot, "system cache: will learn an anchor at %zu (lcp %zu, restore %d, reprocess %zu)\n",
-+                                                d, lcp, n_past, toks.size() - d);
-+                                    }
-+                                }
-+                            }
-+                        }
-+
-                         // this is to signal the client that the request has started processing
-                         if (slot.task->params.stream) {
-                             if (slot.task->params.return_progress) {
-@@ -5102,6 +5198,12 @@
-                         }
-                         slot.prompt.tokens.push_back(cur_tok);
+     // restore a snapshot into the slot
+     bool load(const server_sys_cache_entry & entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
  
-+                        // PS5LM: end the batch exactly at the learned anchor position, so the
-+                        // next iteration snapshots a state that covers precisely [0, anchor)
-+                        if (slot.anchor_pos >= 0 && slot.prompt.n_tokens() == slot.anchor_pos) {
-+                            break;
-+                        }
+-    // drop the least recently used entries until the count/byte limits fit
+-    void enforce_limits();
++    // drop an entry and its files (corrupt state, failed load, stale fingerprint)
++    void remove(const server_sys_cache_entry & entry);
 +
-                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
-                             const auto pos = slot.prompt.n_tokens();
-@@ -5191,7 +5293,13 @@
-                             slot.prompt.checkpoints.empty() ||
-                             is_last_user_message || near_prompt_end ||
-                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
--                    SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
-+                    const bool is_anchor = slot.anchor_pos >= 0 && n_tokens_start == slot.anchor_pos;
-+                    if (is_anchor) {
-+                        // in addition to any regular checkpoint at this position, not instead of it
-+                        save_sys_anchor(slot, n_tokens_cur);
-+                        slot.anchor_pos = -1;
-+                    }
-+                    SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d, anchor = %s\n", do_checkpoint ? "yes" : "no", pos_min, pos_max, is_anchor ? "yes" : "no");
++    // drop the least recently used entries until the count/byte limits fit; keep_path
++    // (when given) is the entry just saved and is evicted only as the last resort
++    void enforce_limits(const std::string * keep_path = nullptr);
  
-                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
-                     //       yet processed and therefore it is not part of the checkpoint.
+     std::string dir;
+     uint64_t    fp          = 0;
+     size_t      limit_bytes = 0; // 0 = no limit
+     size_t      limit_count = 8; // 0 = no limit
++    size_t      limit_anchors = 4; // 0 = no learned anchors
++    size_t      limit_anchor_bytes = 0; // anchors may use at most this much (half of the budget)
+ 
+     std::vector<server_sys_cache_entry> entries;
+ 
+   private:
+     uint64_t next_use_seq_ = 1;
++    std::string in_use_path; // the entry the slot is using, never evicted while it is in use
++    std::unordered_set<uint64_t> failed_anchor_saves; // tokens hashes whose save failed permanently (budget)
+ };
+ 
+ // what the scheduler needs to know about a slot

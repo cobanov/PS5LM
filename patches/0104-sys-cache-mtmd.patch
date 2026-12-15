@@ -1,18 +1,11 @@
 diff --git a/tools/server/server-common.h b/tools/server/server-common.h
-index c1a0f4d..ea868e5 100644
 --- a/tools/server/server-common.h
 +++ b/tools/server/server-common.h
-@@ -232,6 +232,20 @@ public:
-     // returns a pair of pointer to the chunk (nullptr if not found) and its start index in tokens
-     std::pair<const mtmd::input_chunk_ptr *, size_t> find_next_media_chunk(size_t idx) const;
+@@ -234,7 +234,14 @@ public:
+     bool has_media_before(size_t n) const {
+         return !map_idx_to_media.empty() && map_idx_to_media.begin()->first < n;
+     }
  
-+    // whether a media chunk starts before token index n. The disk cache keys a prefix by
-+    // its text tokens, and those do not include the media placeholders, so a prefix with a
-+    // chunk inside it cannot be stored (the KV state would not match its key).
-+    bool has_media_before(size_t n) const {
-+        return !map_idx_to_media.empty() && map_idx_to_media.begin()->first < n;
-+    }
-+
 +    // copy of the first n tokens, which must be pure text (see has_media_before)
 +    llama_tokens get_text_prefix(size_t n) const {
 +        GGML_ASSERT(!has_media_before(n));
@@ -20,9 +13,9 @@ index c1a0f4d..ea868e5 100644
 +        return llama_tokens(tokens.begin(), tokens.begin() + n);
 +    }
 +
-     void push_back(llama_token tok);
- 
-     // will create a copy of the chunk if it contains non-text data
+     // find next media chunk after idx
+     // returns a pair of pointer to the chunk (nullptr if not found) and its start index in tokens
+     std::pair<const mtmd::input_chunk_ptr *, size_t> find_next_media_chunk(size_t idx) const;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 index cc0341a..c612441 100644
 --- a/tools/server/server-context.cpp
