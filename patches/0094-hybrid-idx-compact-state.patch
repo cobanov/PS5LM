@@ -179,9 +179,9 @@
  }
  
  // Which cells of a sequence make up which pool, for the whole cache.
-@@ -459,6 +382,335 @@
-     mutable uint32_t     inc_n_kv      = 0;
-     mutable uint64_t     inc_epoch     = 0;
+@@ -459,6 +382,341 @@
+     mutable std::vector<ggml_fp16_t> inc_pmask_f16;
+     mutable std::vector<float>       inc_pmask_f32;
  };
 +
 +
@@ -435,6 +435,8 @@
 +            }
 +        }
 +
++        reset_compact_raw_valid_from(seq_id);
++
 +        for (const auto & e : entries) {
 +            const llama_seq_id dst = (seq_id >= 0) ? seq_id : e.seq_id;
 +            const auto & sq = lay.seqs[dst];
@@ -453,6 +455,8 @@
 +                compact_read_rows(io, pk, sq.pool_slots, row_size);
 +                compact_read_rows(io, rk, tail_rows, row_size);
 +            }
++            compact_raw_valid_from[(size_t) dst] =
++                (pool_end > 0 && pool_end <= sq.cells.size()) ? (sq.cells[pool_end - 1].first + 1) : 0;
 +        }
 +
 +        // the restored pools are valid: keep the layout and its slots across the next batches
@@ -461,8 +465,8 @@
 +        } else {
 +            mem_idx_stale.fill(POS_CLEAN);
 +        }
-+        // a restored layout invalidates set_input_kpool()'s cached incremental pointers
-+        kpool_lay->inc_pcell_ptr = nullptr;
++        // a restored layout invalidates set_input_kpool()'s cached incremental shadow state
++        kpool_lay->inc_valid = false;
 +        ++kpool_lay->epoch;
 +
 +    } catch (const std::exception & err) {
@@ -483,6 +487,8 @@
 +
 +        return;
 +    }
++
++    reset_compact_raw_valid_from(seq_id);
 +
 +    get_mem_attn()->state_clear(seq_id);
 +    get_mem_recr()->seq_rm(seq_id, -1, -1);
