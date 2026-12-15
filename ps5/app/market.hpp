@@ -31,6 +31,8 @@ struct MarketFile {
     uint64_t    bytes = 0;       // shard 1 LFS size (Range limit for Market::fetch)
     uint64_t    total_bytes = 0; // total across split GGUF shards when split, else == bytes
     std::vector<MarketShard> shards;  // sorted shards 1..N for split GGUFs (empty when unsplit)
+    uint32_t    split_parts_found = 0;  // shards present in repo (>0 when split)
+    uint32_t    split_parts_total = 0;  // expected shard count (>1 when split; 0 when unsplit)
     std::string plan;            // the planner's line, once its header was read
     int         fits  = -1;      // 1 fits, 0 too big, -1 not planned yet, -2 could not tell
     bool        checking = false;  // its header is being read

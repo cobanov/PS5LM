@@ -96,6 +96,7 @@ int main() {
     assert(parsed[0].total_bytes == 8ull * gib);
     assert(parsed[0].fits == -1);
     assert(parsed[0].shards.size() == 3);
+    assert(parsed[0].split_parts_found == 3 && parsed[0].split_parts_total == 3);
     assert(parsed[0].shards[0].path == "Q4_K_M/Split-Q4_K_M-00001-of-00003.gguf" &&
            parsed[0].shards[0].name == "Split-Q4_K_M-00001-of-00003.gguf" &&
            parsed[0].shards[0].sha == "a" && parsed[0].shards[0].bytes == 2ull * gib);
@@ -134,6 +135,26 @@ int main() {
     assert(split_jobs[2].file == "Q4_K_M/Split-Q4_K_M-00003-of-00003.gguf" && split_jobs[2].bytes == 2ull * gib);
     const auto single_jobs = ps5lm::Market::jobs_for("test/split-moe", parsed[1], tmpdir);
     assert(single_jobs.size() == 1 && single_jobs[0].file == "Big-MoE-Q4_K_M.gguf" && single_jobs[0].bytes == 20ull * gib);
+
+    // Incomplete remote split set (missing middle shard 00002-of-00003, with duplicate 00001 and stray 00002-of-00004):
+    // must be marked fits == 0 with an incomplete split message, and jobs_for() must refuse to download it.
+    const std::string inc_tree = std::string(R"([
+        {"path":"Q4/Part-00001-of-00003.gguf","size":100,"lfs":{"oid":"p1","size":)") +
+                                 std::to_string(2ull * gib) + R"(}},
+        {"path":"q4/part-00001-OF-00003.GGUF","size":100,"lfs":{"oid":"p1dup","size":)" +
+                                 std::to_string(9ull * gib) + R"(}},
+        {"path":"Q4/Part-00002-of-00004.gguf","size":100,"lfs":{"oid":"p2stray","size":)" +
+                                 std::to_string(2ull * gib) + R"(}},
+        {"path":"Q4/Part-00003-of-00003.gguf","size":100,"lfs":{"oid":"p3","size":)" +
+                                 std::to_string(3ull * gib) + R"(}}
+    ])";
+    const auto inc_parsed = ps5lm::Market::parse_tree(inc_tree);
+    assert(inc_parsed.size() == 1);
+    assert(inc_parsed[0].split_parts_found == 2 && inc_parsed[0].split_parts_total == 3);
+    assert(inc_parsed[0].total_bytes == 5ull * gib);
+    assert(inc_parsed[0].fits == 0);
+    assert(inc_parsed[0].plan == "incomplete split model (2 of 3 shards)");
+    assert(ps5lm::Market::jobs_for("test/incomplete", inc_parsed[0], tmpdir).empty());
 
     // 2. End-to-end search -> open_repo -> plan_file -> replan(settings) with zero network refetch:
     Gguf g;

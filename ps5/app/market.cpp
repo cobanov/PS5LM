@@ -100,7 +100,7 @@ bool split_gguf_shard(const std::string & path, std::string * group_key, uint64_
         return false;
     }
     const size_t dash = low.rfind('-', of - 1);
-    if (dash == std::string::npos || dash + 1 >= of) {
+    if (dash == std::string::npos || dash == 0 || dash + 1 >= of) {
         return false;
     }
     const size_t part_len = of - (dash + 1);
@@ -198,24 +198,26 @@ std::vector<MarketFile> Market::parse_tree(const std::string & json_body) {
     struct GroupData {
         std::string             key;
         uint64_t                total = 0;
+        uint64_t                expected_parts = 0;
         std::vector<ShardEntry> shards;
     };
     std::vector<GroupData>   groups;
     std::vector<std::string> file_groups;
-    auto add_shard = [&](const std::string & key, uint64_t part, const MarketShard & sh) {
+    auto add_shard = [&](const std::string & key, uint64_t part, uint64_t expected_parts, const MarketShard & sh) -> bool {
         for (auto & g : groups) {
             if (g.key == key) {
                 for (const auto & existing : g.shards) {
                     if (existing.part == part) {
-                        return;
+                        return false;
                     }
                 }
                 g.total += sh.bytes;
                 g.shards.push_back({ part, sh });
-                return;
+                return true;
             }
         }
-        groups.push_back({ key, sh.bytes, { { part, sh } } });
+        groups.push_back({ key, sh.bytes, expected_parts, { { part, sh } } });
+        return true;
     };
     auto find_group = [&](const std::string & key) -> GroupData * {
         for (auto & g : groups) {
@@ -253,12 +255,12 @@ std::vector<MarketFile> Market::parse_tree(const std::string & json_body) {
         std::string group_key;
         uint64_t    part_num  = 0;
         uint64_t    total_num = 0;
-        const bool  is_split  = split_gguf_shard(path, &group_key, &part_num, &total_num);
+        const bool  is_split  = split_gguf_shard(path, &group_key, &part_num, &total_num) && total_num > 1;
         if (is_split) {
             const size_t      slash = path.find_last_of('/');
             const std::string base  = slash == std::string::npos ? path : path.substr(slash + 1);
-            add_shard(group_key, part_num, { path, base, sha, sz });
-            if (part_num != 1) {
+            const bool        added = add_shard(group_key, part_num, total_num, { path, base, sha, sz });
+            if (!added || part_num != 1) {
                 continue;
             }
         }
@@ -285,6 +287,13 @@ std::vector<MarketFile> Market::parse_tree(const std::string & json_body) {
                 if (g->total > files[i].bytes) {
                     files[i].total_bytes = g->total;
                 }
+                files[i].split_parts_found = (uint32_t) g->shards.size();
+                files[i].split_parts_total = (uint32_t) g->expected_parts;
+                if (g->expected_parts > 1 && g->shards.size() < g->expected_parts) {
+                    files[i].fits = 0;
+                    files[i].plan = "incomplete split model (" + std::to_string(g->shards.size()) + " of " +
+                                    std::to_string(g->expected_parts) + " shards)";
+                }
             }
         }
     }
@@ -293,6 +302,9 @@ std::vector<MarketFile> Market::parse_tree(const std::string & json_body) {
 
 std::vector<MarketJob> Market::jobs_for(const std::string & repo, const MarketFile & f, const std::string & dir) {
     std::vector<MarketJob> out;
+    if (f.split_parts_total > 0 && f.split_parts_found < f.split_parts_total) {
+        return out;
+    }
     if (!f.shards.empty()) {
         out.reserve(f.shards.size());
         for (const auto & sh : f.shards) {
@@ -479,6 +491,9 @@ bool Market::job(int repo, int file, const std::string & dir, MarketJob * out) {
         return false;
     }
     const MarketFile & f = view_.repos[(size_t) repo].files[(size_t) file];
+    if (f.split_parts_total > 0 && f.split_parts_found < f.split_parts_total) {
+        return false;
+    }
     *out = { view_.repos[(size_t) repo].id, f.name, f.sha256, dir, f.bytes, {}, {} };
     return true;
 }

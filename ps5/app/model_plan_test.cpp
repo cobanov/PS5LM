@@ -101,6 +101,44 @@ int main(int argc, char ** argv) {
     const ps5lm::Plan cp = ps5lm::plan_model(c, budget);
     assert(cp.fits && cp.ctx > 4096 && has_args(cp, "-ub", "512") && has_args(cp, "-b", "512"));
 
+    // Reconciled with #137: a quantized cache ("q8_0", "q8_0/q4_0", "q4_0")
+    // takes flash attention's dense f16 copy of one layer: 4 heads x
+    // (256 + 256) x 64k x 2 bytes = 256 MiB. An f16 cache's strided rows are
+    // copied the same way from -ub 256 and read in place below it; a ubatch
+    // under 64 is never copied.
+    const double gib = 1073741824.0;
+    assert(ps5lm::fa_scratch_bytes(c, "q8_0", 65536, 64) == 256ull << 20);
+    assert(ps5lm::fa_scratch_bytes(c, "q8_0/q4_0", 65536, 64) == 256ull << 20);
+    assert(ps5lm::fa_scratch_bytes(c, "q4_0", 65536, 64) == 256ull << 20);
+    assert(ps5lm::fa_scratch_bytes(c, "f16", 65536, 256) == 256ull << 20);
+    assert(ps5lm::fa_scratch_bytes(c, "f16", 65536, 128) == 0);
+    assert(ps5lm::fa_scratch_bytes(c, "q8_0", 65536, 32) == 0);
+    assert(ps5lm::fa_scratch_bytes(c, "q8_0/q4_0", 65536, 32) == 0);
+    assert(cp.kv_type != "f16" && cp.scratch_bytes == ps5lm::fa_scratch_bytes(c, cp.kv_type, cp.ctx, cp.ubatch));
+    // The plan counts it: at -ub 64, a budget 1 MiB short of the plan no longer
+    // holds that cache at that context, though it would without the scratch.
+    const ps5lm::Plan c64 = ps5lm::plan_model(c, budget, 65536, nullptr, ps5lm::kPromptUbatch);
+    const ps5lm::Plan short_by_1mib = ps5lm::plan_model(c, c64.total_gib - 1.0 / 1024, 65536, nullptr, ps5lm::kPromptUbatch);
+    assert(c64.scratch_bytes > 0 && c64.total_gib - c64.scratch_bytes / gib < c64.total_gib - 1.0 / 1024);
+    assert(!(short_by_1mib.ctx == c64.ctx && short_by_1mib.kv_type == c64.kv_type));
+    // So does the -ub step-up: the -ub 512 plan's total holds the scratch, and
+    // 1 MiB short of it auto keeps the context and cache with a smaller ubatch.
+    const double parts = cp.weights_gib + cp.kv_gib + cp.state_gib + cp.reserve_gib;
+    assert(c.bias_bytes == 0 && std::fabs(cp.total_gib - (parts + cp.scratch_bytes / gib)) < 1e-9);
+    const ps5lm::Plan step_short = ps5lm::plan_model(c, cp.total_gib - 1.0 / 1024);
+    assert(step_short.ctx == cp.ctx && step_short.kv_type == cp.kv_type && step_short.ubatch < cp.ubatch);
+    // An f16 plan stepped up to -ub 256 or more counts it too; at -ub 64 it is 0.
+    const ps5lm::Plan f16p = ps5lm::plan_model(c, budget, 65536, "f16");
+    assert(f16p.fits && f16p.kv_type == "f16" && f16p.ubatch >= 256);
+    assert(f16p.scratch_bytes > 0 && f16p.scratch_bytes == ps5lm::fa_scratch_bytes(c, "f16", f16p.ctx, f16p.ubatch));
+    const ps5lm::Plan f16_64 = ps5lm::plan_model(c, budget, 65536, "f16", ps5lm::kPromptUbatch);
+    assert(f16_64.fits && f16_64.kv_type == "f16" && f16_64.scratch_bytes == 0);
+    // Asymmetric q8_0/q4_0 plans also count the full f16 K+V scratch in total_gib.
+    const ps5lm::Plan casym = ps5lm::plan_model(c, budget, 65536, "q8_0/q4_0", ps5lm::kPromptUbatch);
+    assert(casym.fits && casym.kv_type == "q8_0/q4_0" && casym.scratch_bytes == (256ull << 20));
+    assert(std::fabs(casym.total_gib - (casym.weights_gib + casym.kv_gib + casym.scratch_bytes / gib +
+                                        casym.state_gib + casym.reserve_gib)) < 1e-9);
+
     // Inkling 2 Mini (inkling2_loop): layers 6 to 17 run three times, each pass
     // with its own cache slot, so 48 slots: the full-attention layers 5 and 23
     // once, 11 and 17 three times (8), and 40 window layers.
@@ -336,6 +374,7 @@ int main(int argc, char ** argv) {
             return a.fits == b.fits && a.ctx == b.ctx && a.ubatch == b.ubatch && a.kv_type == b.kv_type &&
                    std::fabs(a.weights_gib - b.weights_gib) < 1e-9 &&
                    std::fabs(a.kv_gib - b.kv_gib) < 1e-9 &&
+                   a.scratch_bytes == b.scratch_bytes &&
                    std::fabs(a.state_gib - b.state_gib) < 1e-9 &&
                    std::fabs(a.reserve_gib - b.reserve_gib) < 1e-9 &&
                    std::fabs(a.total_gib - b.total_gib) < 1e-9 &&
@@ -364,11 +403,14 @@ int main(int argc, char ** argv) {
         hyb.state_bytes = 160ull << 20;
         const ps5lm::Plan hyb_norm = ps5lm::plan_model(hyb, budget, 65536, nullptr, ps5lm::kPromptUbatch, "off");
         assert(std::fabs(hyb_norm.reserve_gib - (0.75 + hyb_norm.state_gib)) < 1e-6);
-        assert(std::fabs(hyb_norm.total_gib - (hyb_norm.weights_gib + hyb_norm.kv_gib + 2.0 * hyb_norm.state_gib + 0.75)) < 1e-6);
+        assert(hyb_norm.scratch_bytes == (256ull << 20));
+        assert(std::fabs(hyb_norm.total_gib - (hyb_norm.weights_gib + hyb_norm.kv_gib +
+                                               hyb_norm.scratch_bytes / gib + 2.0 * hyb_norm.state_gib + 0.75)) < 1e-6);
 
-        // Tight 18B MoE (10.59 GiB weights + 160 MiB state):
-        // - @ 11.74 GiB: "off" gets 8k q8_0 (-b 256 -ub 64 -ctxcp 1); "auto" unlocks 16k q8_0 (-b 128 -ub 32 -ctxcp 1 --cache-disk).
-        // - @ 11.80 GiB: "off" already fits 16k q8_0 at -ub 64, so "auto" keeps -ub 64 -ctxcp 1 without downgrading ubatch.
+        // Tight 18B MoE (10.59 GiB weights + 160 MiB state; FA scratch adds 12 MiB at 12k, 16 MiB at 16k for -ub >= 64, 0 at -ub 32):
+        // - @ 11.75 GiB: "off" gets 12k q8_0 (-ub 64); "auto" unlocks 16k q8_0 (-ub 32, scratch == 0, --cache-disk).
+        // - @ 11.78 GiB: "off" already fits 16k q8_0 at -ub 64, so "auto" keeps -ub 64 without downgrading ubatch.
+        // - @ 11.82 GiB: #132 adaptive -ub steps 16k q8_0 up to -ub 128.
         Gguf moe;
         moe.kv("general.architecture", "qwen35moe").kv("general.name", "Qwen3.5 18B A3B")
             .kv("qwen35moe.block_count", 48u).kv("qwen35moe.attention.head_count", 16u)
@@ -378,66 +420,68 @@ int main(int argc, char ** argv) {
             .kv("qwen35moe.expert_count", 64u);
         ps5lm::ModelInfo moe18 = ps5lm::read_model_header("qwen3.5-18b-a3b-Q4_K_M.gguf", moe.bytes(), 11375418272ull);
         moe18.state_bytes = 160ull << 20;
-        const ps5lm::Plan p18_def = ps5lm::plan_model(moe18, 11.74, 65536, "q8_0");
-        const ps5lm::Plan p18_off = ps5lm::plan_model(moe18, 11.74, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "off");
+        const ps5lm::Plan p18_def = ps5lm::plan_model(moe18, 11.75, 65536, "q8_0");
+        const ps5lm::Plan p18_off = ps5lm::plan_model(moe18, 11.75, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "off");
         assert(equal_plans(p18_def, p18_off));
-        assert(p18_off.fits && p18_off.ctx == 12288 && has_args(p18_off, "-b", "256") && has_args(p18_off, "-ub", "64") &&
+        assert(p18_off.fits && p18_off.ctx == 12288 && p18_off.scratch_bytes == (12ull << 20) &&
+               has_args(p18_off, "-b", "256") && has_args(p18_off, "-ub", "64") &&
                has_args(p18_off, "-ctxcp", "1") && has_args(p18_off, "-cram", "0") &&
                std::fabs(p18_off.reserve_gib - (0.75 + p18_off.state_gib)) < 1e-6 &&
                no_arg(p18_off, "--cache-disk"));
-        const ps5lm::Plan p18_auto = ps5lm::plan_model(moe18, 11.74, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "auto", 8192);
-        assert(p18_auto.fits && p18_auto.ctx == 16384 && p18_auto.kv_type == "q8_0" &&
+        const ps5lm::Plan p18_auto = ps5lm::plan_model(moe18, 11.75, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "auto", 8192);
+        assert(p18_auto.fits && p18_auto.ctx == 16384 && p18_auto.kv_type == "q8_0" && p18_auto.scratch_bytes == 0 &&
                has_args(p18_auto, "-ctxcp", "1") && !has_args(p18_auto, "-ctxcp", "0") && !has_args(p18_auto, "-ctxcp", "4") &&
                has_args(p18_auto, "-ub", "32") && has_args(p18_auto, "-b", "256") && has_args(p18_auto, "-cram", "0") &&
                p18_auto.why.find("ub 32") != std::string::npos &&
                has_args(p18_auto, "--cache-disk", "/data/PS5LM/cache/prompts"));
-        // At 11.77 GiB, 16k q8_0 fits at -ub 64 (not -ub 128), so "auto" keeps -ub 64 without downgrading to -ub 32.
-        const ps5lm::Plan p18_keep_ub64 = ps5lm::plan_model(moe18, 11.77, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "auto", 8192);
+        // At 11.78 GiB, 16k q8_0 (+16 MiB scratch) fits at -ub 64 (not -ub 128), so "auto" keeps -ub 64 without downgrading to -ub 32.
+        const ps5lm::Plan p18_keep_ub64 = ps5lm::plan_model(moe18, 11.78, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "auto", 8192);
         assert(p18_keep_ub64.fits && p18_keep_ub64.ctx == 16384 && p18_keep_ub64.kv_type == "q8_0" &&
+               p18_keep_ub64.scratch_bytes == (16ull << 20) &&
                has_args(p18_keep_ub64, "-ub", "64") && has_args(p18_keep_ub64, "-b", "256") &&
                has_args(p18_keep_ub64, "-ctxcp", "1") && has_args(p18_keep_ub64, "--cache-disk", "/data/PS5LM/cache/prompts"));
-        // At 11.80 GiB with 65536 cap, 16k already fits at -ub 64 (>= 16384), so tight compaction refuses to drop to -ub 32
+        // At 11.82 GiB with 65536 cap, 16k already fits at -ub 64 (>= 16384), so tight compaction refuses to drop to -ub 32
         // (which would disable RADV use_dequant_kv); instead #132 adaptive -ub steps up to 128.
-        const ps5lm::Plan p18_keep16 = ps5lm::plan_model(moe18, 11.80, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "auto", 8192);
+        const ps5lm::Plan p18_keep16 = ps5lm::plan_model(moe18, 11.82, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "auto", 8192);
         assert(p18_keep16.fits && p18_keep16.ctx == 16384 && p18_keep16.kv_type == "q8_0" &&
                has_args(p18_keep16, "-ub", "128") && has_args(p18_keep16, "-b", "256") &&
                has_args(p18_keep16, "--cache-disk", "/data/PS5LM/cache/prompts"));
-        // Capped at 16384 on 11.80 GiB (and at 65536 cap on 11.85 GiB for 24k), #132 adaptive -ub steps up to 128.
-        const ps5lm::Plan p18_auto_ub128 = ps5lm::plan_model(moe18, 11.80, 16384, "q8_0", ps5lm::kPromptUbatchAuto, "auto", 8192);
+        // Capped at 16384 on 11.82 GiB, #132 adaptive -ub steps up to 128.
+        const ps5lm::Plan p18_auto_ub128 = ps5lm::plan_model(moe18, 11.82, 16384, "q8_0", ps5lm::kPromptUbatchAuto, "auto", 8192);
         assert(p18_auto_ub128.fits && p18_auto_ub128.ctx == 16384 && p18_auto_ub128.kv_type == "q8_0" &&
                has_args(p18_auto_ub128, "-ub", "128") && has_args(p18_auto_ub128, "-b", "256") &&
                has_args(p18_auto_ub128, "-ctxcp", "1") && has_args(p18_auto_ub128, "--cache-disk", "/data/PS5LM/cache/prompts"));
-        const ps5lm::Plan p18_fixed_ub64 = ps5lm::plan_model(moe18, 11.80, 16384, "q8_0", ps5lm::kPromptUbatch, "auto", 8192);
+        const ps5lm::Plan p18_fixed_ub64 = ps5lm::plan_model(moe18, 11.82, 16384, "q8_0", ps5lm::kPromptUbatch, "auto", 8192);
         assert(p18_fixed_ub64.fits && p18_fixed_ub64.ctx == 16384 && p18_fixed_ub64.kv_type == "q8_0" &&
                has_args(p18_fixed_ub64, "-ub", "64") && has_args(p18_fixed_ub64, "-b", "256") &&
                has_args(p18_fixed_ub64, "-ctxcp", "1") && has_args(p18_fixed_ub64, "--cache-disk", "/data/PS5LM/cache/prompts"));
 
-        // Tight 27B hybrid (IQ2_M, 9.54 GiB + 160 MiB state):
-        // - "off" drops cleanly to 24k intermediate step at 11.66 GiB (-b 512 -ub 512 -ctxcp 1)
-        // - "auto" + q8_0 @ 11.66 GiB keeps 24k q8_0 -ub 512 instead of dropping to 32k -ub 32
+        // Tight 27B hybrid (IQ2_M, 9.54 GiB + 160 MiB state; FA scratch adds 96 MiB at 24k, 128 MiB at 32k, 256 MiB at 64k):
+        // - "off" drops cleanly to 24k intermediate step at 11.76 GiB (-b 512 -ub 512 -ctxcp 1)
+        // - "auto" + q8_0 @ 11.76 GiB keeps 24k q8_0 -ub 512 instead of dropping to 32k -ub 32
         // - "on" + q8_0 @ 11.30 GiB honors explicit q8_0 once >= 8k fits (#102-D fix)
         ps5lm::ModelInfo iq2_27b;
         iq2_27b.ok = true; iq2_27b.file_bytes = 10243816864ull; iq2_27b.n_layer = 64; iq2_27b.full_attn_every = 4;
         iq2_27b.n_head_kv = 4; iq2_27b.key_length = iq2_27b.value_length = 256; iq2_27b.state_bytes = 160ull << 20;
 
-        const ps5lm::Plan p27_def = ps5lm::plan_model(iq2_27b, 11.74, 65536, "q8_0");
-        const ps5lm::Plan p27_off = ps5lm::plan_model(iq2_27b, 11.74, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "off");
+        const ps5lm::Plan p27_def = ps5lm::plan_model(iq2_27b, 11.87, 65536, "q8_0");
+        const ps5lm::Plan p27_off = ps5lm::plan_model(iq2_27b, 11.87, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "off");
         assert(equal_plans(p27_def, p27_off));
         assert(p27_off.fits && p27_off.ctx == 32768 && p27_off.kv_type == "q8_0" &&
                has_args(p27_off, "-b", "256") && has_args(p27_off, "-ctxcp", "1") &&
                has_args(p27_off, "-ub", "128") && no_arg(p27_off, "--cache-disk"));
-        const ps5lm::Plan p27_off_fixed = ps5lm::plan_model(iq2_27b, 11.74, 65536, "q8_0", ps5lm::kPromptUbatch, "off");
+        const ps5lm::Plan p27_off_fixed = ps5lm::plan_model(iq2_27b, 11.87, 65536, "q8_0", ps5lm::kPromptUbatch, "off");
         assert(p27_off_fixed.fits && p27_off_fixed.ctx == 32768 && p27_off_fixed.kv_type == "q8_0" &&
                has_args(p27_off_fixed, "-b", "256") && has_args(p27_off_fixed, "-ctxcp", "1") &&
                has_args(p27_off_fixed, "-ub", "64") && no_arg(p27_off_fixed, "--cache-disk"));
-        const ps5lm::Plan p27_def_tight = ps5lm::plan_model(iq2_27b, 11.66, 65536, "q8_0");
-        const ps5lm::Plan p27_off_tight = ps5lm::plan_model(iq2_27b, 11.66, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "off");
+        const ps5lm::Plan p27_def_tight = ps5lm::plan_model(iq2_27b, 11.76, 65536, "q8_0");
+        const ps5lm::Plan p27_off_tight = ps5lm::plan_model(iq2_27b, 11.76, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "off");
         assert(equal_plans(p27_def_tight, p27_off_tight));
         assert(p27_off_tight.fits && p27_off_tight.ctx == 24576 && p27_off_tight.kv_type == "q8_0" &&
                has_args(p27_off_tight, "-b", "512") && has_args(p27_off_tight, "-ub", "512") &&
                has_args(p27_off_tight, "-ctxcp", "1") && no_arg(p27_off_tight, "--cache-disk"));
 
-        const ps5lm::Plan p27_q8 = ps5lm::plan_model(iq2_27b, 11.66, 65536, "q8_0", ps5lm::kPromptUbatchAuto,
+        const ps5lm::Plan p27_q8 = ps5lm::plan_model(iq2_27b, 11.76, 65536, "q8_0", ps5lm::kPromptUbatchAuto,
                                                      "auto", 2048, "/data/PS5LM/cache/prompts");
         assert(p27_q8.fits && p27_q8.ctx == 24576 && p27_q8.kv_type == "q8_0" &&
                has_args(p27_q8, "-b", "512") && has_args(p27_q8, "-ctxcp", "1") &&
@@ -457,21 +501,22 @@ int main(int argc, char ** argv) {
                has_args(p27_on_1130_fixed, "-b", "256") && has_args(p27_on_1130_fixed, "-ub", "64") &&
                has_args(p27_on_1130_fixed, "-ctxcp", "1"));
 
-        const ps5lm::Plan p27_auto = ps5lm::plan_model(iq2_27b, 11.74, 65536, "auto", ps5lm::kPromptUbatchAuto,
+        const ps5lm::Plan p27_auto = ps5lm::plan_model(iq2_27b, 12.00, 65536, "auto", ps5lm::kPromptUbatchAuto,
                                                        "auto", 2048, "/data/PS5LM/cache/prompts");
         assert(p27_auto.fits && p27_auto.ctx == 65536 && p27_auto.kv_type == "q4_0" &&
+               p27_auto.scratch_bytes == (256ull << 20) &&
                has_args(p27_auto, "-ctxcp", "1") && !has_args(p27_auto, "-ctxcp", "0") && !has_args(p27_auto, "-ctxcp", "4"));
 
         // Edge cases (#102-A): invalid disk_cache_mode, 0 MiB, or empty dir -> exact "off" parity.
-        const ps5lm::Plan fb = ps5lm::plan_model(iq2_27b, 11.74, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "bogus", 2048);
+        const ps5lm::Plan fb = ps5lm::plan_model(iq2_27b, 11.87, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "bogus", 2048);
         assert(equal_plans(fb, p27_off));
         assert(no_arg(fb, "--cache-disk") && has_args(fb, "-b", "256") && has_args(fb, "-ctxcp", "1"));
-        const ps5lm::Plan zero_mib = ps5lm::plan_model(iq2_27b, 11.66, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "on", 0);
+        const ps5lm::Plan zero_mib = ps5lm::plan_model(iq2_27b, 11.76, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "on", 0);
         assert(equal_plans(zero_mib, p27_off_tight));
         assert(no_arg(zero_mib, "--cache-disk"));
-        const ps5lm::Plan empty_dir = ps5lm::plan_model(iq2_27b, 11.66, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "on", 2048, "");
+        const ps5lm::Plan empty_dir = ps5lm::plan_model(iq2_27b, 11.76, 65536, "q8_0", ps5lm::kPromptUbatchAuto, "on", 2048, "");
         assert(equal_plans(empty_dir, p27_off_tight));
-        const ps5lm::Plan capped = ps5lm::plan_model(iq2_27b, 11.74, 16384, "auto", ps5lm::kPromptUbatchAuto, "on", 4096);
+        const ps5lm::Plan capped = ps5lm::plan_model(iq2_27b, 11.87, 16384, "auto", ps5lm::kPromptUbatchAuto, "on", 4096);
         assert(capped.fits && capped.ctx == 16384 && has_args(capped, "--cache-disk", "/data/PS5LM/cache/prompts"));
     }
 
@@ -487,7 +532,8 @@ int main(int argc, char ** argv) {
         iq2_27b.ok = true; iq2_27b.file_bytes = 10243816864ull; iq2_27b.n_layer = 64; iq2_27b.full_attn_every = 4;
         iq2_27b.n_head_kv = 4; iq2_27b.key_length = iq2_27b.value_length = 256; iq2_27b.state_bytes = 160ull << 20;
 
-        const ps5lm::Plan lad_q8 = ps5lm::plan_model(iq2_27b, 11.01, 65536, "f16", ps5lm::kPromptUbatchAuto, "auto", 2048);
+        // f16 8k at -ub 64 needs 11.1028 GiB (> 11.06); q8_0 12k (+48 MiB scratch) needs 11.048 GiB (<= 11.06).
+        const ps5lm::Plan lad_q8 = ps5lm::plan_model(iq2_27b, 11.06, 65536, "f16", ps5lm::kPromptUbatchAuto, "auto", 2048);
         assert(lad_q8.fits && lad_q8.kv_type == "q8_0" && lad_q8.ctx == 12288 &&
                has_args(lad_q8, "-ctk", "q8_0") && has_args(lad_q8, "-ctv", "q8_0") &&
                has_args(lad_q8, "-ub", "64") && lad_q8.why.find("adjusted KV") != std::string::npos);
@@ -513,30 +559,44 @@ int main(int argc, char ** argv) {
             .kv("qwen35.attention.key_length", 256u).kv("qwen35.attention.value_length", 256u)
             .kv("qwen35.feed_forward_length", 17408u).kv("qwen35.context_length", 16384u);
         const ps5lm::ModelInfo m14 = ps5lm::read_model_header("qwen14b.gguf", q14_ff.bytes(), (uint64_t) (8.25 * 1073741824.0));
-        const ps5lm::Plan hr_174 = ps5lm::plan_model(m14, 9.53125 + 1.74, 16384, "q8_0", ps5lm::kPromptUbatchAuto, "on", 4096);
-        const ps5lm::Plan hr_176 = ps5lm::plan_model(m14, 9.53125 + 1.76, 16384, "q8_0", ps5lm::kPromptUbatchAuto, "on", 4096);
+        // Base at 16k q8_0 -ub 64 includes 64 MiB FA scratch: 9.53125 + 0.0625 = 9.59375 GiB.
+        const double m14_base = ps5lm::plan_model(m14, 20.0, 16384, "q8_0", ps5lm::kPromptUbatch, "off").total_gib;
+        assert(std::fabs(m14_base - (9.53125 + 64.0 / 1024.0)) < 1e-6);
+        const ps5lm::Plan hr_174 = ps5lm::plan_model(m14, m14_base + 1.74, 16384, "q8_0", ps5lm::kPromptUbatchAuto, "on", 4096);
+        const ps5lm::Plan hr_176 = ps5lm::plan_model(m14, m14_base + 1.76, 16384, "q8_0", ps5lm::kPromptUbatchAuto, "on", 4096);
         assert(hr_174.fits && hr_174.ctx == 16384 && hr_174.ubatch == 512 && has_args(hr_174, "-cram", "0"));
         assert(hr_176.fits && hr_176.ctx == 16384 && hr_176.ubatch == 512 && has_args(hr_176, "-cram", "0"));
         assert(hr_176.ubatch >= hr_174.ubatch);
+        // #136 Tier-1 -cram headroom deducts FA scratch: 1.74 GiB post--ub headroom stays -cram 0, 1.76 GiB gets -cram 256.
+        const double m14_ub512 = ps5lm::plan_model(m14, 20.0, 16384, "q8_0", 512, "off").total_gib;
+        const ps5lm::Plan hr_post_174 = ps5lm::plan_model(m14, m14_ub512 + 1.74, 16384, "q8_0", ps5lm::kPromptUbatchAuto, "on", 4096);
+        const ps5lm::Plan hr_post_176 = ps5lm::plan_model(m14, m14_ub512 + 1.76, 16384, "q8_0", ps5lm::kPromptUbatchAuto, "on", 4096);
+        assert(hr_post_174.ubatch == 512 && has_args(hr_post_174, "-cram", "0"));
+        assert(hr_post_176.ubatch == 512 && has_args(hr_post_176, "-cram", "256"));
 
         // 2b. Auto KV prefers a KV type that keeps -ub >= 256 before accepting a heavier KV type forcing -ub < 256:
-        // Qwen3.8-27B-UD-Q2_K_XL (8.69 GiB weights, 160 MiB state, ff=17408) at 11.38 GiB:
-        // q8_0/q4_0 only fits at -ub 64 (23 MiB margin), while q4_0 fits -ub 512 (~247 MiB margin).
+        // Qwen3.8-27B-UD-Q2_K_XL (8.69 GiB weights, 150 MiB state, ff=17408) at real Fat console budget 11.38 GiB:
+        // with #137's 256 MiB FA scratch counted, 64k q4_0 safely fits -ub 256 (~157 MiB margin; -ub 512 would overshoot by ~4.5 MiB).
         ps5lm::ModelInfo q27_xl = m14;
         q27_xl.file_bytes       = (uint64_t) (8.69 * 1073741824.0);
         q27_xl.n_ctx_train      = 262144;
         q27_xl.state_bytes      = 157500000ull;  // ~150 MiB GDN state
         for (const char * dm : { "off", "auto", "on" }) {
             const ps5lm::Plan p27_xl = ps5lm::plan_model(q27_xl, 11.38, 65536, "auto", ps5lm::kPromptUbatchAuto, dm, 4096);
-            assert(p27_xl.fits && p27_xl.ctx == 65536 && p27_xl.kv_type == "q4_0" && p27_xl.ubatch == 512 &&
-                   (11.38 - p27_xl.total_gib) > 0.20);
+            assert(p27_xl.fits && p27_xl.ctx == 65536 && p27_xl.kv_type == "q4_0" && p27_xl.ubatch == 256 &&
+                   p27_xl.scratch_bytes == (256ull << 20) && (11.38 - p27_xl.total_gib) > 0.15);
         }
-        // With ample headroom (e.g. heavier 9.45 GiB 27B on PS5 Pro 12.57 GiB, or 14B 8.37 GiB at 11.38 GiB),
-        // auto still picks q8_0/q4_0 when -ub >= 256 fits:
+        // At 11.65 GiB, q8_0/q4_0 (+256 MiB scratch) only fits at -ub 64 (42 MiB margin), while q4_0 fits -ub 512:
+        // auto prefers q4_0 -ub 512 over q8_0/q4_0 -ub 64.
+        const ps5lm::Plan p27_pref = ps5lm::plan_model(q27_xl, 11.65, 65536, "auto", ps5lm::kPromptUbatchAuto, "off");
+        assert(p27_pref.fits && p27_pref.ctx == 65536 && p27_pref.kv_type == "q4_0" && p27_pref.ubatch == 512);
+        // With ample headroom (e.g. heavier 9.45 GiB 27B on PS5 Pro 12.57 GiB, or 14B 8.37 GiB at 11.45 GiB),
+        // auto still picks q8_0/q4_0 when -ub >= 256 fits (including FA scratch):
         ps5lm::ModelInfo q27_pro = q27_xl;
         q27_pro.file_bytes       = (uint64_t) (9.45 * 1073741824.0);
         const ps5lm::Plan p27_pro = ps5lm::plan_model(q27_pro, 12.57, 65536, "auto", ps5lm::kPromptUbatchAuto, "on", 4096);
-        assert(p27_pro.fits && p27_pro.ctx == 65536 && p27_pro.kv_type == "q8_0/q4_0" && p27_pro.ubatch >= 256);
+        assert(p27_pro.fits && p27_pro.ctx == 65536 && p27_pro.kv_type == "q8_0/q4_0" && p27_pro.ubatch >= 256 &&
+               p27_pro.scratch_bytes == (256ull << 20));
 
         Gguf q14_dense;
         q14_dense.kv("general.architecture", "qwen3").kv("qwen3.block_count", 40u)
@@ -546,8 +606,12 @@ int main(int argc, char ** argv) {
             .kv("qwen3.context_length", 40960u);
         const ps5lm::ModelInfo mq14 = ps5lm::read_model_header("Qwen3-14B-Q4_K_M.gguf", q14_dense.bytes(),
                                                                (uint64_t) (8.37 * 1073741824.0));
-        const ps5lm::Plan pq14 = ps5lm::plan_model(mq14, 11.38, 65536, "auto", ps5lm::kPromptUbatchAuto, "on", 4096);
-        assert(pq14.fits && pq14.ctx == 32768 && pq14.kv_type == "q8_0/q4_0" && pq14.ubatch >= 256);
+        // With 128 MiB FA scratch at 32k, 32k q8_0/q4_0 -ub 256 needs 11.395 GiB (fits at 11.45 GiB; at 11.38 GiB prefers q4_0 -ub 512).
+        const ps5lm::Plan pq14_1138 = ps5lm::plan_model(mq14, 11.38, 65536, "auto", ps5lm::kPromptUbatchAuto, "on", 4096);
+        assert(pq14_1138.fits && pq14_1138.ctx == 32768 && pq14_1138.kv_type == "q4_0" && pq14_1138.ubatch == 512);
+        const ps5lm::Plan pq14 = ps5lm::plan_model(mq14, 11.45, 65536, "auto", ps5lm::kPromptUbatchAuto, "on", 4096);
+        assert(pq14.fits && pq14.ctx == 32768 && pq14.kv_type == "q8_0/q4_0" && pq14.ubatch >= 256 &&
+               pq14.scratch_bytes == (128ull << 20));
 
         // If NO KV type fits with -ub 256 at a ctx tier, auto still keeps that ctx tier at -ub 64 (never drops ctx):
         const double q27_64k_q4_ub64 = ps5lm::plan_model(q27_xl, 11.38, 65536, "q4_0", ps5lm::kPromptUbatch, "off").total_gib;
@@ -578,12 +642,15 @@ int main(int argc, char ** argv) {
         const double kv4  = ps5lm::kv_bytes_per_token(dense, "q4_0") / (1024.0 * 1024.0 * 1024.0);
         const double kva  = ps5lm::kv_bytes_per_token(dense, "q8_0/q4_0") / (1024.0 * 1024.0 * 1024.0);
         assert(kva > kv4 && kva < kv8);
-        assert(ps5lm::plan_model(dense, 5.75 + kv8 * 12288.0 + 0.001, 16384, "q8_0", ps5lm::kPromptUbatch, "off").ctx == 12288);
-        assert(ps5lm::plan_model(dense, 5.75 + kv8 * 24576.0 + 0.001, 32768, "q8_0", ps5lm::kPromptUbatch, "off").ctx == 24576);
-        assert(ps5lm::plan_model(dense, 5.75 + kv8 * 49152.0 + 0.001, 65536, "q8_0", ps5lm::kPromptUbatch, "off").ctx == 49152);
-        assert(ps5lm::plan_model(dense, 5.75 + kv8 * 98304.0 + 0.001, 131072, "q8_0", ps5lm::kPromptUbatch, "off").ctx == 98304);
-        // Auto picks q8_0/q4_0 when q8_0 overflows budget at 32k but q8_0/q4_0 fits:
-        const ps5lm::Plan p_asym = ps5lm::plan_model(dense, 5.75 + kva * 32768.0 + 0.005, 32768, "auto", ps5lm::kPromptUbatch, "off");
+        const auto d_scr = [&](uint32_t ctx, const char * t) {
+            return ps5lm::fa_scratch_bytes(dense, t, ctx, ps5lm::kPromptUbatch) / gib;
+        };
+        assert(ps5lm::plan_model(dense, 5.75 + kv8 * 12288.0 + d_scr(12288, "q8_0") + 0.001, 16384, "q8_0", ps5lm::kPromptUbatch, "off").ctx == 12288);
+        assert(ps5lm::plan_model(dense, 5.75 + kv8 * 24576.0 + d_scr(24576, "q8_0") + 0.001, 32768, "q8_0", ps5lm::kPromptUbatch, "off").ctx == 24576);
+        assert(ps5lm::plan_model(dense, 5.75 + kv8 * 49152.0 + d_scr(49152, "q8_0") + 0.001, 65536, "q8_0", ps5lm::kPromptUbatch, "off").ctx == 49152);
+        assert(ps5lm::plan_model(dense, 5.75 + kv8 * 98304.0 + d_scr(98304, "q8_0") + 0.001, 131072, "q8_0", ps5lm::kPromptUbatch, "off").ctx == 98304);
+        // Auto picks q8_0/q4_0 when q8_0 overflows budget at 32k but q8_0/q4_0 (+FA scratch) fits:
+        const ps5lm::Plan p_asym = ps5lm::plan_model(dense, 5.75 + kva * 32768.0 + d_scr(32768, "q8_0/q4_0") + 0.005, 32768, "auto", ps5lm::kPromptUbatch, "off");
         assert(p_asym.fits && p_asym.ctx == 32768 && p_asym.kv_type == "q8_0/q4_0" &&
                p_asym.kv_type_k == "q8_0" && p_asym.kv_type_v == "q4_0" &&
                has_args(p_asym, "-ctk", "q8_0") && has_args(p_asym, "-ctv", "q4_0") &&
@@ -669,6 +736,7 @@ int main(int argc, char ** argv) {
         assert(!ps5lm::kv_type_supported(mmb, "q8_0/q4_0"));
         const ps5lm::Plan pmb = ps5lm::plan_model(mmb, 11.38, 131072, "auto");
         assert(pmb.fits && pmb.ctx == 131072 && pmb.kv_type == "f16");
+        assert(ps5lm::fa_scratch_bytes(mmb, "q8_0", 131072, 64) == 0 && pmb.scratch_bytes == 0);
 
         Gguf rwkv;
         rwkv.kv("general.architecture", "rwkv7").kv("rwkv7.block_count", 32u)
@@ -699,6 +767,8 @@ int main(int argc, char ** argv) {
         const ps5lm::ModelInfo mg4 = ps5lm::read_model_header("gemma4.gguf", gemma4.bytes(), 5ull << 30);
         assert(mg4.ok && mg4.n_kv_layers() == 30 && mg4.n_swa_layers == 25 &&
                mg4.full_kv_k_elems == 5.0 * 8.0 * 512.0 && mg4.swa_kv_k_elems == 25.0 * 8.0 * 256.0);
+        // Gemma 4 distinct full (512/512) vs SWA (256/256) layer dims: FA scratch sizes from full layer.
+        assert(ps5lm::fa_scratch_bytes(mg4, "q8_0", 16384, 64) == 8ull * (512ull + 512ull) * 16384ull * 2ull);
 
         Gguf lfm2;
         lfm2.kv("general.architecture", "lfm2").kv("lfm2.block_count", 16u)
@@ -709,6 +779,22 @@ int main(int argc, char ** argv) {
         const ps5lm::ModelInfo mlfm = ps5lm::read_model_header("lfm2.gguf", lfm2.bytes(), 1ull << 30);
         assert(mlfm.ok && mlfm.n_kv_layers() == 5 && mlfm.n_swa_layers == 5 &&
                mlfm.state_bytes == 11ull * 2048ull * 2ull * 4ull);
+        // SWA-only model (LFM2): FA scratch uses swa_tokens_for(ctx, ub), not full ctx.
+        const ps5lm::Plan plfm = ps5lm::plan_model(mlfm, 11.38, 65536, "q8_0", ps5lm::kPromptUbatch);
+        assert(plfm.fits && plfm.ctx == 65536);
+        const uint32_t lfm_swa_toks = (1024u + 64u + 255u) / 256u * 256u;  // 1280
+        assert(plfm.scratch_bytes == ps5lm::fa_scratch_bytes(mlfm, "q8_0", lfm_swa_toks, 64));
+        assert(plfm.scratch_bytes == 8ull * (64ull + 64ull) * lfm_swa_toks * 2ull);
+        // SWA-only model with distinct SWA head dims (256 vs full 512) uses SWA layer dims for scratch.
+        Gguf swa_only_dim;
+        swa_only_dim.kv("general.architecture", "lfm2").kv("lfm2.block_count", 4u)
+            .kv("lfm2.attention.head_count", 16u).kv("lfm2.attention.head_count_kv", 4u)
+            .kv("lfm2.embedding_length", 2048u).kv("lfm2.attention.key_length", 512u)
+            .kv("lfm2.attention.value_length", 512u).kv("lfm2.attention.key_length_swa", 256u)
+            .kv("lfm2.attention.value_length_swa", 256u).kv("lfm2.attention.sliding_window", 1024u);
+        const ps5lm::ModelInfo mswad = ps5lm::read_model_header("swa-dim.gguf", swa_only_dim.bytes(), 1ull << 30);
+        assert(mswad.ok && mswad.n_kv_layers() == 4 && mswad.n_swa_layers == 4);
+        assert(ps5lm::fa_scratch_bytes(mswad, "q8_0", 1280, 64) == 4ull * (256ull + 256ull) * 1280ull * 2ull);
 
         Gguf q4exp;
         q4exp.kv("general.architecture", "qwen4exp").kv("qwen4exp.block_count", 65u).kv("qwen4exp.nextn_predict_layers", 1u)
@@ -823,7 +909,7 @@ int main(int argc, char ** argv) {
                has_args(vl_tight_auto, "--image-max-tokens", "1280") &&
                vl_tight_auto.why.find("ub 128") != std::string::npos);
 
-        // 9. Local split GGUF sibling shard summing in read_model_info() (case-insensitive -of- & .gguf, of==0 guard):
+        // 9. Local split GGUF sibling shard summing & completeness in read_model_info() / plan_model():
         {
             char dir[] = "/tmp/model_plan_split.XXXXXX";
             assert(mkdtemp(dir));
@@ -852,12 +938,90 @@ int main(int argc, char ** argv) {
             // Shard 2 (-OF-00002.GGUF) is skipped; shard 1 and degenerate -of-00002.gguf are listed cleanly.
             assert(found.size() == 2);
             const ps5lm::ModelInfo ms = ps5lm::read_model_info(s1);
-            assert(ms.ok && ms.file_bytes == hdr.size() + 4096u + 8192u);
+            assert(ms.ok && ms.file_bytes == hdr.size() + 4096u + 8192u &&
+                   ms.split_parts_found == 2 && ms.split_parts_total == 2 && !ms.is_split_incomplete());
+            assert(ps5lm::plan_model(ms, budget).fits);
             const ps5lm::ModelInfo mb = ps5lm::read_model_info(bad);
-            assert(mb.ok && mb.file_bytes == hdr.size());
-            unlink(s1.c_str());
+            assert(mb.ok && mb.file_bytes == hdr.size() &&
+                   mb.split_parts_found == 0 && mb.split_parts_total == 0 && !mb.is_split_incomplete());
+            assert(ps5lm::plan_model(mb, budget).fits);
+
+            // Missing trailing shard (00001 of 00002 only): detected as incomplete, plan refuses to fit/load.
             unlink(s2.c_str());
+            const ps5lm::ModelInfo ms_trail = ps5lm::read_model_info(s1);
+            assert(ms_trail.ok && ms_trail.file_bytes == hdr.size() + 4096u &&
+                   ms_trail.split_parts_found == 1 && ms_trail.split_parts_total == 2 && ms_trail.is_split_incomplete());
+            const ps5lm::Plan p_trail = ps5lm::plan_model(ms_trail, 20.0);
+            assert(!p_trail.fits && p_trail.args.empty() &&
+                   p_trail.why.find("incomplete split model (1 of 2 shards)") != std::string::npos);
+
+            unlink(s1.c_str());
             unlink(bad.c_str());
+
+            // 9b. Complete 3-shard split model -> split_parts_found == 3, split_parts_total == 3, fits == true.
+            const std::string t1 = at + "/Tri-Model-00001-of-00003.gguf";
+            const std::string t2 = at + "/Tri-Model-00002-of-00003.gguf";
+            const std::string t3 = at + "/Tri-Model-00003-of-00003.gguf";
+            {
+                std::ofstream f(t1, std::ios::binary);
+                f << hdr << std::string(1000, '\0');
+            }
+            {
+                std::ofstream f(t2, std::ios::binary);
+                f << std::string(2000, '\0');
+            }
+            {
+                std::ofstream f(t3, std::ios::binary);
+                f << std::string(3000, '\0');
+            }
+            const ps5lm::ModelInfo mt_full = ps5lm::read_model_info(t1);
+            assert(mt_full.ok && mt_full.file_bytes == hdr.size() + 6000u &&
+                   mt_full.split_parts_found == 3 && mt_full.split_parts_total == 3 && !mt_full.is_split_incomplete());
+            assert(ps5lm::plan_model(mt_full, budget).fits);
+
+            // 9c. Missing middle shard (00001 and 00003 of 00003; 00002 missing) -> incomplete (2 of 3), fits == false.
+            unlink(t2.c_str());
+            const ps5lm::ModelInfo mt_mid = ps5lm::read_model_info(t1);
+            assert(mt_mid.ok && mt_mid.file_bytes == hdr.size() + 1000u + 3000u &&
+                   mt_mid.split_parts_found == 2 && mt_mid.split_parts_total == 3 && mt_mid.is_split_incomplete());
+            const ps5lm::Plan p_mid = ps5lm::plan_model(mt_mid, 20.0);
+            assert(!p_mid.fits && p_mid.args.empty() &&
+                   p_mid.why.find("incomplete split model (2 of 3 shards)") != std::string::npos);
+
+            // 9d. Duplicate case-variant shard, stray mismatched total, other prefix, and 0-byte middle shard
+            // must NEVER make an incomplete 3-shard set look complete or distort shard 1 size.
+            const std::string dup1   = at + "/tri-model-00001-OF-00003.GGUF";
+            const std::string stray4 = at + "/Tri-Model-00002-of-00004.gguf";
+            const std::string other  = at + "/Other-Model-00002-of-00003.gguf";
+            const std::string empty2 = at + "/Tri-Model-00002-of-00003.gguf";
+            {
+                std::ofstream f(dup1, std::ios::binary);
+                f << std::string(99999, '\0');
+            }
+            {
+                std::ofstream f(stray4, std::ios::binary);
+                f << std::string(5000, '\0');
+            }
+            {
+                std::ofstream f(other, std::ios::binary);
+                f << std::string(5000, '\0');
+            }
+            {
+                std::ofstream f(empty2, std::ios::binary);  // 0 bytes
+            }
+            const ps5lm::ModelInfo mt_noise = ps5lm::read_model_info(t1);
+            assert(mt_noise.ok && mt_noise.file_bytes == hdr.size() + 1000u + 3000u &&
+                   mt_noise.split_parts_found == 2 && mt_noise.split_parts_total == 3 && mt_noise.is_split_incomplete());
+            const ps5lm::Plan p_noise = ps5lm::plan_model(mt_noise, 20.0);
+            assert(!p_noise.fits && p_noise.args.empty() &&
+                   p_noise.why.find("2 of 3") != std::string::npos);
+
+            unlink(t1.c_str());
+            unlink(t3.c_str());
+            unlink(dup1.c_str());
+            unlink(stray4.c_str());
+            unlink(other.c_str());
+            unlink(empty2.c_str());
             rmdir(dir);
         }
 

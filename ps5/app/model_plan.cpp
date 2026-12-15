@@ -183,7 +183,7 @@ bool parse_split_gguf_name(const std::string & fname, std::string * prefix_low, 
         return false;
     }
     const size_t dash = low.rfind('-', of - 1);
-    if (dash == std::string::npos || dash + 1 >= of) {
+    if (dash == std::string::npos || dash == 0 || dash + 1 >= of) {
         return false;
     }
     const size_t part_len = of - (dash + 1);
@@ -214,38 +214,48 @@ bool parse_split_gguf_name(const std::string & fname, std::string * prefix_low, 
     return true;
 }
 
-uint64_t sum_split_gguf_bytes(const std::string & path, uint64_t shard_bytes) {
-    const size_t slash = path.find_last_of('/');
+struct SplitGgufInfo {
+    uint64_t total_bytes = 0;
+    uint32_t parts_found = 0;
+    uint32_t parts_total = 0;
+};
+
+SplitGgufInfo sum_split_gguf_bytes(const std::string & path, uint64_t shard_bytes) {
+    const size_t      slash = path.find_last_of('/');
     const std::string dir   = slash == std::string::npos ? std::string(".") : path.substr(0, slash);
     const std::string fname = slash == std::string::npos ? path : path.substr(slash + 1);
     std::string prefix;
     uint64_t    part = 0, total = 0;
     if (!parse_split_gguf_name(fname, &prefix, &part, &total) || total <= 1) {
-        return shard_bytes;
-    }
-    DIR * d = opendir(dir.c_str());
-    if (!d) {
-        return shard_bytes;
+        return { shard_bytes, 0, 0 };
     }
     std::set<uint64_t> seen_parts;
     uint64_t           sum = 0;
+    if (shard_bytes > 0) {
+        seen_parts.insert(part);
+        sum = shard_bytes;
+    }
+    DIR * d = opendir(dir.c_str());
+    if (!d) {
+        return { sum, (uint32_t) seen_parts.size(), (uint32_t) total };
+    }
     while (dirent * e = readdir(d)) {
         std::string eprefix;
         uint64_t    epart = 0, etotal = 0;
         if (!parse_split_gguf_name(e->d_name, &eprefix, &epart, &etotal)) {
             continue;
         }
-        if (eprefix != prefix || etotal != total || seen_parts.count(epart)) {
+        if (eprefix != prefix || etotal != total || epart < 1 || epart > total || seen_parts.count(epart)) {
             continue;
         }
         struct stat st = {};
-        if (stat((dir + "/" + e->d_name).c_str(), &st) == 0 && st.st_size > 0) {
+        if (stat((dir + "/" + e->d_name).c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
             seen_parts.insert(epart);
             sum += (uint64_t) st.st_size;
         }
     }
     closedir(d);
-    return std::max(shard_bytes, sum);
+    return { std::max(shard_bytes, sum), (uint32_t) seen_parts.size(), (uint32_t) total };
 }
 
 ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_bytes);
@@ -636,6 +646,12 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
             if ((layer_k > 0 && layer_k % 32 != 0) || (layer_v > 0 && layer_v % 32 != 0)) {
                 m.has_unaligned_kv_head = true;
             }
+            const uint64_t layer_elems = layer_hkv * (layer_k + layer_v);
+            if (is_swa[il]) {
+                m.max_swa_layer_kv_elems = std::max(m.max_swa_layer_kv_elems, layer_elems);
+            } else {
+                m.max_full_layer_kv_elems = std::max(m.max_full_layer_kv_elems, layer_elems);
+            }
         }
         if (has_own_kv[il] && layer_hkv > 0) {
             if (is_swa[il]) {
@@ -774,7 +790,10 @@ ModelInfo read_model_info(const std::string & path) {
     }
     ModelInfo m = parse_model_info(r, path, 0);
     if (m.ok) {
-        m.file_bytes = sum_split_gguf_bytes(path, m.file_bytes);
+        const SplitGgufInfo split = sum_split_gguf_bytes(path, m.file_bytes);
+        m.file_bytes        = split.total_bytes;
+        m.split_parts_found = split.parts_found;
+        m.split_parts_total = split.parts_total;
     }
     m.mmproj = find_mmproj(path, m.n_embd);
     if (!m.mmproj.empty()) {
@@ -888,6 +907,27 @@ double kv_bytes_per_token(const ModelInfo & m, const std::string & type) {
     return n_full * (double) m.n_head_kv * ((double) m.key_length * bk + (m.has_mla ? 0.0 : (double) m.value_length * bv));
 }
 
+uint64_t fa_scratch_bytes(const ModelInfo & m, const std::string & type, uint32_t tokens, uint32_t ubatch) {
+    // A quantized cache ("q8_0", "q8_0/q4_0", "q4_0") is copied from 64 queries
+    // a batch, an f16 one (its rows strided, as every KV head of a token is kept
+    // together) from 256. Pure-recurrent models have no KV attention layers.
+    if (m.n_kv_layers() == 0 || tokens == 0 || ubatch < (type == "f16" ? 256u : 64u)) {
+        return 0;
+    }
+    uint64_t layer_elems = 0;
+    if (m.n_kv_layers() > m.n_swa_layers) {
+        layer_elems = m.n_swa_layers == 0
+                          ? std::max(m.max_full_layer_kv_elems, m.max_swa_layer_kv_elems)
+                          : m.max_full_layer_kv_elems;
+    } else {
+        layer_elems = m.max_swa_layer_kv_elems;
+    }
+    if (layer_elems == 0) {
+        layer_elems = (uint64_t) m.n_head_kv * ((uint64_t) m.key_length + (uint64_t) m.value_length);
+    }
+    return layer_elems * (uint64_t) tokens * 2ull;
+}
+
 // Sampling as each model's authors recommend it. Settings the planner works
 // out (context, cache type) are not here.
 const std::vector<Preset> & presets() {
@@ -973,6 +1013,16 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
         }
     }
     Plan p;
+    p.weights_gib = (m.file_bytes + m.mmproj_bytes) / kGiB;
+    p.state_gib   = m.state_bytes / kGiB;
+    if (m.is_split_incomplete()) {
+        char why[128];
+        std::snprintf(why, sizeof(why), "incomplete split model (%u of %u shards)",
+                      m.split_parts_found, m.split_parts_total);
+        p.total_gib = p.weights_gib + p.state_gib;
+        p.why       = why;
+        return p;
+    }
     const Preset * preset = find_preset(m);
     if (preset && preset->max_ctx) {
         ctx_cap = std::min(ctx_cap, preset->max_ctx);
@@ -984,8 +1034,6 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     if (m.n_ctx_train) {
         ctx_cap = std::min(ctx_cap, m.n_ctx_train);
     }
-    p.weights_gib = (m.file_bytes + m.mmproj_bytes) / kGiB;
-    p.state_gib   = m.state_bytes / kGiB;
     // Compute buffers and the CPU side (the title heap shares the pool), plus
     // one prompt checkpoint of the recurrent state. Calibrated on the console:
     // Qwen3.8-27B UD-Q2_K_XL at 64k with a q4_0 cache ran with 11.38 GiB free.
@@ -1016,15 +1064,18 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
         // console (Qwen 3.8 27B, -ub 256).
         return 0.75 + p.state_gib + (m.mmproj.empty() ? 0.0 : 0.25) + (wide || causal_vision ? 0.5 : 0.0) + ub_extra;
     };
+    // Window layers hold the window and one ubatch, padded to 256, whatever
+    // the context (llama.cpp's iSWA cache without --swa-full).
+    auto swa_tokens_for = [&](uint32_t ctx, uint32_t ub) -> uint32_t {
+        return std::min(ctx, (m.swa_window + ub + 255) / 256 * 256);
+    };
     auto kv_for = [&](uint32_t ctx, const char * t, uint32_t ub) -> double {
         const char * tk = nullptr;
         const char * tv = nullptr;
         split_kv_type(t, &tk, &tv);
-        const double bk = kv_elem_bytes(tk);
-        const double bv = kv_elem_bytes(tv);
-        // Window layers hold the window and one ubatch, padded to 256,
-        // whatever the context (llama.cpp's iSWA cache without --swa-full).
-        const uint32_t swa_tokens = std::min(ctx, (m.swa_window + ub + 255) / 256 * 256);
+        const double   bk         = kv_elem_bytes(tk);
+        const double   bv         = kv_elem_bytes(tv);
+        const uint32_t swa_tokens = swa_tokens_for(ctx, ub);
         double swa_bytes = 0;
         if (has_per_layer_kv_elems(m)) {
             swa_bytes = m.n_swa_layers == 0 ? 0.0
@@ -1041,6 +1092,24 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
             compact_idx_bytes      = (double) m.idx_compact_layers * (double) m.idx_dim * pool_rows * bk;
         }
         return (kv_bytes_per_token(m, t) * (double) ctx + swa_bytes + compact_idx_bytes) / kGiB;
+    };
+    // Flash attention copies the single largest layer: full-attention layers
+    // hold the whole context, window layers only their window (#137).
+    auto scratch_for = [&](uint32_t ctx, const std::string & t, uint32_t ub) -> uint64_t {
+        if (m.n_kv_layers() == 0 || ctx == 0 || ub < (t == "f16" ? 256u : 64u)) {
+            return 0;
+        }
+        const bool has_full = m.n_kv_layers() > m.n_swa_layers;
+        const bool has_swa  = m.n_swa_layers > 0;
+        if (has_full && has_swa && (m.max_full_layer_kv_elems > 0 || m.max_swa_layer_kv_elems > 0)) {
+            const uint64_t def_elems  = (uint64_t) m.n_head_kv * ((uint64_t) m.key_length + (uint64_t) m.value_length);
+            const uint64_t full_elems = m.max_full_layer_kv_elems ? m.max_full_layer_kv_elems : def_elems;
+            const uint64_t swa_elems  = m.max_swa_layer_kv_elems  ? m.max_swa_layer_kv_elems  : def_elems;
+            const uint64_t full_sz    = full_elems * (uint64_t) ctx * 2ull;
+            const uint64_t swa_sz     = swa_elems * (uint64_t) swa_tokens_for(ctx, ub) * 2ull;
+            return std::max(full_sz, swa_sz);
+        }
+        return fa_scratch_bytes(m, t, has_full ? ctx : swa_tokens_for(ctx, ub), ub);
     };
     const double base_reserve = reserve_for(p.ubatch, false);
     p.reserve_gib = base_reserve;
@@ -1072,22 +1141,25 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
             return true;
         };
         const auto fits_at = [&](uint32_t ctx, const char * t, uint32_t ub, double res) -> bool {
-            const double kv    = kv_for(ctx, t, ub);
-            const double bias  = m.bias_bytes * ctx * ub / kGiB;
-            const double total = p.weights_gib + kv + bias + p.state_gib + res;
+            const double   kv      = kv_for(ctx, t, ub);
+            const double   bias    = m.bias_bytes * ctx * ub / kGiB;
+            const uint64_t scratch = scratch_for(ctx, t, ub);
+            const double   total   = p.weights_gib + kv + bias + scratch / kGiB + p.state_gib + res;
             return total <= fit_budget;
         };
         const auto commit_fit = [&](uint32_t ctx, const char * t) {
-            const double kv    = kv_for(ctx, t, plan_ubatch);
-            const double bias  = m.bias_bytes * ctx * plan_ubatch / kGiB;
-            const double total = p.weights_gib + kv + bias + p.state_gib + reserve;
-            out.fits        = true;
-            out.ctx         = ctx;
-            out.ubatch      = plan_ubatch;
-            out.reserve_gib = reserve;
-            out.kv_type     = t;
-            out.kv_gib      = kv;
-            out.total_gib   = total;
+            const double   kv      = kv_for(ctx, t, plan_ubatch);
+            const double   bias    = m.bias_bytes * ctx * plan_ubatch / kGiB;
+            const uint64_t scratch = scratch_for(ctx, t, plan_ubatch);
+            const double   total   = p.weights_gib + kv + bias + scratch / kGiB + p.state_gib + reserve;
+            out.fits          = true;
+            out.ctx           = ctx;
+            out.ubatch        = plan_ubatch;
+            out.reserve_gib   = reserve;
+            out.kv_type       = t;
+            out.kv_gib        = kv;
+            out.scratch_bytes = scratch;
+            out.total_gib     = total;
         };
         for (uint32_t ctx : ctxs) {
             if (ctx > limit) {
@@ -1144,8 +1216,9 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
                 continue;
             }
             Plan cand = out;
-            cand.fits = false;
-            cand.ctx  = 0;
+            cand.fits          = false;
+            cand.ctx           = 0;
+            cand.scratch_bytes = 0;
             try_fit(types[i], plan_ubatch, reserve, budget_gib, cand, max_ctx);
             if (cand.fits && (!best.fits || cand.ctx > best.ctx)) {
                 best    = cand;
@@ -1191,8 +1264,9 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
         }
 
         const auto run_tight = [&](double reserve, Plan & out, bool & did_kv_step) {
-            out.fits    = false;
-            out.ctx     = 0;
+            out.fits          = false;
+            out.ctx           = 0;
+            out.scratch_bytes = 0;
             did_kv_step = false;
             try_fit(kv_force, tight_ubatch, reserve, budget_gib, out, tight_max_ctx);
             did_kv_step = try_kv_ladder(kv_force, tight_ubatch, reserve, out, tight_max_ctx);
@@ -1220,15 +1294,17 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     if (p.fits && auto_ubatch && !compact_compute && !overflow_kv_step) {
         static const uint32_t candidates[] = { 512, 256, 128 };
         for (uint32_t ub : candidates) {
-            const double res   = reserve_for(ub, true);
-            const double kv    = kv_for(p.ctx, p.kv_type.c_str(), ub);
-            const double bias  = m.bias_bytes * p.ctx * ub / kGiB;
-            const double total = p.weights_gib + kv + bias + p.state_gib + res;
+            const double   res     = reserve_for(ub, true);
+            const double   kv      = kv_for(p.ctx, p.kv_type.c_str(), ub);
+            const double   bias    = m.bias_bytes * p.ctx * ub / kGiB;
+            const uint64_t scratch = scratch_for(p.ctx, p.kv_type, ub);
+            const double   total   = p.weights_gib + kv + bias + scratch / kGiB + p.state_gib + res;
             if (total <= budget_gib) {
-                p.ubatch      = ub;
-                p.reserve_gib = res;
-                p.kv_gib      = kv;
-                p.total_gib   = total;
+                p.ubatch        = ub;
+                p.reserve_gib   = res;
+                p.kv_gib        = kv;
+                p.scratch_bytes = scratch;
+                p.total_gib     = total;
                 break;
             }
         }

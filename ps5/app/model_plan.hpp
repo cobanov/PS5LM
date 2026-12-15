@@ -53,6 +53,10 @@ struct ModelInfo {
     uint32_t    idx_kpool             = 0;   // qwen4exp compact_kpool divisor (>1 uses pool + ring in type_k)
     uint32_t    idx_dim               = 0;   // qwen4exp indexer head size
     uint32_t    idx_compact_layers    = 0;   // qwen4exp non-recurrent trunk layers using compact_kpool
+    uint64_t    max_full_layer_kv_elems = 0; // largest full-attn layer's hkv * (key_len + val_len)
+    uint64_t    max_swa_layer_kv_elems  = 0; // largest SWA layer's hkv * (key_len + val_len)
+    uint32_t    split_parts_found     = 0;   // local split shards found (>0 when split)
+    uint32_t    split_parts_total     = 0;   // expected split shard count from filename (>1 when split; 0 when unsplit)
     bool        ok                    = false;
     std::string error;
 
@@ -60,6 +64,10 @@ struct ModelInfo {
         return (has_attn_layer_count || n_attn_layers) ? n_attn_layers
              : full_attn_every > 1                     ? n_layer / full_attn_every
                                                        : n_layer;
+    }
+
+    bool is_split_incomplete() const {
+        return split_parts_total > 0 && split_parts_found < split_parts_total;
     }
 };
 
@@ -83,6 +91,14 @@ double kv_bytes_per_token(const ModelInfo & m, const std::string & type);
 
 // True if `type` ("f16", "q8_0", "q8_0/q4_0", "q4_0") is valid for `m` in llama.cpp.
 bool kv_type_supported(const ModelInfo & m, const std::string & type);
+
+// The Vulkan scratch flash attention takes for a dense f16 copy of one layer's
+// K and V (ggml-vulkan's prealloc_x), at that many cache tokens: a quantized
+// cache ("q8_0", "q8_0/q4_0", "q4_0") is copied for a ubatch of 64 or more,
+// and on AMD (but RDNA4) an f16 cache too for a ubatch of 256 or more, as its
+// rows are strided. Returns 0 below those ubatches or when the model has no
+// KV-cache attention layers.
+uint64_t fa_scratch_bytes(const ModelInfo & m, const std::string & type, uint32_t tokens, uint32_t ubatch);
 
 struct Preset {
     const char * match;      // case-insensitive substring of the file or model name
@@ -125,9 +141,10 @@ struct Plan {
     std::string kv_type;      // cache type summary ("f16", "q8_0", "q8_0/q4_0", "q4_0")
     std::string kv_type_k;    // actual -ctk type (draft caches in #162 keep floor >= q8_0, never q8_0/q4_0)
     std::string kv_type_v;    // actual -ctv type
-    double      weights_gib  = 0;
-    double      kv_gib       = 0;
-    double      state_gib    = 0;
+    double      weights_gib   = 0;
+    double      kv_gib        = 0;
+    uint64_t    scratch_bytes = 0;  // flash attention's dense f16 K/V scratch (ggml-vulkan prealloc_x)
+    double      state_gib     = 0;
     double      reserve_gib  = 0;   // compute buffers and the CPU side
     double      total_gib    = 0;
     std::string why;          // one line for the UI

@@ -1893,7 +1893,8 @@ void Dashboard::draw_market(gfx::DrawList & l, const Rect & a) const {
                                                 : m.plan;
         put(l, f.regular, f.regular.font->fit(format("%.1f GB", (m.total_bytes ? m.total_bytes : m.bytes) / 1073741824.0) + "    " + gb_text(plan), 20, a.w - 300), a.x + 28, y + 66,
              20, kInk3);
-        put(l, f.semibold, m.fits == 1 ? "Fits" : m.fits == 0 ? "Too big" : "", a.x + a.w - 28, y + 50, 22,
+        const bool incomplete = m.split_parts_total > 0 && m.split_parts_found < m.split_parts_total;
+        put(l, f.semibold, m.fits == 1 ? "Fits" : m.fits == 0 ? (incomplete ? "Incomplete" : "Too big") : "", a.x + a.w - 28, y + 50, 22,
              m.fits == 1 ? kInk2 : kInk3, gfx::Align::right);
     }
 }
