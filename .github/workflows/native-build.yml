@@ -20,20 +20,37 @@ jobs:
       - name: Shell and Python syntax (no submodules needed)
         run: |
           for script in scripts/*.sh ps5/app/ps5cc ps5/app/ps5cxx; do bash -n "$script"; done
-          PYTHONPYCACHEPREFIX=build/pycache python3 -m py_compile scripts/*.py
+          PYTHONPYCACHEPREFIX=build/pycache python3 -m py_compile scripts/*.py tests/*.py
       - name: Build-script job limit and compiler-failure regressions
-        run: PYTHONPYCACHEPREFIX=build/pycache python3 -m unittest discover -s tests -p 'test_build_app.py' -v
+        run: timeout --kill-after=10 120 env PYTHONPYCACHEPREFIX=build/pycache python3 -m unittest discover -s tests -p 'test_build_app.py' -v
       - name: Existing synthetic GGUF model-planner regression test
         run: |
           mkdir -p build
           c++ -std=c++17 -O1 ps5/app/model_plan_test.cpp ps5/app/model_plan.cpp -o build/model_plan_test
-          build/model_plan_test
+          timeout --kill-after=10 60 build/model_plan_test
       - name: Log sink regression test (prints never wait for the log file)
         run: |
           mkdir -p build
           wraps=-Wl,--wrap=printf,--wrap=fprintf,--wrap=vprintf,--wrap=vfprintf,--wrap=puts,--wrap=fputs,--wrap=fputc,--wrap=putc,--wrap=putchar,--wrap=fwrite,--wrap=abort
           c++ -std=c++17 -O1 -U_FORTIFY_SOURCE -pthread ps5/app/log_sink_test.cpp ps5/app/log_sink.cpp "$wraps" -o build/log_sink_test
-          build/log_sink_test
+          timeout --kill-after=10 60 build/log_sink_test
+      - name: FTP writer path-safety and loopback transfer tests
+        run: |
+          mkdir -p build
+          c++ -std=c++17 -O1 -pthread ps5/app/ftp_writer_test.cpp ps5/app/ftp_writer.cpp -o build/ftp_writer_test
+          timeout --kill-after=10 60 build/ftp_writer_test
+      - name: Report redaction regression test
+        run: |
+          mkdir -p build
+          c++ -std=c++17 -O1 ps5/app/report_test.cpp ps5/app/report.cpp -o build/report_test
+          timeout --kill-after=10 60 build/report_test
+      - name: Two-channel prompt cache writer regression test
+        if: hashFiles('ps5/app/prompt_cache_writer_test.cpp') != ''
+        run: |
+          mkdir -p build
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Dconnect_ftp_writer=real_connect_ftp_writer -c ps5/app/ftp_writer.cpp -o build/ftp_w.o
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread ps5/app/prompt_cache_writer_test.cpp ps5/app/prompt_cache_writer.cpp build/ftp_w.o -o build/prompt_cache_writer_test
+          timeout --kill-after=10 60 build/prompt_cache_writer_test
 
   ps5-title:
     name: Full PS5 title cross-build and static package checks
