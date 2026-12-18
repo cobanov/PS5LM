@@ -57,11 +57,11 @@ for tool in git clang clang++ make wget unzip sha256sum timeout python3 cmake ni
     command -v "$tool" >/dev/null || { echo "title-check: missing $tool" >&2; exit 2; }
 done
 # Host checks, no console or server required.
-clang++ -std=c++17 -O1 -pthread ps5/app/ftp_writer_test.cpp ps5/app/ftp_writer.cpp -o "$output/tools/ftp_writer_test"
+clang++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread ps5/app/ftp_writer_test.cpp ps5/app/ftp_writer.cpp -o "$output/tools/ftp_writer_test"
 run_with_timeout 60 "$output/tools/ftp_writer_test"
 clang++ -std=c++17 -O1 ps5/app/report_test.cpp ps5/app/report.cpp -o "$output/tools/report_test"
 run_with_timeout 60 "$output/tools/report_test"
-clang++ -std=c++17 -O1 ps5/app/model_plan_test.cpp ps5/app/model_plan.cpp -o "$output/tools/model_plan_test"
+clang++ -std=c++17 -O1 -Wall -Wextra -Werror ps5/app/model_plan_test.cpp ps5/app/model_plan.cpp -o "$output/tools/model_plan_test"
 run_with_timeout 60 "$output/tools/model_plan_test"
 log_wraps=-Wl,--wrap=printf,--wrap=fprintf,--wrap=vprintf,--wrap=vfprintf,--wrap=puts,--wrap=fputs,--wrap=fputc,--wrap=putc,--wrap=putchar,--wrap=fwrite,--wrap=abort
 clang++ -std=c++17 -O1 -U_FORTIFY_SOURCE -pthread ps5/app/log_sink_test.cpp ps5/app/log_sink.cpp "$log_wraps" -o "$output/tools/log_sink_test"
@@ -89,10 +89,40 @@ llama_revision=$(git ls-tree HEAD third_party/llama.cpp | awk '{print $3}')
 clang++ -std=c++20 -O1 -I"$llama/vendor" ps5/app/activity_test.cpp ps5/app/activity.cpp \
     ps5/app/stats.cpp ps5/app/storage.cpp ps5/app/heap_info.cpp -pthread -o "$output/tools/activity_test"
 run_with_timeout 60 "$output/tools/activity_test"
+# Host checks, no console or server: settings JSON resilience and market split/replan logic.
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$llama/vendor" \
+    ps5/app/settings_test.cpp ps5/app/settings.cpp -o "$output/tools/settings_test"
+run_with_timeout 60 "$output/tools/settings_test"
+clang -O2 -I"$llama/vendor/hash" -c "$llama/vendor/hash/sha256/sha256.c" -o "$output/tools/sha256.o"
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Ips5/app -I"$llama/vendor" -I"$llama/vendor/hash" \
+    ps5/app/market_test.cpp ps5/app/market.cpp ps5/app/model_plan.cpp ps5/app/settings.cpp \
+    ps5/app/storage.cpp "$output/tools/sha256.o" \
+    -pthread -o "$output/tools/market_test"
+run_with_timeout 60 "$output/tools/market_test"
 ftpsrv_revision=$(git ls-tree HEAD third_party/ftpsrv | awk '{print $3}')
 [[ -f "$root/third_party/ftpsrv/Makefile.ps5" && $(git -C "$root/third_party/ftpsrv" rev-parse HEAD) == "$ftpsrv_revision" ]] || {
     echo 'title-check: initialize the pinned ftpsrv submodule first' >&2; exit 2;
 }
+# Host E2E check against the real patched ftpsrv (0001..0004).
+ftpsrv_host="$output/ftpsrv-host-src"
+rm -rf -- "$ftpsrv_host"
+mkdir -p "$ftpsrv_host"
+git -C "$root/third_party/ftpsrv" archive HEAD | tar -x -C "$ftpsrv_host"
+for p in "$root"/patches/ftpsrv/*.patch; do
+    patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$ftpsrv_host" -i "$p"
+done
+ftpsrv_objs=()
+for src in srv.c cmd.c io.c notify.c self.c sha256.c io-linux.c cmd-linux.c self-linux.c; do
+    if [[ -f "$ftpsrv_host/$src" ]]; then
+        clang -Wall -Werror -O2 -pthread -DVERSION_TAG=\"test\" -DPS5W_IDLE_TRIM_MS=500 -I"$ftpsrv_host" \
+            -c "$ftpsrv_host/$src" -o "$ftpsrv_host/${src%.c}.o"
+        ftpsrv_objs+=("$ftpsrv_host/${src%.c}.o")
+    fi
+done
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -DPS5W_IDLE_TRIM_MS=500 -I"$ftpsrv_host" -Ips5/app \
+    ps5/app/ftpsrv_stor_test.cpp ps5/app/ftp_writer.cpp "${ftpsrv_objs[@]}" \
+    -o "$output/tools/ftpsrv_stor_test"
+run_with_timeout 60 "$output/tools/ftpsrv_stor_test"
 vk="$PS5LM_NATIVE_SOURCES/PS5_Vulkan"
 sdk_fork="$PS5LM_NATIVE_SOURCES/PS5_PayloadSDK"
 vk_revision=f410e67a0241b3e8edcdbcd2a9b285dfc4a412ed

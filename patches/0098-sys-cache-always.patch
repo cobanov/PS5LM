@@ -1,0 +1,66 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4720,15 +4720,38 @@
+                                 n_past = 0;
+                             }
+ 
+-                            // nothing to reuse from the live slot: start from the system/tools
+-                            // prefix kept on disk, if it is one this prompt begins with
+-                            if (n_past == 0 && sys_cache && slot.task->params.cache_prompt) {
++                            // the live slot may hold a short, unrelated prompt (a title request,
++                            // another harness) that only shares the template header: when the
++                            // stored system/tools prefix is longer than what the slot can reuse,
++                            // restore it and start from there
++                            if (sys_cache && slot.task->params.cache_prompt) {
+                                 if (const auto * e = sys_cache->find(slot.task->tokens)) {
+-                                    if (sys_cache->load(*e, ctx_tgt, ctx_dft, slot.id)) {
+-                                        slot.prompt.tokens    = server_tokens(e->tokens, false);
+-                                        slot.prompt.checkpoints.clear();
+-                                        n_past = (int32_t) e->tokens.size();
+-                                        SLT_INF(slot, "system cache: restored %d tokens of system/tools prefix\n", n_past);
++                                    if ((int32_t) e->tokens.size() > n_past) {
++                                        bool sys_ok = false;
++                                        try {
++                                            sys_ok = sys_cache->load(*e, ctx_tgt, ctx_dft, slot.id);
++                                        } catch (const std::exception & err) {
++                                            SLT_WRN(slot, "system cache: cannot restore the prefix state: %s\n", err.what());
++                                        } catch (...) {
++                                            SLT_WRN(slot, "%s", "system cache: cannot restore the prefix state\n");
++                                        }
++                                        if (sys_ok) {
++                                            slot.prompt.tokens    = server_tokens(e->tokens, false);
++                                            slot.prompt.checkpoints.clear();
++                                            n_past = (int32_t) e->tokens.size();
++                                            SLT_INF(slot, "system cache: restored %d tokens of system/tools prefix\n", n_past);
++                                        } else {
++                                            // the snapshot was made by another build: drop the partial
++                                            // restore and prefill from scratch, the next save replaces it
++                                            if (auto * mem = llama_get_memory(ctx_tgt)) {
++                                                llama_memory_seq_rm(mem, slot.id, -1, -1);
++                                            }
++                                            if (ctx_dft) {
++                                                if (auto * mem = llama_get_memory(ctx_dft)) {
++                                                    llama_memory_seq_rm(mem, slot.id, -1, -1);
++                                                }
++                                            }
++                                        }
+                                     }
+                                 }
+                             }
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -1738,7 +1738,14 @@
+         return static_cast<disk_stream_writer *>(ud)->write(data, size);
+     };
+ 
++    // a failed save must not delete a valid entry that was already there: the writers only
++    // replace the final file on finish(), so anything pre-existing is still good
++    std::error_code ec_exist;
++    const bool existed = std::filesystem::exists(path_hdr, ec_exist);
+     const auto remove_files = [&]() {
++        if (existed) {
++            return;
++        }
+         std::error_code ec;
+         std::filesystem::remove(path_hdr, ec);
+         std::filesystem::remove(path_seq, ec);

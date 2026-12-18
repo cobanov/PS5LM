@@ -31,7 +31,7 @@ bool connect(std::string & error) {
         error = "none answered a moment ago";
         return false;
     }
-    g_connected = ps5lm::connect_ftp_writer(g_ftp, error);
+    g_connected = ps5lm::connect_ftp_writer(g_ftp, error, /*prefer_own=*/true);
     if (!g_connected) {
         g_retry = Clock::now() + std::chrono::minutes(1);
     }
