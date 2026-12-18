@@ -11,6 +11,7 @@
 
 <p align="center">
   <b><a href="https://github.com/cobanov/PS5LM/releases/latest">Get the app</a></b> ·
+  <a href="https://prosperostore.net/app/PPSA99575/">ProsperoStore</a> ·
   <a href="https://ps5lm.cobanov.dev">Website</a> ·
   <a href="#try-it">Get started</a> ·
   <a href="https://github.com/cobanov/PS5LM/issues">Issues</a>
@@ -115,13 +116,15 @@ these payloads loaded:
 
 1. Download `ps5lm-app-vX.Y.Z.zip` from the [latest release](https://github.com/cobanov/PS5LM/releases/latest) and unzip it.
 2. Copy the `PPSA99575` folder to `/data/homebrew` over FTP. ShadowMountPlus adds **PS5LM** to the
-   home screen.
+   home screen. If launch stops after the copy, check that the transfer kept the
+   execute bit on `PPSA99575/eboot.bin` and `PPSA99575/sce_module/libc.prx`
+   (see [#169](https://github.com/cobanov/PS5LM/issues/169)).
 3. Open PS5LM, go to **Models > Suggested** and get a model. Or copy a `.gguf` to
    `/data/PS5LM/models`, or to `PS5LM/models` on a USB drive.
 4. Load it. Once Home says Ready, open `http://<console>:8081` in a browser, or point your OpenAI or
    Anthropic client at it.
 
-To update, copy the new folder over the old one. Settings, models and downloads stay in
+To update, copy the new folder over the old one. If the FTP client resets permissions, restore mode 755 on the two files in step 2. Settings, models and downloads stay in
 `/data/PS5LM`.
 
 If PS5LM cannot write to `/data/PS5LM` ("Cannot write to /data/PS5LM/models"), the HEN has not

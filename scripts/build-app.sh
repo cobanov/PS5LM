@@ -335,6 +335,8 @@ if [ ! -f "$sce_sys/pic0.dds" ] || [ "$sce_sys/source/background.png" -nt "$sce_
 fi
 cp "$sce_sys/icon0.png" "$sce_sys/pic0.dds" "$sce_sys/pic1.dds" "$app/sce_sys/"
 cp "$vk/runtime/libc.prx" "$app/sce_module/libc.prx"
+# Some installers preserve the ZIP's Unix modes on internal storage (#169).
+chmod 755 "$app/eboot.bin" "$app/sce_module/libc.prx"
 # The dashboard's fonts and interface sounds, with their licences.
 mkdir -p "$app/assets/fonts" "$app/assets/audio"
 # Manrope for the screen (scripts/bake-fonts.sh), the kit's DejaVu Sans Mono for logs and code.
