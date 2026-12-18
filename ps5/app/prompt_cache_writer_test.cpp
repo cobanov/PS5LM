@@ -333,6 +333,7 @@ bool mock_connect(ps5lm::FtpWriter & ftp, std::string & error, bool prefer_own) 
         return false;
     }
     ftp.set_port(g_mock_port.load());
+    ftp.enable_fast_stream(prefer_own);
     return ftp.connect(error);
 }
 }  // namespace
@@ -343,11 +344,7 @@ bool send_payload(const char *, int) {
     return false;
 }
 
-// Test hooks replacing connect_ftp_writer (both 2-arg origin/main and 3-arg PR #133 overloads).
-bool connect_ftp_writer(FtpWriter & ftp, std::string & error) {
-    return mock_connect(ftp, error, false);
-}
-
+// Test hook replacing connect_ftp_writer (default prefer_own=false comes from ftp_writer.hpp).
 bool connect_ftp_writer(FtpWriter & ftp, std::string & error, bool prefer_own) {
     return mock_connect(ftp, error, prefer_own);
 }
@@ -355,6 +352,7 @@ bool connect_ftp_writer(FtpWriter & ftp, std::string & error, bool prefer_own) {
 }  // namespace ps5lm
 
 int main() {
+    ::alarm(45);
     MockFtpServer server;
     assert(server.start());
     g_mock_port.store(server.port());
@@ -527,13 +525,16 @@ int main() {
         assert(server.file_bytes("/data/PS5LM/cache/prompts/after_abort.seq.part") == "fresh-ok");
     }
 
-    // 8. 3-arg connect_ftp_writer overload passes prefer_own=true when compiling alongside PR #133 ftp_writer.hpp.
+    // 8. prompt_cache_writer passes prefer_own=true and falls back cleanly when server returns 502 to SITE PS5W.
     {
-        ps5lm::FtpWriter probe_ftp;
-        std::string err;
-        assert(ps5lm::connect_ftp_writer(probe_ftp, err, true));
+        assert(ps5lm_prompt_cache_write_ex(0, 3, nullptr, nullptr, 0) == 1);
+        g_last_prefer_own.store(false);
+        assert(ps5lm_prompt_cache_write_ex(0, 0, "/cache/prefer_own.seq", nullptr, 0) == 1);
         assert(g_last_prefer_own.load());
-        probe_ftp.close();
+        assert(ps5lm_prompt_cache_write_ex(0, 1, "/cache/prefer_own.seq", "prefer-own-ok", 13) == 1);
+        assert(ps5lm_prompt_cache_write_ex(0, 2, "/cache/prefer_own.seq", nullptr, 0) == 1);
+        assert(server.file_bytes("/cache/prefer_own.seq") == "prefer-own-ok");
+        assert(ps5lm_prompt_cache_write_ex(0, 3, nullptr, nullptr, 0) == 1);
     }
 
     server.stop();

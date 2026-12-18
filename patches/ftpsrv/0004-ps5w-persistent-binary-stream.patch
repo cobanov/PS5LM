@@ -1,0 +1,767 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: okDanko <banananotrealyt@gmail.com>
+Date: Fri, 11 Dec 2026 22:54:05 +0100
+Subject: [PATCH] ftpsrv: add SITE PS5W persistent pipelined binary write
+ stream
+
+Add SITE PS5W binary stream command on loopback reusing the session
+2x4 MiB double-buffered STOR writer across multiple files (OP_BEGIN,
+OP_DATA, OP_END, OP_ABORT, OP_RENAME, OP_SIZE, OP_BYE) with clean
+inode-checked abort/error recovery, poll()-based idle wait with
+configurable 60 s stor_buf2 trim (sleeping indefinitely once trimmed),
+and strict protocol validation.
+---
+ cmd.c | 661 +++++++++++++++++++++++++++++++++++++++++++++++++++++-----
+ cmd.h |   1 +
+ srv.c |   1 +
+ 3 files changed, 612 insertions(+), 51 deletions(-)
+
+diff --git a/cmd.c b/cmd.c
+index 0bb60b0..7714616 100644
+--- a/cmd.c
++++ b/cmd.c
+@@ -29,6 +29,7 @@ along with this program; see the file COPYING. If not, see
+ #include <stdlib.h>
+ #include <string.h>
+ #include <strings.h>
++#include <poll.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+ #include <sys/statvfs.h>
+@@ -6158,96 +6159,146 @@ ftp_stor_flush_chunk(ftp_env_t *env, int fd, char *bufs[2], size_t *cur_idx,
+ /**
+  * Store recieved data in a given file.
+  **/
+-int
+-ftp_cmd_STOR(ftp_env_t *env, const char* arg) {
+-  off_t off = env->data_offset;
+-  const off_t off_start = off;
+-  int is_rest = env->data_offset_is_rest;
+-  char pathbuf[PATH_MAX];
+-  void *readbuf = env->xfer_buf;
+-  size_t bufsize = env->xfer_buf_size;
+-  int err = 0;
+-  int free_buf = 0;
+-  ssize_t len = 0;
++static int
++ftp_stor_check_path(const char *pathbuf, const char **ftp_msg) {
+   struct stat st;
+-  int flags = O_WRONLY;
+-#ifdef O_CLOEXEC
+-  flags |= O_CLOEXEC;
+-#endif
+-#ifdef O_NOFOLLOW
+-  flags |= O_NOFOLLOW;
+-#endif
+-  int fd;
+-
+-  env->data_offset = 0;
+-  env->data_offset_is_rest = 0;
+-  if(!arg[0]) {
+-    return ftp_active_printf(env, "501 Usage: STOR <FILENAME>\r\n");
+-  }
+-
+-  if(env->type == 'A' && off != 0 && is_rest) {
+-    env->data_offset = 0;
+-    return ftp_active_printf(env, "504 REST not supported in ASCII mode\r\n");
++  if(ftp_msg) {
++    *ftp_msg = NULL;
+   }
+-
+-  if(ftp_abspath(env, pathbuf, sizeof(pathbuf), arg)) {
+-    return ftp_perror(env);
+-  }
+-  // Reject symlinks and non-regular files in a single stat/lstat syscall.
+ #ifdef S_IFLNK
+   if(lstat(pathbuf, &st) == 0) {
+     if(S_ISLNK(st.st_mode)) {
+-      return ftp_active_printf(env, "550 Symlinks are not allowed\r\n");
++      if(ftp_msg) {
++        *ftp_msg = "550 Symlinks are not allowed\r\n";
++      }
++      errno = EACCES;
++      return -1;
+     }
+     if(!S_ISREG(st.st_mode)) {
+-      return ftp_active_printf(env, "550 Not a regular file\r\n");
++      if(ftp_msg) {
++        *ftp_msg = "550 Not a regular file\r\n";
++      }
++      errno = EINVAL;
++      return -1;
+     }
+   } else if(errno != ENOENT) {
+-    return ftp_perror(env);
++    return -1;
+   }
+ #else
+   if(stat(pathbuf, &st) == 0) {
+     if(!S_ISREG(st.st_mode)) {
+-      return ftp_active_printf(env, "550 Not a regular file\r\n");
++      if(ftp_msg) {
++        *ftp_msg = "550 Not a regular file\r\n";
++      }
++      errno = EINVAL;
++      return -1;
+     }
+   } else if(errno != ENOENT) {
+-    return ftp_perror(env);
++    return -1;
+   }
+ #endif
++  return 0;
++}
+ 
+-  int precheck = ftp_data_precheck(env);
+-  if(precheck) {
+-    return precheck < 0 ? precheck : 0;
++static int
++ftp_stor_open_fd(const char *pathbuf, off_t off, int *fd_out,
++                 const char **ftp_msg) {
++  struct stat st;
++  int flags = O_WRONLY;
++  *fd_out = -1;
++  if(ftp_msg) {
++    *ftp_msg = NULL;
+   }
+-
++#ifdef O_CLOEXEC
++  flags |= O_CLOEXEC;
++#endif
++#ifdef O_NOFOLLOW
++  flags |= O_NOFOLLOW;
++#endif
+   if(off == 0) {
+     flags |= O_CREAT | O_TRUNC;
+   }
+ 
+-  if((fd = open(pathbuf, flags, 0777)) < 0) {
+-    return ftp_perror(env);
++  int fd = open(pathbuf, flags, 0777);
++  if(fd < 0) {
++    return -1;
+   }
+ 
+   if(off > 0) {
+     if(fstat(fd, &st)) {
+-      err = ftp_perror(env);
++      int e = errno;
+       close(fd);
+-      return err;
++      errno = e;
++      return -1;
+     }
+     if(!S_ISREG(st.st_mode)) {
+       close(fd);
+-      return ftp_active_printf(env, "550 Not a regular file\r\n");
++      if(ftp_msg) {
++        *ftp_msg = "550 Not a regular file\r\n";
++      }
++      errno = EINVAL;
++      return -1;
+     }
+     if(off > st.st_size) {
+       close(fd);
+-      return ftp_active_printf(env, "551 Restart point beyond EOF\r\n");
++      if(ftp_msg) {
++        *ftp_msg = "551 Restart point beyond EOF\r\n";
++      }
++      errno = ERANGE;
++      return -1;
+     }
+   }
+ 
+   if(lseek(fd, off, SEEK_SET) < 0) {
+-    err = ftp_perror(env);
++    int e = errno;
+     close(fd);
+-    return err;
++    errno = e;
++    return -1;
++  }
++
++  *fd_out = fd;
++  return 0;
++}
++
++int
++ftp_cmd_STOR(ftp_env_t *env, const char* arg) {
++  off_t off = env->data_offset;
++  const off_t off_start = off;
++  int is_rest = env->data_offset_is_rest;
++  char pathbuf[PATH_MAX];
++  void *readbuf = env->xfer_buf;
++  size_t bufsize = env->xfer_buf_size;
++  int err = 0;
++  int free_buf = 0;
++  ssize_t len = 0;
++  const char *ftp_msg = NULL;
++  int fd = -1;
++
++  env->data_offset = 0;
++  env->data_offset_is_rest = 0;
++  if(!arg[0]) {
++    return ftp_active_printf(env, "501 Usage: STOR <FILENAME>\r\n");
++  }
++
++  if(env->type == 'A' && off != 0 && is_rest) {
++    env->data_offset = 0;
++    return ftp_active_printf(env, "504 REST not supported in ASCII mode\r\n");
++  }
++
++  if(ftp_abspath(env, pathbuf, sizeof(pathbuf), arg)) {
++    return ftp_perror(env);
++  }
++  if(ftp_stor_check_path(pathbuf, &ftp_msg)) {
++    return ftp_msg ? ftp_active_printf(env, "%s", ftp_msg) : ftp_perror(env);
++  }
++
++  int precheck = ftp_data_precheck(env);
++  if(precheck) {
++    return precheck < 0 ? precheck : 0;
++  }
++
++  if(ftp_stor_open_fd(pathbuf, off, &fd, &ftp_msg)) {
++    return ftp_msg ? ftp_active_printf(env, "%s", ftp_msg) : ftp_perror(env);
+   }
+ 
+   int open_err = ftp_data_xfer_start(env, 1);
+@@ -6864,3 +6915,511 @@ ftp_cmd_unknown(ftp_env_t *env, const char* arg) {
+   c-file-style: "gnu"
+   End:
+ */
++
++#define PS5W_REQ_MAGIC 0x57355350U
++#define PS5W_RSP_MAGIC 0x52355350U
++#define PS5W_VER       1U
++#ifndef PS5W_IDLE_TRIM_MS
++#define PS5W_IDLE_TRIM_MS 60000
++#endif
++
++enum {
++  PS5W_OP_BEGIN  = 1,
++  PS5W_OP_DATA   = 2,
++  PS5W_OP_END    = 3,
++  PS5W_OP_ABORT  = 4,
++  PS5W_OP_RENAME = 5,
++  PS5W_OP_SIZE   = 6,
++  PS5W_OP_BYE    = 7
++};
++
++typedef struct {
++  uint32_t magic;
++  uint8_t  ver;
++  uint8_t  op;
++  uint16_t flags;
++  uint32_t len1;
++  uint32_t len2;
++  uint64_t val64;
++} ps5w_req_hdr_t;
++
++typedef struct {
++  uint32_t magic;
++  int32_t  status;
++  uint64_t val64;
++} ps5w_rsp_hdr_t;
++
++_Static_assert(sizeof(ps5w_req_hdr_t) == 24, "ps5w_req_hdr_t size");
++_Static_assert(sizeof(ps5w_rsp_hdr_t) == 16, "ps5w_rsp_hdr_t size");
++
++static int
++ps5w_send_rsp(int fd, int32_t status, uint64_t val64) {
++  ps5w_rsp_hdr_t rsp;
++  rsp.magic = PS5W_RSP_MAGIC;
++  rsp.status = status;
++  rsp.val64 = val64;
++  return io_nwrite(fd, &rsp, sizeof(rsp));
++}
++
++static void
++ps5w_drain_after_error(int fd) {
++  char trash[16384];
++  size_t drained = 0;
++  shutdown(fd, SHUT_WR);
++  while(drained < (16u * 1024u * 1024u)) {
++    struct pollfd pfd;
++    pfd.fd = fd;
++    pfd.events = POLLIN;
++    pfd.revents = 0;
++    int pr = poll(&pfd, 1, 50);
++    if(pr <= 0) {
++      if(pr < 0 && errno == EINTR) {
++        continue;
++      }
++      break;
++    }
++    ssize_t r = recv(fd, trash, sizeof(trash), 0);
++    if(r <= 0) {
++      if(r < 0 && errno == EINTR) {
++        continue;
++      }
++      break;
++    }
++    drained += (size_t)r;
++  }
++}
++
++static int
++ps5w_read_abspath(ftp_env_t *env, int fd, uint32_t len,
++                  char *abs_out, size_t abs_sz) {
++  char raw[PATH_MAX];
++  if(len == 0 || len >= sizeof(raw)) {
++    errno = EINVAL;
++    return -1;
++  }
++  if(io_nread(fd, raw, len)) {
++    return -1;
++  }
++  if(memchr(raw, '\0', len) != NULL) {
++    errno = EINVAL;
++    return -1;
++  }
++  raw[len] = '\0';
++  return ftp_abspath(env, abs_out, abs_sz, raw);
++}
++
++static void
++ps5w_abort_cleanup(ftp_env_t *env, int *tx_fd, int *in_xfer, int *in_flight,
++                   size_t *used, size_t *cur_idx, int *write_err,
++                   off_t *tx_off_start, uint16_t *tx_flags, char *tx_path) {
++  if(!*in_xfer && *tx_fd < 0) {
++    return;
++  }
++  (void)ftp_stor_wait_idle(env, write_err);
++  if(*tx_fd >= 0) {
++    if(*in_xfer && *tx_off_start == 0 && !(*tx_flags & 1U) && tx_path[0] != '\0') {
++      struct stat fd_st;
++      struct stat path_st;
++      if(fstat(*tx_fd, &fd_st) == 0 &&
++#ifdef S_IFLNK
++         lstat(tx_path, &path_st) == 0 &&
++#else
++         stat(tx_path, &path_st) == 0 &&
++#endif
++         fd_st.st_dev == path_st.st_dev && fd_st.st_ino == path_st.st_ino) {
++        (void)unlink(tx_path);
++      }
++    }
++    close(*tx_fd);
++    *tx_fd = -1;
++  }
++  *in_xfer = 0;
++  *in_flight = 0;
++  *used = 0;
++  *cur_idx = 0;
++  *write_err = 0;
++  *tx_off_start = 0;
++  *tx_flags = 0;
++  tx_path[0] = '\0';
++}
++
++int
++ftp_cmd_PS5W(ftp_env_t *env, const char* arg) {
++  (void)arg;
++  uint16_t port = 0;
++  struct sockaddr_in ctrl_addr;
++  struct sockaddr_in peer_addr;
++  socklen_t ctrl_len = sizeof(ctrl_addr);
++  socklen_t peer_len = sizeof(peer_addr);
++  int stream_fd = -1;
++
++  if(env->passive_fd >= 0) {
++    close(env->passive_fd);
++    env->passive_fd = -1;
++  }
++  if(env->data_fd >= 0) {
++    ftp_data_close(env);
++  }
++  if(getpeername(env->active_fd, (struct sockaddr *)&ctrl_addr, &ctrl_len) != 0) {
++    return ftp_perror(env);
++  }
++  if(ftp_listen_passive(env, &port)) {
++    return -1;
++  }
++  if(ftp_active_printf(env, "200 PS5W v1 port=%hu\r\n", port)) {
++    close(env->passive_fd);
++    env->passive_fd = -1;
++    return -1;
++  }
++
++  for(;;) {
++    struct pollfd pfd;
++    pfd.fd = env->passive_fd;
++    pfd.events = POLLIN;
++    pfd.revents = 0;
++    int pr = poll(&pfd, 1, 5000);
++    if(pr < 0 && errno == EINTR) {
++      continue;
++    }
++    if(pr <= 0) {
++      close(env->passive_fd);
++      env->passive_fd = -1;
++      return 0;
++    }
++    stream_fd = accept(env->passive_fd, (struct sockaddr *)&peer_addr, &peer_len);
++    if(stream_fd < 0 && errno == EINTR) {
++      continue;
++    }
++    break;
++  }
++
++  close(env->passive_fd);
++  env->passive_fd = -1;
++  if(stream_fd < 0) {
++    return 0;
++  }
++
++  if(peer_addr.sin_family != AF_INET ||
++     peer_addr.sin_addr.s_addr != ctrl_addr.sin_addr.s_addr) {
++    close(stream_fd);
++    return 0;
++  }
++
++  io_set_socket_opts(stream_fd, 1);
++#ifdef TCP_NODELAY
++  (void)setsockopt(stream_fd, IPPROTO_TCP, TCP_NODELAY, &(int){1}, sizeof(int));
++#endif
++
++  void *readbuf = env->xfer_buf;
++  size_t wcap = env->xfer_buf_size;
++  int free_buf = 0;
++  if(!readbuf || !wcap) {
++    readbuf = malloc(IO_COPY_BUFSIZE);
++    wcap = IO_COPY_BUFSIZE;
++    free_buf = 1;
++    if(!readbuf) {
++      close(stream_fd);
++      return 0;
++    }
++  }
++
++  char *bufs[2] = { (char *)readbuf, (char *)env->stor_buf2 };
++  char tx_path[PATH_MAX];
++  tx_path[0] = '\0';
++  int in_xfer = 0;
++  int tx_fd = -1;
++  off_t tx_off_start = 0;
++  off_t tx_off = 0;
++  uint16_t tx_flags = 0;
++  size_t cur_idx = 0;
++  size_t used = 0;
++  int in_flight = 0;
++  int write_err = 0;
++
++  for(;;) {
++    if(!in_xfer) {
++      int idle_err = 0;
++      for(;;) {
++        struct pollfd pfds[2];
++        nfds_t nfds = 1;
++        pfds[0].fd = stream_fd;
++        pfds[0].events = POLLIN;
++        pfds[0].revents = 0;
++        if(env->active_fd >= 0) {
++          pfds[1].fd = env->active_fd;
++          pfds[1].events = POLLIN;
++          pfds[1].revents = 0;
++          nfds = 2;
++        }
++        int pr = poll(pfds, nfds, env->stor_buf2 ? PS5W_IDLE_TRIM_MS : -1);
++        if(pr < 0) {
++          if(errno == EINTR) {
++            continue;
++          }
++          idle_err = 1;
++          break;
++        }
++        if(pr == 0) {
++          if(env->stor_buf2) {
++            (void)ftp_stor_wait_idle(env, &write_err);
++            free(env->stor_buf2);
++            env->stor_buf2 = NULL;
++            env->stor_buf2_size = 0;
++            bufs[1] = NULL;
++            cur_idx = 0;
++          }
++          continue;
++        }
++        if(nfds == 2 && pfds[1].revents) {
++          if(pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
++            idle_err = 1;
++            break;
++          }
++          if(pfds[1].revents & POLLIN) {
++            char dummy = 0;
++            ssize_t pk = recv(env->active_fd, &dummy, 1, MSG_PEEK | MSG_DONTWAIT);
++            if(pk >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
++              idle_err = 1;
++              break;
++            }
++          }
++        }
++        if(pfds[0].revents) {
++          break;
++        }
++      }
++      if(idle_err) {
++        break;
++      }
++    }
++
++    ps5w_req_hdr_t hdr;
++    if(io_nread(stream_fd, &hdr, sizeof(hdr))) {
++      break;
++    }
++    if(hdr.magic != PS5W_REQ_MAGIC || hdr.ver != PS5W_VER) {
++      break;
++    }
++
++    if(hdr.op == PS5W_OP_BEGIN) {
++      if(in_xfer || hdr.len2 != 0 || hdr.val64 > (uint64_t)INT64_MAX) {
++        (void)ps5w_send_rsp(stream_fd, in_xfer ? EBUSY : EINVAL, 0);
++        ps5w_drain_after_error(stream_fd);
++        break;
++      }
++      if(ps5w_read_abspath(env, stream_fd, hdr.len1, tx_path, sizeof(tx_path))) {
++        int e = errno ? errno : EINVAL;
++        tx_path[0] = '\0';
++        (void)ps5w_send_rsp(stream_fd, e, 0);
++        ps5w_drain_after_error(stream_fd);
++        break;
++      }
++      off_t start_off = (off_t)hdr.val64;
++      if(ftp_stor_check_path(tx_path, NULL) ||
++         ftp_stor_open_fd(tx_path, start_off, &tx_fd, NULL)) {
++        int e = errno ? errno : EIO;
++        tx_path[0] = '\0';
++        (void)ps5w_send_rsp(stream_fd, e, 0);
++        ps5w_drain_after_error(stream_fd);
++        break;
++      }
++      in_xfer = 1;
++      tx_off_start = start_off;
++      tx_off = start_off;
++      tx_flags = hdr.flags;
++      cur_idx = 0;
++      used = 0;
++      in_flight = 0;
++      write_err = 0;
++    } else if(hdr.op == PS5W_OP_DATA) {
++      if(!in_xfer || hdr.len2 != 0 ||
++         (hdr.len1 > 0 && hdr.val64 > 0 && hdr.val64 != (uint64_t)hdr.len1)) {
++        ps5w_abort_cleanup(env, &tx_fd, &in_xfer, &in_flight, &used, &cur_idx,
++                           &write_err, &tx_off_start, &tx_flags, tx_path);
++        (void)ps5w_send_rsp(stream_fd, EINVAL, 0);
++        ps5w_drain_after_error(stream_fd);
++        break;
++      }
++      uint64_t rem = hdr.len1 > 0 ? (uint64_t)hdr.len1 : hdr.val64;
++      if(rem > (uint64_t)INT64_MAX ||
++         (uint64_t)tx_off > (uint64_t)INT64_MAX - (uint64_t)used ||
++         (uint64_t)tx_off + (uint64_t)used > (uint64_t)INT64_MAX - rem) {
++#ifdef EOVERFLOW
++        int err = EOVERFLOW;
++#else
++        int err = EINVAL;
++#endif
++        ps5w_abort_cleanup(env, &tx_fd, &in_xfer, &in_flight, &used, &cur_idx,
++                           &write_err, &tx_off_start, &tx_flags, tx_path);
++        (void)ps5w_send_rsp(stream_fd, err, 0);
++        ps5w_drain_after_error(stream_fd);
++        break;
++      }
++      int read_failed = 0;
++      int write_failed = 0;
++      while(rem > 0) {
++        size_t space = wcap - used;
++        size_t want = rem < (uint64_t)space ? (size_t)rem : space;
++        if(io_nread(stream_fd, bufs[cur_idx] + used, want)) {
++          read_failed = 1;
++          break;
++        }
++        used += want;
++        rem -= (uint64_t)want;
++        if(used == wcap) {
++          size_t chunk_len = used;
++          if(ftp_stor_flush_chunk(env, tx_fd, bufs, &cur_idx, &used,
++                                  &in_flight, wcap, 1, &write_err)) {
++            write_failed = 1;
++            break;
++          }
++          tx_off += (off_t)chunk_len;
++        }
++      }
++      if(read_failed) {
++        ps5w_abort_cleanup(env, &tx_fd, &in_xfer, &in_flight, &used, &cur_idx,
++                           &write_err, &tx_off_start, &tx_flags, tx_path);
++        break;
++      }
++      if(write_failed) {
++        (void)ftp_stor_wait_idle(env, &write_err);
++        int err = write_err ? write_err : EIO;
++        ps5w_abort_cleanup(env, &tx_fd, &in_xfer, &in_flight, &used, &cur_idx,
++                           &write_err, &tx_off_start, &tx_flags, tx_path);
++        (void)ps5w_send_rsp(stream_fd, err, 0);
++        ps5w_drain_after_error(stream_fd);
++        break;
++      }
++    } else if(hdr.op == PS5W_OP_ABORT) {
++      if(in_xfer) {
++        ps5w_abort_cleanup(env, &tx_fd, &in_xfer, &in_flight, &used, &cur_idx,
++                           &write_err, &tx_off_start, &tx_flags, tx_path);
++      }
++      if(ps5w_send_rsp(stream_fd, 0, 0)) {
++        break;
++      }
++    } else if(hdr.op == PS5W_OP_END) {
++      if(!in_xfer) {
++        if(ps5w_send_rsp(stream_fd, EINVAL, 0)) {
++          break;
++        }
++        continue;
++      }
++      if(used > 0) {
++        size_t chunk_len = used;
++        if(ftp_stor_flush_chunk(env, tx_fd, bufs, &cur_idx, &used,
++                                &in_flight, wcap, 0, &write_err) == 0) {
++          tx_off += (off_t)chunk_len;
++        }
++      }
++      if(in_flight) {
++        (void)ftp_stor_wait_idle(env, &write_err);
++        in_flight = 0;
++      }
++      if(!write_err && tx_off_start > 0) {
++        if(ftruncate(tx_fd, tx_off)) {
++          write_err = errno ? errno : EIO;
++        }
++      }
++      int end_err = write_err;
++      uint64_t end_off = (uint64_t)tx_off;
++      if(end_err) {
++        ps5w_abort_cleanup(env, &tx_fd, &in_xfer, &in_flight, &used, &cur_idx,
++                           &write_err, &tx_off_start, &tx_flags, tx_path);
++      } else {
++        close(tx_fd);
++        tx_fd = -1;
++        in_xfer = 0;
++        used = 0;
++        cur_idx = 0;
++        tx_off_start = 0;
++        tx_flags = 0;
++        tx_path[0] = '\0';
++      }
++      if(ps5w_send_rsp(stream_fd, end_err, end_err ? 0 : end_off)) {
++        break;
++      }
++    } else if(hdr.op == PS5W_OP_RENAME) {
++      char from_abs[PATH_MAX];
++      char to_abs[PATH_MAX];
++      if(ps5w_read_abspath(env, stream_fd, hdr.len1, from_abs, sizeof(from_abs)) ||
++         ps5w_read_abspath(env, stream_fd, hdr.len2, to_abs, sizeof(to_abs))) {
++        int e = errno ? errno : EINVAL;
++        if(e == EINVAL || e == ENAMETOOLONG) {
++          (void)ps5w_send_rsp(stream_fd, e, 1);
++          ps5w_drain_after_error(stream_fd);
++        }
++        break;
++      }
++      int status = 0;
++      if(in_xfer) {
++        status = EBUSY;
++      } else {
++#ifdef S_IFLNK
++        struct stat lst;
++        if(lstat(from_abs, &lst) == 0 && S_ISLNK(lst.st_mode)) {
++          status = EACCES;
++        }
++#endif
++        if(status == 0 && rename(from_abs, to_abs) != 0) {
++          status = errno ? errno : EIO;
++        }
++      }
++      if(ps5w_send_rsp(stream_fd, status, 0)) {
++        break;
++      }
++    } else if(hdr.op == PS5W_OP_SIZE) {
++      if(hdr.len2 != 0) {
++        (void)ps5w_send_rsp(stream_fd, EINVAL, 1);
++        ps5w_drain_after_error(stream_fd);
++        break;
++      }
++      char sz_abs[PATH_MAX];
++      if(ps5w_read_abspath(env, stream_fd, hdr.len1, sz_abs, sizeof(sz_abs))) {
++        int e = errno ? errno : EINVAL;
++        if(e == EINVAL || e == ENAMETOOLONG) {
++          (void)ps5w_send_rsp(stream_fd, e, 1);
++          ps5w_drain_after_error(stream_fd);
++        }
++        break;
++      }
++      int status = 0;
++      uint64_t sz = 0;
++      if(in_xfer) {
++        status = EBUSY;
++      } else {
++        struct stat sst;
++        if(stat(sz_abs, &sst) != 0) {
++          status = errno ? errno : EIO;
++        } else if(!S_ISREG(sst.st_mode)) {
++          status = EINVAL;
++        } else {
++          sz = (uint64_t)sst.st_size;
++        }
++      }
++      if(ps5w_send_rsp(stream_fd, status, sz)) {
++        break;
++      }
++    } else if(hdr.op == PS5W_OP_BYE) {
++      if(in_xfer) {
++        ps5w_abort_cleanup(env, &tx_fd, &in_xfer, &in_flight, &used, &cur_idx,
++                           &write_err, &tx_off_start, &tx_flags, tx_path);
++      }
++      (void)ps5w_send_rsp(stream_fd, 0, 0);
++      break;
++    } else {
++      (void)ps5w_send_rsp(stream_fd, ENOTSUP, 0);
++      break;
++    }
++  }
++
++  if(in_xfer) {
++    ps5w_abort_cleanup(env, &tx_fd, &in_xfer, &in_flight, &used, &cur_idx,
++                       &write_err, &tx_off_start, &tx_flags, tx_path);
++  }
++  close(stream_fd);
++  if(free_buf) {
++    free(readbuf);
++  }
++  return 0;
++}
+diff --git a/cmd.h b/cmd.h
+index 2903541..afbc2cf 100644
+--- a/cmd.h
++++ b/cmd.h
+@@ -146,6 +146,7 @@ int ftp_cmd_STOP(ftp_env_t *env, const char* arg);
+ int ftp_cmd_XQUOTA(ftp_env_t *env, const char* arg);
+ int ftp_cmd_SELF(ftp_env_t *env, const char* arg);
+ int ftp_cmd_SELFCHK(ftp_env_t *env, const char* arg);
++int ftp_cmd_PS5W(ftp_env_t *env, const char* arg);
+ 
+ 
+ /**
+diff --git a/srv.c b/srv.c
+index a7980d5..827ea5e 100644
+--- a/srv.c
++++ b/srv.c
+@@ -120,6 +120,7 @@ static ftp_command_t commands[] = {
+   {"UPPER", ftp_cmd_UPPER},
+   {"STOP", ftp_cmd_STOP},
+   {"XQUOTA", ftp_cmd_XQUOTA},
++  {"PS5W", ftp_cmd_PS5W},
+ 
+   // duplicates that ensure commands are 4 bytes long
+   {"XCUP", ftp_cmd_CDUP},
+-- 
+2.47.3
+

@@ -148,7 +148,7 @@ void probe_park(std::string gib) {
             int         fd = -1;
             bool        ok = true;
             if (ftp) {
-                ok = connect_ftp_writer(writer, error) && writer.begin(path, 0, error);
+                ok = connect_ftp_writer(writer, error, /*prefer_own=*/true) && writer.begin(path, 0, error);
             } else {
                 fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
                 ok = fd >= 0;
@@ -187,8 +187,20 @@ void probe_park(std::string gib) {
                 uint64_t got_all = 0, wrong = 0;
                 const auto r0 = std::chrono::steady_clock::now();
                 while (rd >= 0 && got_all < done) {
-                    const ssize_t got = read(rd, back.data(), piece);
-                    if (got != (ssize_t) piece) {
+                    size_t rd_off = 0;
+                    bool   rd_ok  = true;
+                    while (rd_off < piece) {
+                        const ssize_t got = read(rd, back.data() + rd_off, piece - rd_off);
+                        if (got < 0 && errno == EINTR) {
+                            continue;
+                        }
+                        if (got <= 0) {
+                            rd_ok = false;
+                            break;
+                        }
+                        rd_off += static_cast<size_t>(got);
+                    }
+                    if (!rd_ok) {
                         break;
                     }
                     park_probe_fill(buf, got_all / piece);

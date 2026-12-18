@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5lm <ps5lm@localhost>
+Date: Tue, 1 Dec 2026 20:55:00 +0100
+Subject: [PATCH] cmd.c: coalesce binary STOR recv() into a 4 MiB write buffer
+
+Stock ftpsrv writes each recv() return directly to disk in ftp_cmd_STOR. On
+PS5 /data, small partial-recv writes achieve ~107-121 MB/s whereas 4 MiB
+writes sustain ~286 MB/s at half the memory of 8 MiB (8 MiB across two
+parallel channels vs 16 MiB). Staging binary STOR data into a 4 MiB buffer
+(falling back gracefully to readbuf/bufsize if malloc fails) and flushing
+only when full or on EOF avoids per-recv write amplification while keeping
+partial recv(), EINTR, write error reporting, and cleanup intact.
+
+---
+ cmd.c | 51 ++++++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 42 insertions(+), 9 deletions(-)
+
+diff --git a/cmd.c b/cmd.c
+index a282169..fcc6596 100644
+--- a/cmd.c
++++ b/cmd.c
+@@ -6143,17 +6143,50 @@ ftp_cmd_STOR(ftp_env_t *env, const char* arg) {
+       goto out;
+     }
+   } else {
+-    while((len = ftp_data_read(env, readbuf, bufsize)) > 0) {
+-      if(io_nwrite(fd, readbuf, (size_t)len)) {
+-        err = ftp_perror(env);
+-        ftp_data_close(env);
+-        if(free_buf) {
+-          free(readbuf);
++    // PS5LM: coalesce recv() chunks into a 4 MiB staging buffer before
++    // calling io_nwrite(). On PS5 /data, large 4 MiB writes run ~2.3x faster
++    // than flushing every partial recv() immediately.
++    const size_t coalesce_size = 4u * 1024u * 1024u;
++    char *stage = malloc(coalesce_size);
++    char *wbuf = stage ? stage : (char *)readbuf;
++    size_t wcap = stage ? coalesce_size : bufsize;
++    size_t used = 0;
++
++    for(;;) {
++      len = ftp_data_read(env, wbuf + used, wcap - used);
++      if(len > 0) {
++        used += (size_t)len;
++        if(used < wcap) {
++          continue;
+         }
+-        close(fd);
+-        goto out;
++      } else if(len < 0) {
++        break;
+       }
+-      off += len;
++
++      if(used > 0) {
++        if(io_nwrite(fd, wbuf, used)) {
++          err = ftp_perror(env);
++          ftp_data_close(env);
++          free(stage);
++          if(free_buf) {
++            free(readbuf);
++          }
++          close(fd);
++          goto out;
++        }
++        off += (off_t)used;
++        used = 0;
++      }
++
++      if(len == 0) {
++        break;
++      }
++    }
++
++    if(stage) {
++      int saved_errno = errno;
++      free(stage);
++      errno = saved_errno;
+     }
+   }
+ 
