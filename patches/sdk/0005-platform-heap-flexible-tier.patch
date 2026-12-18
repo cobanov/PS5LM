@@ -1,0 +1,103 @@
+Subject: [PATCH] platform: draw title heap segments from flexible memory first
+
+Draw 2 MiB title heap segments from the title's flexible memory budget first
+(keeping a 64 MiB reserve for libc, stacks, and system threads) before falling
+back to the direct memory pool. On PS5LM (256 MiB flexible budget) this reclaims
+the remaining ~50-85 MiB of idle flexible memory, and on titles with the default
+448 MiB flexible budget it reclaims ~230-310 MiB, keeping direct memory free for
+Vulkan weights and KV cache.
+
+Flexible segments use direct_start = -2 so heap_unmap_locked() unmaps and
+re-reserves the VA range without calling sceKernelReleaseDirectMemory().
+
+diff --git a/platform/include/ps5platform/kernel.h b/platform/include/ps5platform/kernel.h
+index 0a4a11c..8ad7e62 100644
+--- a/platform/include/ps5platform/kernel.h
++++ b/platform/include/ps5platform/kernel.h
+@@ -58,6 +58,7 @@ int32_t sceKernelQueryMemoryProtection(void *address, void **start, void **end,
+ /* Flexible memory: the title's budget for anonymous mappings and libc. */
+ int32_t sceKernelAvailableFlexibleMemorySize(size_t *available);
+ int32_t sceKernelConfiguredFlexibleMemorySize(size_t *configured);
++int32_t sceKernelMapFlexibleMemory(void **address, size_t length, int protection, int flags);
+ 
+ /* The shared-memory JIT interface. */
+ int32_t sceKernelJitCreateSharedMemory(const char *name, size_t length, int max_protection, int *fd);
+diff --git a/platform/src/heap.c b/platform/src/heap.c
+index 3ad437f..d7b89c1 100644
+--- a/platform/src/heap.c
++++ b/platform/src/heap.c
+@@ -117,17 +117,34 @@ heap_map_locked(size_t bytes)
+    if (offset > range_bytes || range_bytes - offset < bytes)
+       return (void *)-1;
+ 
+-   int64_t start = -1;
+-   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, HEAP_UNIT,
+-                                     PS5_KERNEL_DIRECT_TYPE_CPU, &start) != 0)
+-      return (void *)-1;
+    void *const at = (void *)(range_base + offset);
+    void *mapped = at;
+-   if (sceKernelMapDirectMemory(&mapped, bytes, HEAP_PROTECTION, PS5_KERNEL_MAP_FIXED, start,
+-                                HEAP_UNIT) != 0 ||
+-       mapped != at) {
+-      sceKernelReleaseDirectMemory(start, bytes);
+-      return (void *)-1;
++   int64_t start = -1;
++   /* Draw from the title's flexible memory budget first, keeping a 64 MiB
++    * reserve for libc, stacks, and system threads. This reclaims unused
++    * flexible memory for the CPU heap so direct memory stays free for Vulkan. */
++   size_t flex_avail = 0;
++   const size_t flex_reserve = (size_t)64 << 20;
++   if (sceKernelAvailableFlexibleMemorySize(&flex_avail) == 0 &&
++       flex_avail >= bytes + flex_reserve) {
++      if (sceKernelMapFlexibleMemory(&mapped, bytes, HEAP_PROTECTION,
++                                     PS5_KERNEL_MAP_FIXED) == 0 &&
++          mapped == at) {
++         start = -2;
++      } else {
++         mapped = at;
++      }
++   }
++   if (start == -1) {
++      if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, HEAP_UNIT,
++                                        PS5_KERNEL_DIRECT_TYPE_CPU, &start) != 0)
++         return (void *)-1;
++      if (sceKernelMapDirectMemory(&mapped, bytes, HEAP_PROTECTION, PS5_KERNEL_MAP_FIXED, start,
++                                   HEAP_UNIT) != 0 ||
++          mapped != at) {
++         sceKernelReleaseDirectMemory(start, bytes);
++         return (void *)-1;
++      }
+    }
+ 
+    memmove(&segments[slot + 1], &segments[slot],
+@@ -176,7 +193,8 @@ heap_unmap_locked(void *address, size_t bytes)
+       void *at = (void *)(range_base + segments[i].offset);
+       sceKernelMunmap(at, segments[i].bytes);
+       sceKernelReserveVirtualRange(&at, segments[i].bytes, PS5_KERNEL_MAP_FIXED, PS5P_PAGE);
+-      sceKernelReleaseDirectMemory(segments[i].direct_start, segments[i].bytes);
++      if (segments[i].direct_start >= 0)
++         sceKernelReleaseDirectMemory(segments[i].direct_start, segments[i].bytes);
+       mapped_bytes -= segments[i].bytes;
+    }
+    memmove(&segments[first], &segments[last], (segment_count - last) * sizeof(segments[0]));
+diff --git a/platform/tests/host_kernel.c b/platform/tests/host_kernel.c
+index 814effa..517af8f 100644
+--- a/platform/tests/host_kernel.c
++++ b/platform/tests/host_kernel.c
+@@ -294,6 +294,16 @@ sceKernelConfiguredFlexibleMemorySize(size_t *configured)
+    return 0;
+ }
+ 
++int32_t
++sceKernelMapFlexibleMemory(void **address, size_t length, int protection, int flags)
++{
++   (void)address;
++   (void)length;
++   (void)protection;
++   (void)flags;
++   return FAILED;
++}
++
+ uint64_t
+ sceKernelReadTsc(void)
+ {

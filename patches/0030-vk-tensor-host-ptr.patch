@@ -1,0 +1,166 @@
+Subject: [PATCH] ggml-vulkan, llama: expose ggml_backend_tensor_host_ptr and zero-copy state file restore
+
+Add an optional get_host_ptr callback to ggml_backend_buffer_i and a public
+ggml_backend_tensor_host_ptr() helper, implemented in ggml-vulkan for mapped
+HOST_VISIBLE | HOST_COHERENT buffers (such as PS5 unified memory).
+
+In llama-context.cpp's file state I/O:
+- llama_io_read_file::read_tensor() reads directly into host_ptr when available,
+  eliminating temporary heap staging allocations and CPU->VRAM copies on restore.
+- llama_io_write_file::write_tensor() and the non-UMA read fallback bound their
+  staging buffer to 4 MiB chunks instead of allocating the entire tensor size in
+  CPU RAM, while keeping ggml_backend_tensor_get()'s GPU->Host visibility barrier.
+
+Downstream consumers (SSD prompt-cache spillover and Direct-VRAM MoE streaming)
+also build directly on ggml_backend_tensor_host_ptr().
+
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index afb86338a..841e2da99 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -93,6 +93,8 @@ extern "C" {
+ 
+     // "offset" refers to the offset in tensor->data for setting/getting data
+     GGML_API void ggml_backend_tensor_set   (      struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
++    // optional host-coherent pointer to a tensor's backing storage for zero-staging CPU writes (NULL if unsupported)
++    GGML_API void * ggml_backend_tensor_host_ptr(const struct ggml_tensor * tensor);
+     GGML_API void ggml_backend_tensor_get   (const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size);
+     GGML_API void ggml_backend_tensor_set_2d(      struct ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
+     GGML_API void ggml_backend_tensor_get_2d(const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index 545880b06..73cd9168a 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -76,6 +76,8 @@ extern "C" {
+         void         (*get_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors,       void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors);
+         // (optional) batched tensor copies: returns true if all copies were performed, false if unsupported and no copies were performed
+         bool         (*cpy_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
++        // (optional) host-coherent pointer to a tensor's storage for zero-staging CPU writes
++        void *       (*get_host_ptr) (ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor);
+     };
+ 
+     struct ggml_backend_buffer {
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index d598ca3d8..0d1c1166d 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -528,6 +528,20 @@ void ggml_backend_tensor_get_2d_async(ggml_backend_t backend, const struct ggml_
+     backend->iface.get_tensor_2d_async(backend, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+ }
+ 
++void * ggml_backend_tensor_host_ptr(const struct ggml_tensor * tensor) {
++    if (!tensor || !tensor->data) {
++        return nullptr;
++    }
++    if (tensor->view_src && !tensor->view_src->data) {
++        return nullptr;
++    }
++    ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
++    if (!buf || !buf->iface.get_host_ptr) {
++        return nullptr;
++    }
++    return buf->iface.get_host_ptr(buf, tensor);
++}
++
+ void ggml_backend_tensor_set(struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     GGML_ASSERT(tensor);
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 778d012bc..8bc04c745 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -1059,6 +1059,7 @@ ggml_backend_buffer_i ggml_backend_vk_buffer_interface = {
+     /* .set_tensor_n    = */ ggml_backend_vk_buffer_set_tensor_n,
+     /* .get_tensor_n    = */ ggml_backend_vk_buffer_get_tensor_n,
+     /* .cpy_tensor_n    = */ ggml_backend_vk_buffer_cpy_tensor_n,
++    /* .get_host_ptr    = */ ggml_backend_vk_buffer_get_host_ptr,
+ };
+ 
+ vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t size) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index ea3b3b4b8..ff9b22e55 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -226,6 +226,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+ bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer);
+ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer);
+ void * ggml_backend_vk_buffer_get_base(ggml_backend_buffer_t buffer);
++void * ggml_backend_vk_buffer_get_host_ptr(ggml_backend_buffer_t buffer, const ggml_tensor * tensor);
+ enum ggml_status ggml_backend_vk_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor);
+ void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size);
+ void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 60cebe494..81ae2db38 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -14132,6 +14132,17 @@ void * ggml_backend_vk_buffer_get_base(ggml_backend_buffer_t buffer) {
+     UNUSED(buffer);
+ }
+ 
++void * ggml_backend_vk_buffer_get_host_ptr(ggml_backend_buffer_t buffer, const ggml_tensor * tensor) {
++    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *) buffer->context;
++    vk_buffer buf = buf_ctx->dev_buffer;
++    if (!buf || !buf->ptr ||
++        (buf->memory_property_flags & (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent)) !=
++        (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent)) {
++        return nullptr;
++    }
++    return (uint8_t *) buf->ptr + vk_tensor_offset(tensor) + tensor->view_offs;
++}
++
+ enum ggml_status ggml_backend_vk_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+     VK_LOG_DEBUG("ggml_backend_vk_buffer_init_tensor(" << buffer << " (" << buffer->context << "), " << tensor << ")");
+     if (tensor->view_src != nullptr) {
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 1fb30a36c..4a53f5057 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3535,9 +3535,18 @@ public:
+     }
+ 
+     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+-        temp_buffer.resize(size);
+-        ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
+-        write(temp_buffer.data(), temp_buffer.size());
++        if (size == 0) {
++            return;
++        }
++        constexpr size_t kChunk = 4u << 20;
++        temp_buffer.resize(std::min(size, kChunk));
++        size_t done = 0;
++        while (done < size) {
++            const size_t n = std::min(kChunk, size - done);
++            ggml_backend_tensor_get(tensor, temp_buffer.data(), offset + done, n);
++            write(temp_buffer.data(), n);
++            done += n;
++        }
+     }
+ 
+     size_t n_bytes() override {
+@@ -3560,9 +3569,23 @@ public:
+     }
+ 
+     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+-        temp_buffer.resize(size);
+-        read(temp_buffer.data(), size);
+-        ggml_backend_tensor_set(tensor, temp_buffer.data(), offset, size);
++        if (size == 0) {
++            return;
++        }
++        if (void * host_ptr = ggml_backend_tensor_host_ptr(tensor)) {
++            GGML_ASSERT(offset <= ggml_nbytes(tensor) && size <= ggml_nbytes(tensor) - offset);
++            read(static_cast<uint8_t *>(host_ptr) + offset, size);
++            return;
++        }
++        constexpr size_t kChunk = 4u << 20;
++        temp_buffer.resize(std::min(size, kChunk));
++        size_t done = 0;
++        while (done < size) {
++            const size_t n = std::min(kChunk, size - done);
++            read(temp_buffer.data(), n);
++            ggml_backend_tensor_set(tensor, temp_buffer.data(), offset + done, n);
++            done += n;
++        }
+     }
+ 
+     size_t n_bytes() override {

@@ -1,0 +1,54 @@
+PS5LM: Add LLAMA_SPLIT_FALLBACK_DIR and LLAMA_SPLIT_LAST_FILE env vars for
+sharing large final shards (e.g. Qwen4 shared Engram shard) across quants or
+across /app0/ and /data/ paths without duplicating storage.
+
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 808fb44d8..c8b618597 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -98,9 +98,44 @@ static std::vector<std::string> llama_get_list_splits(const std::string & path,
+         throw std::runtime_error(format("invalid split file: %s", path.c_str()));
+     }
+ 
++    const char * fb_dir = std::getenv("LLAMA_SPLIT_FALLBACK_DIR");
+     for (int idx = 0; idx < n_split; ++idx) {
+         int ret = llama_split_path(buf.data(), buf.size(), split_prefix.c_str(), idx, n_split);
+-        paths.push_back(std::string(buf.data(), ret));
++        std::string sp(buf.data(), ret);
++        const char * last_file = (idx == n_split - 1) ? std::getenv("LLAMA_SPLIT_LAST_FILE") : nullptr;
++        if ((fb_dir && *fb_dir) || (last_file && *last_file)) {
++            FILE * fp = std::fopen(sp.c_str(), "rb");
++            if (fp) {
++                std::fclose(fp);
++            } else {
++                bool resolved = false;
++                if (fb_dir && *fb_dir) {
++                    const size_t slash = sp.find_last_of("/\\");
++                    const std::string fname = (slash == std::string::npos) ? sp : sp.substr(slash + 1);
++                    std::string cand(fb_dir);
++                    if (!cand.empty() && cand.back() != '/' && cand.back() != '\\') {
++                        cand.push_back('/');
++                    }
++                    cand += fname;
++                    FILE * fp2 = std::fopen(cand.c_str(), "rb");
++                    if (fp2) {
++                        std::fclose(fp2);
++                        LLAMA_LOG_INFO("%s: split shard %d resolved via LLAMA_SPLIT_FALLBACK_DIR -> %s\n", __func__, idx + 1, cand.c_str());
++                        sp = std::move(cand);
++                        resolved = true;
++                    }
++                }
++                if (!resolved && last_file && *last_file) {
++                    FILE * fp3 = std::fopen(last_file, "rb");
++                    if (fp3) {
++                        std::fclose(fp3);
++                        LLAMA_LOG_INFO("%s: split shard %d resolved via LLAMA_SPLIT_LAST_FILE -> %s\n", __func__, idx + 1, last_file);
++                        sp = std::string(last_file);
++                    }
++                }
++            }
++        }
++        paths.push_back(std::move(sp));
+     }
+ 
+     return paths;

@@ -108,7 +108,7 @@ def planner_args(run):
             skip = False
         elif a in ("--log-file", "--tools"):
             skip = True
-        elif a != "--metrics":
+        elif a not in ("--metrics", "--allow-unauthenticated-tools"):
             out.append(a)
     return out
 

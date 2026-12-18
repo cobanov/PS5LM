@@ -1,0 +1,32 @@
+PS5LM: Keep IQ1/IQ2/IQ3 quants on direct mul_mat_vec_id up to batch <= 64
+(GGML_VK_MMV_ID_MAX_BATCH_IQ), avoiding full-expert FP16 dequant (~64 GiB/pass)
+and ~512 MiB prealloc_x allocations on MoE prefill and speculative verify.
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 60cebe494..7a51b7486 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -8863,7 +8863,22 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
+ static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * ids = dst->src[2];
+-    return ids->ne[1] <= 8 && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type));
++    // Quants without a direct mul_mm_id kernel (IQ1/IQ2/IQ3) otherwise fall back to
++    // ggml_vk_mul_mat_id_q_f16, which dequantizes ALL n_expert weights to FP16 on every
++    // pass (~512 MiB/tensor = 64 GiB per 40-layer pass) and allocates ~512 MiB prealloc_x.
++    static const int64_t iq_max_batch = []() -> int64_t {
++        if (const char * e = getenv("GGML_VK_MMV_ID_MAX_BATCH_IQ"); e && *e && atoi(e) > 0) {
++            return (int64_t) std::clamp(atoi(e), 8, 256);
++        }
++        return 64;
++    }();
++    const bool no_direct_mm_id =
++        src0->type == GGML_TYPE_IQ1_S   || src0->type == GGML_TYPE_IQ1_M  ||
++        src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS ||
++        src0->type == GGML_TYPE_IQ2_S   || src0->type == GGML_TYPE_IQ3_XXS ||
++        src0->type == GGML_TYPE_IQ3_S;
++    const int64_t max_b = no_direct_mm_id ? iq_max_batch : 8;
++    return ids->ne[1] <= max_b && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type));
+ }
+ 
+ bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx) {

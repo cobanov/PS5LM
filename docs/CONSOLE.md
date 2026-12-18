@@ -119,7 +119,7 @@ PS5LM's app (`ps5/app`, PPSA99575) is a title, not a payload: it gets the consol
 | Prompt | 35 to 50 tok/s |
 | Generation | 21 tok/s on a short prompt, 9 tok/s after the web UI's 371-token prompt |
 
-The pool is what `sceKernelGetDirectMemorySize()` returns, and `sce_sys/param.json` sets it. Up to v0.9.1 the app's file carried the `amm` block (`pagetableMemorySizeInMib` 256, 512 GiB address ranges) and the `kernel` block (256 MiB CPU and 256 MiB GPU page tables) of ps5-homebrew-ui's template, and the pool was 11.4375 GiB (12,280,922,112 bytes, from a user's log in #23). PS5_Vulkan's and PS5_RetroArch's titles declare no `amm` block and no page-table sizes and get 12 GiB (PS5_Vulkan measured on system software 6.02 to 12.70, PS5_RetroArch's probe on 12.09); that probe mapped an 11.875 GiB block from it and touched every word, so the default page tables hold a pool-sized mapping. Neither the GL stack nor RADV calls an AMM function (only `sceKernelAllocateDirectMemory` and `sceKernelMapDirectMemory`). The blocks are gone since; the app logs the pool and the flexible memory at start (`memory at start` in `app.log`). Not yet measured on 13.60. The flexible pool (448 MiB, the system's default) is the other part of the title's budget: ProsperoEden declares 320 MiB in `kernel.flexibleMemorySize` and its direct pool grows by the 128 MiB; PS5LM keeps the default until `app.log` shows how much of it the app leaves free.
+The pool is what `sceKernelGetDirectMemorySize()` returns, and `sce_sys/param.json` sets it. Up to v0.9.1 the app's file carried the `amm` block (`pagetableMemorySizeInMib` 256, 512 GiB address ranges) and the `kernel` block (256 MiB CPU and 256 MiB GPU page tables) of ps5-homebrew-ui's template, and the pool was 11.4375 GiB (12,280,922,112 bytes, from a user's log in #23). PS5_Vulkan's and PS5_RetroArch's titles declare no `amm` block and no page-table sizes and get 12 GiB (PS5_Vulkan measured on system software 6.02 to 12.70, PS5_RetroArch's probe on 12.09); that probe mapped an 11.875 GiB block from it and touched every word, so the default page tables hold a pool-sized mapping. Neither the GL stack nor RADV calls an AMM function (only `sceKernelAllocateDirectMemory` and `sceKernelMapDirectMemory`). The blocks are gone since; the app logs the pool and the flexible memory at start (`memory at start` in `app.log`). Not yet measured on 13.60. The flexible pool is the other part of the title's budget, 448 MiB by default: ProsperoEden declares 320 MiB in `kernel.flexibleMemorySize`, and its direct pool grows by the 128 MiB. PS5LM declares 256 MiB, and its direct pool is 12.1875 GiB instead of 12. The app's own CPU heap is in the direct pool; the flexible pool holds what libc and the system libraries take. On 11.60 (2026-11-11), 148 MiB of it was free at start, 132 MiB with a fleet worker running, and 111 MiB with the app serving a model with its screen (5.28 GiB of the direct pool still free). The pool follows `param.json` only when the title starts from the home screen: a restart for a model (LoadExec) keeps the pool the title started with.
 
 What a title has to do differently from a payload, each found by a crash:
 
@@ -131,25 +131,34 @@ What a title has to do differently from a payload, each found by a crash:
 
 ### Prompt batch
 
-llama-server's `-ub` is how many prompt tokens go through the GPU at once. The planner gives language
-models 64 (`kPromptUbatch` in `ps5/app/model_plan.hpp`), what the console has run since the first
-release; decision models and image encoders get 2048. A larger batch needs larger compute buffers.
-Measured on a PC (RTX 3090, ggml-vulkan with cooperative matrices, integer dot products and bf16 off,
-so it takes the console's shader paths): Qwen3.8-27B UD-Q2_K_XL at 64k with a q4_0 cache, flash
-attention on, a 2,048-token prompt and 128 tokens generated, the faster of two runs.
+llama-server's `-ub` is how many prompt tokens go through the GPU at once. The planner first picks the
+longest context and best KV cache at `kPromptUbatch` (64), then steps `-ub` up through `512`, `256`,
+and `128` while the total still fits the device budget (`kPromptUbatchAuto` in `ps5/app/model_plan.hpp`).
+That keeps context length and KV precision intact while giving roomy models faster prompt processing;
+decision models and non-causal image encoders still get 2048. A larger batch needs larger compute
+buffers, about 38 bytes a token per unit of feed-forward width (`0.28 GiB` extra at `-ub 512` on 27B,
+`0.20 GiB` on 9B).
 
-| `-ub` | Device compute buffer | Host compute buffer | Prompt, PC | Generation, PC |
-|---|---|---|---|---|
-| 64 | 27 MiB | 13 MiB | 270 tok/s | 35.1 tok/s |
-| 128 | 54 MiB | 26 MiB | 307 tok/s | 34.9 tok/s |
-| 256 | 108 MiB | 52 MiB | 332 tok/s | 34.4 tok/s |
-| 512 | 216 MiB | 104 MiB | 355 tok/s | 34.2 tok/s |
+Measured on the console (12 GiB pool, flash attention on, 6,830-token prompt, 256 tokens generated):
 
-The speeds are the PC's, not the console's. The buffers carry over: on the console both come from the
-pool, about 38 bytes a token for each unit of feed-forward width, which the planner now counts. With
-the 11.04 GiB a v0.9.1 console had free before a model (#23), the 27B gets 32k at any of these sizes;
-with the 12 GiB pool it keeps 64k at 64 to 256 (11.4 of 11.6 GiB expected) and only just fits at 512.
-`scripts/bench-ubatch.py` measures speed and memory on the console, size by size.
+| Model | Context / KV | `-ub` | Pool free when ready | Prompt | Generation |
+|---|---|---|---|---|---|
+| Qwen3.8-27B UD-Q2_K_XL | 64k / `q4_0` | 64 | 1.26 GiB | 118.1 tok/s | 19.9 tok/s |
+| Qwen3.8-27B UD-Q2_K_XL | 64k / `q4_0` | 128 | 1.22 GiB | 130.4 tok/s | 19.8 tok/s |
+| Qwen3.8-27B UD-Q2_K_XL | 64k / `q4_0` | 256 | 1.14 GiB | 140.2 tok/s | 19.8 tok/s |
+| Qwen3.8-27B UD-Q2_K_XL | 64k / `q4_0` | 512 | 0.98 GiB | 144.5 tok/s | 19.8 tok/s |
+| Qwen3.8-27B UD-Q2_K_XL | 131k / `q4_0` | 128 | 0.06 GiB | 130.4 tok/s | 19.8 tok/s |
+| Ornith-1.5-9B Q4_K_M | 64k / `q8_0` | 64 | 5.27 GiB | 402.8 tok/s | 50.4 tok/s |
+| Ornith-1.5-9B Q4_K_M | 64k / `q8_0` | 256 | — | 484.3 tok/s | 50.4 tok/s |
+| Ornith-1.5-9B Q4_K_M | 64k / `q8_0` | 512 | 5.04 GiB | 499.7 tok/s | 50.3 tok/s |
+| Ornith-1.5-9B Q4_K_M | 262k / `q8_0` | 512 | 1.47 GiB | 497.3 tok/s | 50.3 tok/s |
+
+At 131k on Qwen3.8-27B, `-ub 256` fails to allocate the context while `-ub 128` fits and runs at full
+speed, which is why the console planner steps `-ub` down before touching context length. Fleet-managed
+splits (`fleet/planner.py`) and single-console replicas (`fleet/devices.py`, which keep Fleet's 512 MiB
+PS5 reserve) default to `-ub 256` (see `docs/FLEET.md`), with `replica_args(..., ubatch=...)` available
+when a tighter context needs a smaller batch. `scripts/bench-ubatch.py` measures speed and memory on
+the console, size by size.
 
 ### Probes
 
@@ -162,7 +171,17 @@ from a drive instead of holding them in memory (Qwen3.8-Flash-Next on the roadma
 | `bench-read <model file>` | Sequential reads (8 MiB, up to 2 GiB), then three seconds each of random reads of 64 KiB, 256 KiB, 1 MiB and 4 MiB with one and four threads, through the cache and with `O_DIRECT`: MB/s, reads a second, median and p99 latency |
 | `bench-memory` | The direct pool and what the system keeps of a nominal 12 GiB, its largest free block, the flexible pool; with no model loaded, also the largest block that allocates and maps, given back at once |
 | `bench-write` | Write speed by method to the data folder and a USB drive |
+| `bench-park [GiB]` | The write path of parked state ([FLEET.md](FLEET.md#parked-state)), sustained: that many GiB (4) in 8 MiB pieces through ftpsrv to the data folder, `/mnt/usb0` and `/mnt/ext0`, the speed of every GiB, then read back in 8 MiB reads and checked; on the two drives also the title's own writes. Works beside a running worker |
 | `memory` | One `memory asked` line: pools, CPU heap and ggml's devices |
+| `memory each` / `memory off` | A `memory after a request` line after every request, and `memory after the trim` after its heap trim; or no more |
+| `trim` | Trims the heap now, between a `memory before trim` and a `memory after trim` line |
+| `trim on` / `trim off` | The heap trim 0.25 s after each request and every 10 s (on by default) |
+
+The memory line ends with exact figures, for example `[MiB: largest 1843, heap 973 in 412 segments, in use 920,
+walk 2.1 ms, trim 0.4 ms, requests 12, in flight 0]`: the largest free block of the direct pool, the CPU heap's
+mapped direct memory and in how many segments, what of it is in blocks handed out, and llama-server's POST requests
+ended and in flight. The heap is the payload SDK's with [`patches/sdk`](../patches/sdk/README.md); its trim hands
+segments with nothing left in them back to the pool the GPU shares.
 
 Point `bench-read` at a model of several GiB on the drive in question (internal storage, the M.2
 drive or USB), so the cache holds little of it; the `O_DIRECT` lines are the drive itself.
