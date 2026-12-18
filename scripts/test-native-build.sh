@@ -61,7 +61,7 @@ clang++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread ps5/app/ftp_writer_test.cp
 run_with_timeout 60 "$output/tools/ftp_writer_test"
 clang++ -std=c++17 -O1 ps5/app/report_test.cpp ps5/app/report.cpp -o "$output/tools/report_test"
 run_with_timeout 60 "$output/tools/report_test"
-clang++ -std=c++17 -O1 ps5/app/model_plan_test.cpp ps5/app/model_plan.cpp -o "$output/tools/model_plan_test"
+clang++ -std=c++17 -O1 -Wall -Wextra -Werror ps5/app/model_plan_test.cpp ps5/app/model_plan.cpp -o "$output/tools/model_plan_test"
 run_with_timeout 60 "$output/tools/model_plan_test"
 log_wraps=-Wl,--wrap=printf,--wrap=fprintf,--wrap=vprintf,--wrap=vfprintf,--wrap=puts,--wrap=fputs,--wrap=fputc,--wrap=putc,--wrap=putchar,--wrap=fwrite,--wrap=abort
 clang++ -std=c++17 -O1 -U_FORTIFY_SOURCE -pthread ps5/app/log_sink_test.cpp ps5/app/log_sink.cpp "$log_wraps" -o "$output/tools/log_sink_test"
@@ -89,6 +89,16 @@ llama_revision=$(git ls-tree HEAD third_party/llama.cpp | awk '{print $3}')
 clang++ -std=c++20 -O1 -I"$llama/vendor" ps5/app/activity_test.cpp ps5/app/activity.cpp \
     ps5/app/stats.cpp ps5/app/storage.cpp ps5/app/heap_info.cpp -pthread -o "$output/tools/activity_test"
 run_with_timeout 60 "$output/tools/activity_test"
+# Host checks, no console or server: settings JSON resilience and market split/replan logic.
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$llama/vendor" \
+    ps5/app/settings_test.cpp ps5/app/settings.cpp -o "$output/tools/settings_test"
+run_with_timeout 60 "$output/tools/settings_test"
+clang -O2 -I"$llama/vendor/hash" -c "$llama/vendor/hash/sha256/sha256.c" -o "$output/tools/sha256.o"
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Ips5/app -I"$llama/vendor" -I"$llama/vendor/hash" \
+    ps5/app/market_test.cpp ps5/app/market.cpp ps5/app/model_plan.cpp ps5/app/settings.cpp \
+    ps5/app/storage.cpp "$output/tools/sha256.o" \
+    -pthread -o "$output/tools/market_test"
+run_with_timeout 60 "$output/tools/market_test"
 ftpsrv_revision=$(git ls-tree HEAD third_party/ftpsrv | awk '{print $3}')
 [[ -f "$root/third_party/ftpsrv/Makefile.ps5" && $(git -C "$root/third_party/ftpsrv" rev-parse HEAD) == "$ftpsrv_revision" ]] || {
     echo 'title-check: initialize the pinned ftpsrv submodule first' >&2; exit 2;
