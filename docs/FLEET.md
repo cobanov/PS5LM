@@ -7,6 +7,10 @@ CPU, a Mac's GPU (Metal) and an RTX 3090 (CUDA and Vulkan) (2026-11-01 and
 11-02, below); more consoles at once are not validated by the maintainers.** This is not a performance claim. Up to v0.10.0 the worker was a
 separate build, `ps5lm-app-fleet-v0.10.0.zip`; from v0.11.0 every PS5LM has it.
 
+When using the console as an experimental RPC client, pass a numeric IPv4
+address for each worker. Hostnames are not resolved on the console. The host
+controller still supports its normal resolver.
+
 What it is for: a model that does not fit in one console's memory runs across
 several, each holding a run of its layers. Every token passes through every
 worker over the network, so it is not faster than one console; it makes larger
