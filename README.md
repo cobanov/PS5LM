@@ -115,7 +115,9 @@ these payloads loaded:
 
 1. Download `ps5lm-app-vX.Y.Z.zip` from the [latest release](https://github.com/cobanov/PS5LM/releases/latest) and unzip it.
 2. Copy the `PPSA99575` folder to `/data/homebrew` over FTP. ShadowMountPlus adds **PS5LM** to the
-   home screen.
+   home screen. If launch stops after the copy, check that the transfer kept the
+   execute bit on `PPSA99575/eboot.bin` and `PPSA99575/sce_module/libc.prx`
+   (see [#169](https://github.com/cobanov/PS5LM/issues/169)).
 3. Open PS5LM, go to **Models > Suggested** and get a model. Or copy a `.gguf` to
    `/data/PS5LM/models`, or to `PS5LM/models` on a USB drive.
 4. Load it. Once Home says Ready, open `http://<console>:8081` in a browser, or point your OpenAI or

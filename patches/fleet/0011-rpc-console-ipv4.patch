@@ -1,0 +1,23 @@
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -798,12 +798,20 @@
+ #endif
+     addr.sin_family = AF_INET;
+     addr.sin_port = htons(port);
++#if defined(__PROSPERO__)
++    // The title has no host resolver. Require an IPv4 literal on the console.
++    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
++        LOG_ERROR("RPC on PS5 requires a numeric IPv4 address\n");
++        return nullptr;
++    }
++#else
+     struct hostent * server = gethostbyname(host);
+     if (server == NULL) {
+         LOG_ERROR("Cannot resolve host '%s'\n", host);
+         return nullptr;
+     }
+     memcpy(&addr.sin_addr.s_addr, server->h_addr, server->h_length);
++#endif
+     if (::connect(sockfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+         return nullptr;
+     }
