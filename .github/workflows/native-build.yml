@@ -26,7 +26,7 @@ jobs:
       - name: Existing synthetic GGUF model-planner regression test
         run: |
           mkdir -p build
-          c++ -std=c++17 -O1 ps5/app/model_plan_test.cpp ps5/app/model_plan.cpp -o build/model_plan_test
+          c++ -std=c++17 -O1 -Wall -Wextra -Werror ps5/app/model_plan_test.cpp ps5/app/model_plan.cpp -o build/model_plan_test
           timeout --kill-after=10 60 build/model_plan_test
       - name: Log sink regression test (prints never wait for the log file)
         run: |
@@ -37,20 +37,44 @@ jobs:
       - name: FTP writer path-safety and loopback transfer tests
         run: |
           mkdir -p build
-          c++ -std=c++17 -O1 -pthread ps5/app/ftp_writer_test.cpp ps5/app/ftp_writer.cpp -o build/ftp_writer_test
+          c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread ps5/app/ftp_writer_test.cpp ps5/app/ftp_writer.cpp -o build/ftp_writer_test
           timeout --kill-after=10 60 build/ftp_writer_test
       - name: Report redaction regression test
         run: |
           mkdir -p build
           c++ -std=c++17 -O1 ps5/app/report_test.cpp ps5/app/report.cpp -o build/report_test
           timeout --kill-after=10 60 build/report_test
-      - name: Two-channel prompt cache writer regression test
+      - name: Three-channel prompt cache writer regression test
         if: hashFiles('ps5/app/prompt_cache_writer_test.cpp') != ''
         run: |
           mkdir -p build
           c++ -std=c++20 -O2 -Wall -Wextra -Werror -Dconnect_ftp_writer=real_connect_ftp_writer -c ps5/app/ftp_writer.cpp -o build/ftp_w.o
           c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread ps5/app/prompt_cache_writer_test.cpp ps5/app/prompt_cache_writer.cpp build/ftp_w.o -o build/prompt_cache_writer_test
           timeout --kill-after=10 60 build/prompt_cache_writer_test
+      - name: Patched ftpsrv STOR and PS5W end-to-end host regression test
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          git submodule update --init --depth 1 third_party/ftpsrv
+          ftpsrv_host=build/ftpsrv-host-src
+          rm -rf -- "$ftpsrv_host"
+          mkdir -p "$ftpsrv_host"
+          git -C third_party/ftpsrv archive HEAD | tar -x -C "$ftpsrv_host"
+          for p in patches/ftpsrv/*.patch; do
+            patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$ftpsrv_host" -i "$PWD/$p"
+          done
+          ftpsrv_objs=()
+          for src in srv.c cmd.c io.c notify.c self.c sha256.c io-linux.c cmd-linux.c self-linux.c; do
+            if [[ -f "$ftpsrv_host/$src" ]]; then
+              cc -Wall -Werror -O2 -pthread -DVERSION_TAG=\"test\" -DPS5W_IDLE_TRIM_MS=500 -I"$ftpsrv_host" \
+                -c "$ftpsrv_host/$src" -o "$ftpsrv_host/${src%.c}.o"
+              ftpsrv_objs+=("$ftpsrv_host/${src%.c}.o")
+            fi
+          done
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -DPS5W_IDLE_TRIM_MS=500 -I"$ftpsrv_host" -Ips5/app \
+            ps5/app/ftpsrv_stor_test.cpp ps5/app/ftp_writer.cpp "${ftpsrv_objs[@]}" \
+            -o build/ftpsrv_stor_test
+          timeout --kill-after=10 60 build/ftpsrv_stor_test
 
   ps5-title:
     name: Full PS5 title cross-build and static package checks

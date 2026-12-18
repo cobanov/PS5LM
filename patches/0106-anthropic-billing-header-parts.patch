@@ -1,0 +1,58 @@
+diff --git a/tools/server/server-chat.cpp b/tools/server/server-chat.cpp
+index 51df7c7..fe603ce 100644
+--- a/tools/server/server-chat.cpp
++++ b/tools/server/server-chat.cpp
+@@ -431,9 +431,8 @@ void normalize_anthropic_billing_header(std::string & system_text) {
+         }
+         system_text.erase(0, cut);
+ 
+-        static bool logged = false;
+-        if (!logged) {
+-            logged = true;
++        static std::atomic<bool> logged { false };
++        if (!logged.exchange(true)) {
+             LOG_INF("%s: removed the Claude Code billing header (%d field(s))\n", __func__, pairs);
+         }
+         return;
+@@ -443,10 +442,9 @@ void normalize_anthropic_billing_header(std::string & system_text) {
+     const size_t cch_length = 5;
+     const size_t index_cch = system_text.find("cch=", marker_len);
+     if (index_cch == std::string::npos) {
+-        static bool warned = false;
+-        if (!warned) {
+-            warned = true;
+-            LOG_WRN("%s: unrecognized billing header, left as is: %s\n", __func__, system_text.c_str());
++        static std::atomic<bool> warned { false };
++        if (!warned.exchange(true)) {
++            LOG_WRN("%s: unrecognized billing header, left as is: %.120s\n", __func__, system_text.c_str());
+         }
+         return;
+     }
+@@ -457,7 +455,7 @@ void normalize_anthropic_billing_header(std::string & system_text) {
+             system_text[index_replace + i] = 'f';
+         }
+     } else {
+-        LOG_ERR("anthropic string not as expected: %s", system_text.c_str());
++        LOG_ERR("anthropic string not as expected: %.120s", system_text.c_str());
+     }
+ }
+ 
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 94c9dab..1917717 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1656,8 +1656,13 @@ json oaicompat_chat_params_parse(
+     // a proxy may forward an Anthropic prompt (and its per-conversation billing header) to this
+     // endpoint; drop the header so it does not split the KV prefix cache
+     for (auto & msg : inputs.messages) {
+-        if (msg.role == "system") {
++        if (msg.role == "system" || msg.role == "developer") {
+             normalize_anthropic_billing_header(msg.content);
++            for (auto & part : msg.content_parts) {
++                if (part.type == "text") {
++                    normalize_anthropic_billing_header(part.text);
++                }
++            }
+         }
+     }
+     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
