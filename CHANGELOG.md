@@ -294,6 +294,9 @@ v0.1.x are the upstream payload releases by cobanov.
   build against one CPU RPC worker, with and without flash attention.
 
 ### Fixed
+- L1 and R1 walk the pages while the app starts, instead of the controller doing nothing until the
+  GPU is open and every model's header is read (#62). The other buttons still wait for the start
+  to finish.
 - **The planner counts only a hybrid model's attention layers as KV cache** (#107). Files that
   list `attention.head_count_kv` per layer (Nemotron-H, Granite 4 hybrid, LFM2, Jamba) give a
   cache only to the layers where it is not zero, and the recurrent state to the layers llama.cpp
