@@ -7,7 +7,11 @@ v0.1.x are the upstream payload releases by cobanov.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-18
+
 ### Added
+- **Reuse the system and tools prefix** across conversations and restarts
+  when the prompt matches (#159).
 - **USB keyboard, USB mouse, and HDMI-CEC TV remote input** on the native
   dashboard: type prompts directly with a keyboard, navigate and click pages,
   rows, hints, and dialogs with a mouse (with an auto-hiding cursor), or use a
@@ -168,6 +172,11 @@ v0.1.x are the upstream payload releases by cobanov.
   next one although the worker was fine.
 
 ### Changed
+- The model planner accounts for split files and architecture-specific memory,
+  supports asymmetric q8_0/q4_0 KV, and recalculates Market plans (#163).
+- The bundled FTP server combines writes into 4 MiB blocks (#133).
+- The release ZIP preserves executable permissions for the title and its
+  runtime library. Check both files after FTP transfers (#169).
 - **The app without its screen**: `PS5LM_SCREEN=off` in `env.txt` starts the app
   without its screen and dashboard, as `PS5LM_WORKER_SCREEN=off` does for a fleet
   worker. The server answers as before and the TV keeps the system's splash; the
