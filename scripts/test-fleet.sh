@@ -102,6 +102,7 @@ if [[ ${1:-} == --rpc ]]; then
     fi
     run_with_timeout 180 python3 tests/server_kv_rotation_test.py --build "$out"
     run_with_timeout 180 python3 tests/server_kq_mask_test.py --build "$out"
+    run_with_timeout 300 python3 tests/server_vision_warmup_test.py --build "$out"
     if [[ -f tests/disk_cache_v2_test.cpp && -f third_party/llama.cpp/tools/server/server-disk-io.h ]]; then
         dc_v2_darwin=()
         if [[ $(uname -s) == Darwin ]]; then
