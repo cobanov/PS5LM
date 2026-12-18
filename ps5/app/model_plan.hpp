@@ -23,27 +23,51 @@ struct ModelInfo {
     std::string arch;   // general.architecture
     std::string decision;  // "<arch>.decision.type" (openjev, clef, lfm2-d1, ...): answers /v1/systemone, not chat
     uint64_t    file_bytes      = 0;
-    uint32_t    n_layer         = 0;
-    uint32_t    n_ff            = 0;   // feed-forward width, the widest layer's
-    uint32_t    n_head_kv       = 0;
-    uint32_t    key_length      = 0;   // per KV head
-    uint32_t    value_length    = 0;
-    uint32_t    full_attn_every = 1;   // 1: every layer is attention
-    uint32_t    n_attn_layers   = 0;   // layers with a KV cache, when the file lists them per layer; 0: by full_attn_every
-    uint32_t    n_swa_layers    = 0;   // attention layers that keep only a sliding window
-    uint32_t    swa_window      = 0;   // that window, in tokens
-    uint32_t    n_ctx_train     = 0;
-    uint32_t    n_expert        = 0;   // 0: dense
-    uint64_t    state_bytes     = 0;   // recurrent state, all layers (f32)
-    double      bias_bytes      = 0;   // attention bias buffers, per context token and ubatch token
-    std::string mmproj;                // a vision projector beside the model, or empty
-    uint64_t    mmproj_bytes    = 0;
-    std::string projector_type;        // clip.projector_type: the projector's own, or the paired one's
-    bool        ok              = false;
+    uint32_t    n_layer               = 0;
+    uint32_t    n_ff                  = 0;   // feed-forward width, the widest layer's
+    uint32_t    eff_ff                = 0;   // effective active FFN width per token (dense or active MoE + shared)
+    uint32_t    n_head_kv             = 0;
+    uint32_t    key_length            = 0;   // per KV head
+    uint32_t    value_length          = 0;
+    uint32_t    full_attn_every       = 1;   // 1: every layer is attention
+    uint32_t    n_attn_layers         = 0;   // layers with an allocated KV cache; 0: by full_attn_every unless has_attn_layer_count
+    uint32_t    n_swa_layers          = 0;   // attention layers that keep only a sliding window
+    uint32_t    swa_window            = 0;   // that window, in tokens
+    uint32_t    n_ctx_train           = 0;
+    uint32_t    n_expert              = 0;   // 0: dense
+    uint64_t    state_bytes           = 0;   // recurrent state, all layers (f32)
+    double      bias_bytes            = 0;   // attention bias buffers, per context token and ubatch token
+    uint32_t    n_embd                = 0;   // embedding_length: the width a projector must feed
+    uint32_t    projection_dim        = 0;   // a projector's output width (clip.vision/audio.projection_dim), 0: unknown
+    std::string mmproj;                      // a vision projector beside the model, or empty
+    uint64_t    mmproj_bytes          = 0;
+    std::string projector_type;              // clip.projector_type: the projector's own, or the paired one's
+    bool        has_mla               = false; // key_length_mla > 0 && value_length_mla > 0 (caches K only)
+    bool        has_attn_layer_count  = false; // exact per-layer count computed (allows n_kv_layers() == 0)
+    bool        has_unaligned_kv_head = false; // any KV layer head_k % 32 != 0 or head_v % 32 != 0
+    double      full_kv_k_elems       = 0;   // full-attn own-KV sum(hkv * key_len) per token
+    double      full_kv_v_elems       = 0;   // full-attn own-KV sum(hkv * val_len) per token (!has_mla)
+    double      swa_kv_k_elems        = 0;   // SWA own-KV sum(hkv * key_len) per window token
+    double      swa_kv_v_elems        = 0;   // SWA own-KV sum(hkv * val_len) per window token (!has_mla)
+    double      idx_kv_k_elems        = 0;   // non-compact sparse indexer K elems per ctx token (in type_k)
+    uint32_t    idx_kpool             = 0;   // qwen4exp compact_kpool divisor (>1 uses pool + ring in type_k)
+    uint32_t    idx_dim               = 0;   // qwen4exp indexer head size
+    uint32_t    idx_compact_layers    = 0;   // qwen4exp non-recurrent trunk layers using compact_kpool
+    uint64_t    max_full_layer_kv_elems = 0; // largest full-attn layer's hkv * (key_len + val_len)
+    uint64_t    max_swa_layer_kv_elems  = 0; // largest SWA layer's hkv * (key_len + val_len)
+    uint32_t    split_parts_found     = 0;   // local split shards found (>0 when split)
+    uint32_t    split_parts_total     = 0;   // expected split shard count from filename (>1 when split; 0 when unsplit)
+    bool        ok                    = false;
     std::string error;
 
     uint32_t n_kv_layers() const {
-        return n_attn_layers ? n_attn_layers : full_attn_every > 1 ? n_layer / full_attn_every : n_layer;
+        return (has_attn_layer_count || n_attn_layers) ? n_attn_layers
+             : full_attn_every > 1                     ? n_layer / full_attn_every
+                                                       : n_layer;
+    }
+
+    bool is_split_incomplete() const {
+        return split_parts_total > 0 && split_parts_found < split_parts_total;
     }
 };
 
@@ -53,22 +77,27 @@ struct ModelInfo {
 // Fetch enough to hold the metadata (16 MiB covers large vocabularies).
 ModelInfo read_model_header(const std::string & name, const std::string & head, uint64_t file_bytes);
 
-// The vision projector ("mmproj") beside a model, or empty.
-std::string find_mmproj(const std::string & model_path);
+// The vision projector ("mmproj") beside a model, or empty. With the model's
+// width (n_embd), a projector whose header gives another output width is passed
+// over for the next-best name.
+std::string find_mmproj(const std::string & model_path, uint32_t n_embd = 0);
 
 ModelInfo read_model_info(const std::string & path);
 
-// Bytes of KV cache per token of context, for a cache type ("f16", "q8_0", "q4_0"):
-// the full-attention layers. Sliding-window layers add a fixed amount (plan_model).
+// Bytes of KV cache per token of context, for a cache type ("f16", "q8_0", "q8_0/q4_0", "q4_0"):
+// the full-attention layers (plus non-compact sparse indexer K cache). Sliding-window and
+// compact_kpool layers add their bounded budgets inside plan_model.
 double kv_bytes_per_token(const ModelInfo & m, const std::string & type);
+
+// True if `type` ("f16", "q8_0", "q8_0/q4_0", "q4_0") is valid for `m` in llama.cpp.
+bool kv_type_supported(const ModelInfo & m, const std::string & type);
 
 // The Vulkan scratch flash attention takes for a dense f16 copy of one layer's
 // K and V (ggml-vulkan's prealloc_x), at that many cache tokens: a quantized
-// cache is copied for a ubatch of 64 or more, and on AMD (but RDNA4) an f16
-// cache too for a ubatch of 256 or more, as its rows are strided. ggml-vulkan
-// grows it with the context during a chat; the app has it made at this size
-// the first time it is needed (GGML_VK_PREALLOC_X, patches/0046), so plans
-// count it, at whatever -ub they step up to. 0 below those ubatches.
+// cache ("q8_0", "q8_0/q4_0", "q4_0") is copied for a ubatch of 64 or more,
+// and on AMD (but RDNA4) an f16 cache too for a ubatch of 256 or more, as its
+// rows are strided. Returns 0 below those ubatches or when the model has no
+// KV-cache attention layers.
 uint64_t fa_scratch_bytes(const ModelInfo & m, const std::string & type, uint32_t tokens, uint32_t ubatch);
 
 struct Preset {
@@ -109,11 +138,13 @@ struct Plan {
     bool        fits = false;
     uint32_t    ctx  = 0;
     uint32_t    ubatch = 0;
-    std::string kv_type;      // cache type for K and V
-    double      weights_gib  = 0;
-    double      kv_gib       = 0;
-    uint64_t    scratch_bytes = 0;  // GGML_VK_PREALLOC_X: flash attention's f16 copy of the cache
-    double      state_gib    = 0;
+    std::string kv_type;      // cache type summary ("f16", "q8_0", "q8_0/q4_0", "q4_0")
+    std::string kv_type_k;    // actual -ctk type (draft caches in #162 keep floor >= q8_0, never q8_0/q4_0)
+    std::string kv_type_v;    // actual -ctv type
+    double      weights_gib   = 0;
+    double      kv_gib        = 0;
+    uint64_t    scratch_bytes = 0;  // flash attention's dense f16 K/V scratch (ggml-vulkan prealloc_x)
+    double      state_gib     = 0;
     double      reserve_gib  = 0;   // compute buffers and the CPU side
     double      total_gib    = 0;
     std::string why;          // one line for the UI
@@ -121,10 +152,11 @@ struct Plan {
 };
 
 // budget_gib: device memory free before loading (the app reads it from ggml).
-// kv_force: one cache type ("f16", "q8_0", "q4_0") instead of the best that fits.
+// kv_force: one cache type ("f16", "q8_0", "q8_0/q4_0", "q4_0") instead of the best that fits.
 // ubatch: prompt batch for a language model (0 = auto step-up 512/256/128/64 within budget).
 Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap = 65536, const char * kv_force = nullptr,
-                uint32_t ubatch = kPromptUbatchAuto);
+                uint32_t ubatch = kPromptUbatchAuto, const char * disk_cache_mode = "off",
+                uint32_t disk_cache_mib = 4096, const char * disk_cache_dir = "/data/PS5LM/cache/prompts");
 
 // Every .gguf in the given folders (not recursive), sorted by name. Split
 // files are listed by their first part only.

@@ -1,10 +1,47 @@
 #!/usr/bin/env bash
 # Full native cross-build and static package validation, NOT console execution.
 set -euo pipefail
+export LC_ALL=C
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 output="$root/build/native-ci"
 mkdir -p "$output/tools"
+_ps5lm_timeout=""
+if command -v timeout >/dev/null 2>&1 && timeout --kill-after=10 5 true 2>/dev/null; then
+    _ps5lm_timeout="timeout --kill-after=10"
+elif command -v gtimeout >/dev/null 2>&1; then
+    _ps5lm_timeout="gtimeout --kill-after=10"
+fi
+run_with_timeout() {
+    local secs=$1
+    shift
+    if [[ -n $_ps5lm_timeout ]]; then
+        $_ps5lm_timeout "$secs" "$@"
+    else
+        python3 - "$secs" "$@" <<'PY_TIMEOUT'
+import os, signal, subprocess, sys
+secs = float(sys.argv[1])
+p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    p.wait()
+    sys.exit(124)
+PY_TIMEOUT
+    fi
+}
 # Clear stale success evidence even if a preflight check below fails.
 rm -f "$output/result.json"
 export PS5LM_NATIVE_SOURCES="${PS5LM_NATIVE_SOURCES:-$root/.deps/native-ci-src}"
@@ -19,23 +56,73 @@ export LLVM_CONFIG="$llvm_config"
 for tool in git clang clang++ make wget unzip sha256sum timeout python3 cmake ninja meson rsync glslangValidator glslc pkg-config curl ffmpeg patch; do
     command -v "$tool" >/dev/null || { echo "title-check: missing $tool" >&2; exit 2; }
 done
-# Host check, no console or server: FtpWriter refuses a path with a line break.
-clang++ -std=c++17 -O1 ps5/app/ftp_writer_test.cpp ps5/app/ftp_writer.cpp -o "$output/tools/ftp_writer_test"
-"$output/tools/ftp_writer_test"
+# Host checks, no console or server required.
+clang++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread ps5/app/ftp_writer_test.cpp ps5/app/ftp_writer.cpp -o "$output/tools/ftp_writer_test"
+run_with_timeout 60 "$output/tools/ftp_writer_test"
+clang++ -std=c++17 -O1 ps5/app/report_test.cpp ps5/app/report.cpp -o "$output/tools/report_test"
+run_with_timeout 60 "$output/tools/report_test"
+clang++ -std=c++17 -O1 -Wall -Wextra -Werror ps5/app/model_plan_test.cpp ps5/app/model_plan.cpp -o "$output/tools/model_plan_test"
+run_with_timeout 60 "$output/tools/model_plan_test"
+log_wraps=-Wl,--wrap=printf,--wrap=fprintf,--wrap=vprintf,--wrap=vfprintf,--wrap=puts,--wrap=fputs,--wrap=fputc,--wrap=putc,--wrap=putchar,--wrap=fwrite,--wrap=abort
+clang++ -std=c++17 -O1 -U_FORTIFY_SOURCE -pthread ps5/app/log_sink_test.cpp ps5/app/log_sink.cpp "$log_wraps" -o "$output/tools/log_sink_test"
+run_with_timeout 60 "$output/tools/log_sink_test"
+if [[ -f ps5/app/prompt_cache_writer_test.cpp ]]; then
+    clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Dconnect_ftp_writer=real_connect_ftp_writer -c ps5/app/ftp_writer.cpp -o "$output/tools/ftp_w.o"
+    clang++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread ps5/app/prompt_cache_writer_test.cpp ps5/app/prompt_cache_writer.cpp "$output/tools/ftp_w.o" -o "$output/tools/prompt_cache_writer_test"
+    run_with_timeout 60 "$output/tools/prompt_cache_writer_test"
+fi
 ui="$root/third_party/ps5-homebrew-ui"
 ui_revision=$(git ls-tree HEAD third_party/ps5-homebrew-ui | awk '{print $3}')
 [[ -f "$ui/tools/fetch-opengl-sdk.sh" && $(git -C "$ui" rev-parse HEAD) == "$ui_revision" ]] || {
     echo 'title-check: initialize the pinned UI submodule first' >&2; exit 2;
 }
+# Host check, no console: USB keyboard/mouse/HDMI-CEC mapping and merge logic.
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$ui/src" -Ips5/app \
+    ps5/app/usb_input_test.cpp ps5/app/usb_input.cpp "$ui/src/core/input.cpp" \
+    -o "$output/tools/usb_input_test"
+"$output/tools/usb_input_test"
 llama="$root/third_party/llama.cpp"
 llama_revision=$(git ls-tree HEAD third_party/llama.cpp | awk '{print $3}')
 [[ -f "$llama/CMakeLists.txt" && $(git -C "$llama" rev-parse HEAD) == "$llama_revision" ]] || {
     echo 'title-check: initialize the pinned llama.cpp submodule first' >&2; exit 2;
 }
+clang++ -std=c++20 -O1 -I"$llama/vendor" ps5/app/activity_test.cpp ps5/app/activity.cpp \
+    ps5/app/stats.cpp ps5/app/storage.cpp ps5/app/heap_info.cpp -pthread -o "$output/tools/activity_test"
+run_with_timeout 60 "$output/tools/activity_test"
+# Host checks, no console or server: settings JSON resilience and market split/replan logic.
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$llama/vendor" \
+    ps5/app/settings_test.cpp ps5/app/settings.cpp -o "$output/tools/settings_test"
+run_with_timeout 60 "$output/tools/settings_test"
+clang -O2 -I"$llama/vendor/hash" -c "$llama/vendor/hash/sha256/sha256.c" -o "$output/tools/sha256.o"
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Ips5/app -I"$llama/vendor" -I"$llama/vendor/hash" \
+    ps5/app/market_test.cpp ps5/app/market.cpp ps5/app/model_plan.cpp ps5/app/settings.cpp \
+    ps5/app/storage.cpp "$output/tools/sha256.o" \
+    -pthread -o "$output/tools/market_test"
+run_with_timeout 60 "$output/tools/market_test"
 ftpsrv_revision=$(git ls-tree HEAD third_party/ftpsrv | awk '{print $3}')
 [[ -f "$root/third_party/ftpsrv/Makefile.ps5" && $(git -C "$root/third_party/ftpsrv" rev-parse HEAD) == "$ftpsrv_revision" ]] || {
     echo 'title-check: initialize the pinned ftpsrv submodule first' >&2; exit 2;
 }
+# Host E2E check against the real patched ftpsrv (0001..0004).
+ftpsrv_host="$output/ftpsrv-host-src"
+rm -rf -- "$ftpsrv_host"
+mkdir -p "$ftpsrv_host"
+git -C "$root/third_party/ftpsrv" archive HEAD | tar -x -C "$ftpsrv_host"
+for p in "$root"/patches/ftpsrv/*.patch; do
+    patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$ftpsrv_host" -i "$p"
+done
+ftpsrv_objs=()
+for src in srv.c cmd.c io.c notify.c self.c sha256.c io-linux.c cmd-linux.c self-linux.c; do
+    if [[ -f "$ftpsrv_host/$src" ]]; then
+        clang -Wall -Werror -O2 -pthread -DVERSION_TAG=\"test\" -DPS5W_IDLE_TRIM_MS=500 -I"$ftpsrv_host" \
+            -c "$ftpsrv_host/$src" -o "$ftpsrv_host/${src%.c}.o"
+        ftpsrv_objs+=("$ftpsrv_host/${src%.c}.o")
+    fi
+done
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -DPS5W_IDLE_TRIM_MS=500 -I"$ftpsrv_host" -Ips5/app \
+    ps5/app/ftpsrv_stor_test.cpp ps5/app/ftp_writer.cpp "${ftpsrv_objs[@]}" \
+    -o "$output/tools/ftpsrv_stor_test"
+run_with_timeout 60 "$output/tools/ftpsrv_stor_test"
 vk="$PS5LM_NATIVE_SOURCES/PS5_Vulkan"
 sdk_fork="$PS5LM_NATIVE_SOURCES/PS5_PayloadSDK"
 vk_revision=f410e67a0241b3e8edcdbcd2a9b285dfc4a412ed
@@ -132,7 +219,7 @@ ninja_real="$(command -v ninja)"
 printf '#!/bin/sh\nexec "%s" -j "%s" "$@"\n' "$ninja_real" "$BUILD_JOBS" > "$output/tools/ninja"
 chmod +x "$output/tools/ninja"
 export NINJA="$output/tools/ninja"
-timeout 1800 bash "$vk/tools/build-radv.sh" release
+run_with_timeout 1800 bash "$vk/tools/build-radv.sh" release
 
 # make libc already built this exact host tool, without the unrelated demo title.
 mkdir -p "$vk/build/host"
@@ -155,12 +242,17 @@ glsdk=$(bash "$ui/tools/fetch-opengl-sdk.sh")
 export PS5_OPENGL_SDK="$glsdk"
 # Cross-build validation omits llama.cpp's optional browser UI (which otherwise
 # falls back to a floating Hugging Face "latest" download). Keep the console UI.
-[[ ! -e "$root/third_party/llama.cpp/tools/ui/dist/index.html" ]] || {
+[[ ! -e "$root/third_party/llama.cpp/ui/apps/chat/dist/index.html" && ! -e "$root/third_party/llama.cpp/tools/ui/dist/index.html" ]] || {
     echo 'title-check: remove custom source-tree browser assets or use a clean checkout' >&2; exit 2;
 }
-rm -rf -- "$root/build/app-ps5/llama/tools/ui/dist"
+rm -rf -- "$root/build/app-ps5/llama/ui/apps/chat/dist" "$root/build/app-ps5/llama/tools/ui/dist"
 export PS5LM_PREBUILT_UI=OFF
-timeout 1800 bash scripts/build-app.sh
+run_with_timeout 1800 bash scripts/build-app.sh
+if [[ -f tests/disk_cache_v2_test.cpp && -f "$llama/tools/server/server-disk-io.h" ]]; then
+    clang++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I"$llama/tools/server" \
+        tests/disk_cache_v2_test.cpp -o "$output/tools/disk_cache_v2_test"
+    run_with_timeout 60 "$output/tools/disk_cache_v2_test"
+fi
 bash "$vk/tools/inspect.sh" "$root/build/app-ps5/eboot.elf"
 title_id=$(python3 -c 'import json; print(json.load(open("ps5/app/sce_sys/param.json"))["titleId"])')
 app="$root/build/app-ps5/title/$title_id"

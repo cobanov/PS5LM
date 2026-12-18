@@ -1,0 +1,143 @@
+--- a/common/chat.h
++++ b/common/chat.h
+@@ -191,6 +191,16 @@
+         return false;
+     }
+ 
++    // the position of the first user message: the end of the system/tools prefix
++    int32_t first_user_message_pos() const {
++        for (const auto & it : spans) {
++            if (it.role == COMMON_CHAT_ROLE_USER) {
++                return (int32_t) it.pos;
++            }
++        }
++        return -1;
++    }
++
+     int32_t last_user_message_pos() const {
+         for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
+             if (it->role == COMMON_CHAT_ROLE_USER) {
+--- a/common/common.h
++++ b/common/common.h
+@@ -1354,6 +1354,10 @@
+ struct common_prompt_checkpoint {
+     int64_t n_tokens;
+ 
++    // never evict this checkpoint while processing a prompt: the one at the first user
++    // message is the system/tools boundary that new conversations restore
++    bool pinned = false;
++
+     // (optional) id of the task that created the checkpoint
+     int id_task = -1;
+ 
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1426,6 +1426,10 @@
+     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
+     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
+ 
++    // minimum system/tools prefix that keeps a pinned checkpoint at the first user message
++    // (env: LLAMA_SYS_CKPT_MIN, 0 disables the system prompt cache)
++    int32_t sys_ckpt_min_tokens = 1024;
++
+     // PS5LM fork: introspection (interpretability), env: LLAMA_INTROSPECT
+     // the capture engine is armed per request and consulted by the graph-eval
+     // callback; when nothing is armed it is a no-op on the decode path
+@@ -1923,6 +1927,14 @@
+         }
+ 
+         {
++            // minimum system/tools prefix that gets a pinned checkpoint at the first user
++            // message; 0 disables it, LLAMA_SYS_CKPT_MIN overrides the default
++            if (const char * e = getenv("LLAMA_SYS_CKPT_MIN")) {
++                sys_ckpt_min_tokens = atoi(e);
++            }
++        }
++
++        {
+             const char * LLAMA_SERVER_SLOTS_DEBUG = getenv("LLAMA_SERVER_SLOTS_DEBUG");
+             slots_debug = LLAMA_SERVER_SLOTS_DEBUG ? atoi(LLAMA_SERVER_SLOTS_DEBUG) : 0;
+ 
+@@ -3084,7 +3096,7 @@
+     }
+ 
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
++    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false) {
+         const int id_task = slot.task->id;
+ 
+         // evict checkpoints within min-step of a previous checkpoint, unless they were
+@@ -3095,7 +3107,7 @@
+                 slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
+                 it != slot.prompt.checkpoints.end(); ) {
+             const auto & cur = **it;
+-            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
++            if (cur.id_task != id_task && !cur.pinned && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
+                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                         cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+ 
+@@ -3109,12 +3121,18 @@
+ 
+         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+             // make room for the new checkpoint, if needed
+-            const auto & cur = *slot.prompt.checkpoints.front();
++            auto it = std::find_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
++                    [](const auto & ckpt) { return !ckpt->pinned; });
++            if (it == slot.prompt.checkpoints.end()) {
++                // only the pinned system/tools boundary is left, it is the point of this list
++                break;
++            }
++            const auto & cur = **it;
+ 
+             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+ 
+-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
++            slot.prompt.checkpoints.erase(it);
+         }
+ 
+         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
+@@ -3134,6 +3152,7 @@
+         auto & cur = *ckpt;
+ 
+         cur.id_task = id_task;
++        cur.pinned  = pinned;
+ 
+         // [TAG_CHECKPOINTS_FIX_POS_MIN]
+         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
+@@ -4906,7 +4925,8 @@
+                     }
+ 
+                     const auto & spans = slot.task->params.message_spans;
+-                    const auto last_user_pos = spans.last_user_message_pos();
++                    const auto last_user_pos  = spans.last_user_message_pos();
++                    const auto first_user_pos = spans.first_user_message_pos();
+ 
+                     // PS5LM: a prompt's last checkpoint is made 4 tokens before its end (the
+                     // offsets below), and with --ctx-checkpoints 1 it evicts any made before
+@@ -4916,6 +4936,14 @@
+                     // Qwen3.8-27B. Skip them and the batch breaks made for them. A prompt
+                     // with mtmd chunks keeps them, as no checkpoint is made after a chunk.
+                     const auto checkpoint_kept = [&](int64_t pos) {
++                        // the checkpoints around the first user message are the end of the system/tools
++                        // prefix and the batch before it: a new conversation restores one of them
++                        // instead of re-prefilling the whole system, so keep them even with
++                        // --ctx-checkpoints 1 (LLAMA_SYS_CKPT_MIN=0 disables the feature)
++                        if (sys_ckpt_min_tokens > 0 && first_user_pos >= sys_ckpt_min_tokens &&
++                                pos <= first_user_pos && pos + n_batch >= first_user_pos) {
++                            return true;
++                        }
+                         if (params_base.n_ctx_checkpoints > 1 || input_tokens.has_mtmd) {
+                             return true;
+                         }
+@@ -5068,7 +5096,9 @@
+                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
+                     //       yet processed and therefore it is not part of the checkpoint.
+                     if (do_checkpoint) {
+-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
++                        const bool sys_ckpt = sys_ckpt_min_tokens > 0 && first_user_pos >= sys_ckpt_min_tokens &&
++                            n_tokens_start <= first_user_pos && n_tokens_start + n_batch >= first_user_pos;
++                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, sys_ckpt);
+                     }
+                 }
+ 
