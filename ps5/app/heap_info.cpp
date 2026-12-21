@@ -3,10 +3,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <limits>
 #include <mutex>
 
 #ifdef __PROSPERO__
 #    include <ps5platform/heap.h>
+#    include <ps5platform/kernel.h>
 // build-app.sh sets PS5LM_PATCHED_HEAP when it links the heap from patches/sdk:
 // its ps5_heap_stats fills a larger struct than the stock header declares.
 #    if defined(PS5LM_PATCHED_HEAP) && !defined(PS5_HEAP_TRIM)
@@ -98,3 +101,29 @@ int heap_requests_in_flight() {
 }
 
 }  // namespace ps5lm
+
+// Weak-hook bridge for llama-server prompt cache operations (patches/0043):
+// release empty 2 MiB title-heap segments back to PS5's DirectMemory pool
+// immediately after disk cache save, load, or RAM-to-disk spillover.
+extern "C" void ps5lm_heap_trim(void) {
+    (void) ps5lm::heap_trim();
+}
+
+// Weak-hook bridge for llama-server Tier-1 prompt cache watermark checks:
+// returns available 2 MiB-aligned PS5 DirectMemory without walking heap arenas.
+extern "C" size_t ps5lm_direct_free_bytes(void) {
+#ifdef __PROSPERO__
+    const int64_t pool = sceKernelGetDirectMemorySize();
+    if (pool <= 0) {
+        return 0;
+    }
+    int64_t at    = 0;
+    size_t  avail = 0;
+    if (sceKernelAvailableDirectMemorySize(0, pool, 2u << 20, &at, &avail) != 0) {
+        return 0;
+    }
+    return avail;
+#else
+    return std::numeric_limits<size_t>::max();
+#endif
+}
