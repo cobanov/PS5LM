@@ -8,6 +8,18 @@ v0.1.x are the upstream payload releases by cobanov.
 ## [Unreleased]
 
 ### Added
+- **USB keyboard, USB mouse, and HDMI-CEC TV remote input** on the native
+  dashboard: type prompts directly with a keyboard, navigate and click pages,
+  rows, hints, and dialogs with a mouse (with an auto-hiding cursor), or use a
+  TV remote over HDMI-CEC. DualSense behavior and hints stay unchanged unless
+  keyboard/mouse input is used.
+  - Limits: US ANSI keyboard layout only; NKRO gaming keyboards must be
+    switched to 6KRO/BIOS mode.
+- **A PS5 Pro gives PS5LM 1.19 GiB more.** `param.json` sets `attribute3` bit 23 (`0x400000`),
+  the one a game's PS5 Pro patch sets. On a Pro the title's direct memory pool grows from
+  12.1875 to 13.375 GiB, and the planner uses it by itself: Qwen 3.8 27B UD-Q2_K_XL at 64k gets
+  a `q8_0` cache instead of `q4_0`, at the same speed (177.0 / 29.5 tok/s, was 174.0 / 29.1).
+  A PS5 Fat keeps 12.1875 GiB and runs as before. Checked on both consoles side by side.
 - **Inkling 2 Mini** (Thinking Machines' looped MoE, 26B with 3.4B active) in Suggested, as
   Unsloth's `UD-Q2_K_XL` from `Mainline_Support` (upstream llama.cpp cannot read the files in
   the repository root, which use Unsloth's fork layout). The planner counts its cache slots:
@@ -328,6 +340,17 @@ v0.1.x are the upstream payload releases by cobanov.
   Measured on the console (Qwen 3.8 27B UD-IQ2_S with its F16 projector, 25 full-size photos): the
   largest free block of the pool ended at 1,316 MiB instead of 1,055, and the CPU heap at 1,100 MiB
   instead of 1,321, at the same 11.8 s a photo.
+- **A model gets only a vision projector that fits it** (#106). Projectors were paired by name
+  alone, and "qwen3" was enough: with `Qwen3.5-9B.mmproj-Q8_0.gguf` in the folder, every Qwen got
+  it. Qwen 3.8 27B (5120 wide) then planned with a 4096-wide projector and "needs 11.6 GiB with a
+  4k context", so it did not fit at all, and Qwen 3.5 0.8B (1024) was planned with images its
+  projector could not feed. Now a projector whose header gives an output width
+  (`clip.vision.projection_dim` or `clip.audio.projection_dim`) other than the model's
+  `embedding_length` is passed over for the next-best name, and without one the model runs text
+  only. The width is taken only from a file marked `general.type = "mmproj"`, as
+  `convert_hf_to_gguf.py` writes them: older LLaVA-style projectors store the CLIP's own
+  `projection_dim` there (768), and they, like any projector without the key, are paired by name
+  as before. `ps5/app/model_plan_test.cpp` covers the three cases and a legacy LLaVA pair.
 - **A test keeps a streamed reply's keep-alive connection in check.** Until the llama.cpp move,
   llama-server's chunk provider called `done()` and then returned false, and cpp-httplib counted
   that as a cancelled response: it closed the connection right after one that advertised
