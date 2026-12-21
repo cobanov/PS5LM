@@ -1377,6 +1377,14 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
                "-ub", std::to_string(p.ubatch), "-np", "1",
                "-ctxcp", "1", "-cram", std::to_string(cram_mib),
                "--host", "0.0.0.0", "--port", "8081" };
+    // Sample on the GPU for chat models: avoids full-vocab host logit copies and
+    // saves 100-250 MiB of host output buffers (0035/0036). Patch 0018 keeps
+    // grammars and reasoning budgets on-device with exact host fallback, and
+    // 0009 disables it per-task for /v1/introspect. Decision models read raw
+    // logits directly off one forward pass and do not sample.
+    if (m.decision.empty()) {
+        p.args.push_back("--backend-sampling");
+    }
     if (disk_enabled) {
         p.args.insert(p.args.end(), { "--cache-disk", disk_cache_dir, "--cache-disk-mib", std::to_string(disk_cache_mib) });
         if (presave_enabled) {

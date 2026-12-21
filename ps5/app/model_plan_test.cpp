@@ -87,6 +87,7 @@ int main(int argc, char ** argv) {
     assert(!ps5lm::find_preset(d));
     const ps5lm::Plan dp = ps5lm::plan_model(d, budget);
     assert(dp.fits && dp.ctx == 4096 && has_args(dp, "-ub", "2048") && has_args(dp, "-b", "2048"));
+    assert(std::find(dp.args.begin(), dp.args.end(), "--backend-sampling") == dp.args.end());
     assert(dp.why.find("decision model (clef)") == 0);
 
     // The same model without the decision key is a chat model: with ample
@@ -100,6 +101,7 @@ int main(int argc, char ** argv) {
     assert(c.ok && c.decision.empty() && ps5lm::find_preset(c));
     const ps5lm::Plan cp = ps5lm::plan_model(c, budget);
     assert(cp.fits && cp.ctx > 4096 && has_args(cp, "-ub", "512") && has_args(cp, "-b", "512"));
+    assert(std::find(cp.args.begin(), cp.args.end(), "--backend-sampling") != cp.args.end());
 
     // Reconciled with #137: a quantized cache ("q8_0", "q8_0/q4_0", "q4_0")
     // takes flash attention's dense f16 copy of one layer: 4 heads x
