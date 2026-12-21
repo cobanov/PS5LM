@@ -135,6 +135,9 @@ constexpr uint32_t kVisionImageCap = 1280;
 bool causal_projector(const std::string & projector_type);
 
 struct Plan {
+    bool        moe_stream    = false;
+    bool        stream_rows   = false;
+    uint32_t    moe_cache_mib = 0;
     bool        fits = false;
     uint32_t    ctx  = 0;
     uint32_t    ubatch = 0;

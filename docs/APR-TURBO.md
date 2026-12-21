@@ -13,8 +13,17 @@ The stack is split into two opt-in layers:
   Throughput and memory-efficiency optimizations for hardware APR streaming, long-context
   hybrid attention/MoE models, and speculative decoding (`draft-mtp` + `ngram-mod`).
 
-All streaming paths are **opt-in** (`--moe-stream` or explicit environment variables). Standard
-fully resident models run through the normal Vulkan path unchanged.
+For a manual launch, use `--moe-stream` or the environment variables below.
+The PS5LM app first tries to fit the full model. For a sparse chat model with
+at least eight experts and weights larger than the device budget, the planner
+also tries streaming. It estimates the resident weights, reserves 512 MiB of
+headroom and requires at least 1,536 MiB for the expert cache. The model
+still needs to fit with its projector, KV cache, scratch and recurrent state.
+
+Streamed launches default to `GGML_VK_PRERECORD=1`. Qwen4exp also defaults to
+`LLAMA_STREAM_ROWS=1` and `LLAMA_STREAM_TOK_EMBD=1`. Explicit values in
+`env.txt` take precedence. Resident weight estimates vary by architecture and
+quantization, so check available memory on the console before increasing context.
 
 ## What APR Turbo adds
 

@@ -938,6 +938,8 @@ const std::vector<Preset> & presets() {
         // Thinking Machines' model card; the GGUF carries the same in general.sampling.*.
         { "inkling", "Inkling 2", "26B MoE, 3.4B active, looped; UD-Q2_K_XL leaves room for a long context",
           { "--temp", "1.0", "--top-p", "1.0", "--top-k", "0", "--min-p", "0" } },
+        { "qwen4", "Qwen 4", "Hybrid MoE with streamed expert and embedding weights",
+          { "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0" } },
         { "qwen3.8", "Qwen 3.8", "27B hybrid Gated DeltaNet; UD-Q2_K_XL holds 64k context on the GPU",
           { "--temp", "0.6", "--top-p", "0.95", "--top-k", "20", "--min-p", "0" } },
         { "qwen3.6", "Qwen 3.6", "MoE 35B-A3B or dense 27B; the MoE decodes fastest",
@@ -973,20 +975,6 @@ const Preset * find_preset(const ModelInfo & m) {
         }
     }
     return nullptr;
-}
-
-template <typename P, typename = void>
-struct has_moe_stream_member : std::false_type {};
-
-template <typename P>
-struct has_moe_stream_member<P, std::void_t<decltype(std::declval<const P &>().moe_stream)>> : std::true_type {};
-
-template <typename P>
-static bool plan_is_moe_stream(const P & plan) {
-    if constexpr (has_moe_stream_member<P>::value) {
-        return plan.moe_stream;
-    }
-    return false;
 }
 
 Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const char * kv_force, uint32_t ubatch,
@@ -1310,6 +1298,31 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
         }
     }
 
+    // Reuse the ordinary planner so streamed plans still account for flash scratch,
+    // mixed KV types, recurrent state and the caller's context and cache choices.
+    if (!p.fits && m.ok && m.decision.empty() && m.n_expert >= 8 && m.file_bytes / kGiB > budget_gib) {
+        const bool rows = m.arch == "qwen4exp";
+        // Estimates from the streamed builds. Keep the projector resident and
+        // leave 512 MiB outside the expert cache for transient allocations.
+        const double full = p.weights_gib;
+        p.weights_gib = (rows ? 1.6 : std::min(m.file_bytes / kGiB * 0.25, 2.5)) + m.mmproj_bytes / kGiB;
+        for (double min_cache : {4.0, 1.5}) {
+            try_fit(kv_force, p.ubatch, base_reserve, budget_gib - min_cache - 0.5, p);
+            if (p.fits) {
+                const double free_gib = budget_gib - p.total_gib - 0.5;
+                p.moe_cache_mib = static_cast<uint32_t>(free_gib * 4) * 256;
+                p.moe_stream = true;
+                p.stream_rows = rows;
+                p.weights_gib += p.moe_cache_mib / 1024.0;
+                p.total_gib   += p.moe_cache_mib / 1024.0;
+                break;
+            }
+        }
+        if (!p.fits) {
+            p.weights_gib = full;
+        }
+    }
+
     char why[224];
     if (!p.fits) {
         p.total_gib = p.weights_gib + p.state_gib + p.reserve_gib;
@@ -1326,6 +1339,9 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     const double headroom_gib = std::max(0.0, budget_gib - p.total_gib);
     const bool   disk_enabled = disk_supported && (dmode == "on" || (dmode == "auto" && near_full_vram));
     std::string why_extra;
+    if (p.moe_stream) {
+        why_extra += ", " + std::to_string(p.moe_cache_mib) + " MiB MoE stream";
+    }
     if (compact_compute) {
         why_extra += ", ub " + std::to_string(p.ubatch);
     }
@@ -1356,7 +1372,7 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     bool       presave_enabled    = false;
     const bool compact_kpool_arch = lower(m.arch) == "qwen4exp";
     if (disk_enabled) {
-        if (m.mmproj.empty() && !plan_is_moe_stream(p) && !compact_kpool_arch && headroom_gib + 1e-6 >= 1.75) {
+        if (m.mmproj.empty() && !p.moe_stream && !compact_kpool_arch && headroom_gib + 1e-6 >= 1.75) {
             const uint32_t bounded = std::min<uint32_t>(
                 512u, (static_cast<uint32_t>((headroom_gib - 1.25) * 512.0 + 1e-3) / 64u) * 64u);
             if (bounded >= 256u) {
@@ -1389,6 +1405,13 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
         p.args.insert(p.args.end(), { "--cache-disk", disk_cache_dir, "--cache-disk-mib", std::to_string(disk_cache_mib) });
         if (presave_enabled) {
             p.args.insert(p.args.end(), { "--cache-disk-presave-ms", "3000" });
+        }
+    }
+    if (p.moe_stream) {
+        p.args.insert(p.args.end(), { "--moe-stream", "--moe-cache-mib", std::to_string(p.moe_cache_mib) });
+        if (p.stream_rows) {
+            const char * draft = p.kv_type == "f16" ? "f16" : "q8_0";
+            p.args.insert(p.args.end(), { "-ctkd", draft, "-ctvd", draft });
         }
     }
     if (!m.mmproj.empty()) {
