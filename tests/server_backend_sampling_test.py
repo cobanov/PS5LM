@@ -325,6 +325,27 @@ def real_cases(build, output, model, report):
     report["verified_tokens"], report["verified_tokens_that_differed"] = n_verified, n_differed
 
 
+def fallback_cases(build, output, report):
+    # Compare the launcher's default with an explicit host-only sampler on the same fixture.
+    with ExitStack() as stack:
+        host = Server(build, output, "host", None, 1, {})
+        host.command.remove("--backend-sampling")
+        host.start(stack)
+        backend = Server(build, output, "backend", None, 1, {}).start(stack)
+        for fields in ({"n_probs": 3, "post_sampling_probs": False},
+                       {"repeat_penalty": 1.4, "presence_penalty": 0.6, "frequency_penalty": 0.2}):
+            request = dict(prompt="abcabcabc", n_predict=16, temperature=0.0, seed=42,
+                           return_tokens=True, cache_prompt=False, ignore_eos=True, **fields)
+            expected = host.call("/completion", request)
+            actual = backend.call("/completion", request)
+            assert len(expected["tokens"]) == 16 and actual["tokens"] == expected["tokens"], fields
+            if "n_probs" in fields:
+                assert actual["completion_probabilities"]
+                assert all(len(row["top_logprobs"]) == 3 for row in actual["completion_probabilities"])
+                assert actual["completion_probabilities"] == expected["completion_probabilities"]
+    report["host_parity"] = ["pre-sampling logprobs", "penalties"]
+
+
 def run(build, output, model):
     shutil.rmtree(output, ignore_errors=True)
     output.mkdir(parents=True)
@@ -341,6 +362,7 @@ def run(build, output, model):
             on = Server(build, output, "on", None, 2, {}).start(stack)
             check = Server(build, output, "verify", None, 2, {"LLAMA_BACKEND_SAMPLING_CHECKS": "verify"}).start(stack)
             fixture_cases(off, on, check, report)
+        fallback_cases(build, output, report)
     result = dict(status="passed", scope="Linux CPU TCP RPC only; no PS5",
                   model=str(model) if model else "untrained recurrent fixture, one token per character", **report)
     (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")

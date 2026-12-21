@@ -1,0 +1,160 @@
+diff --git a/tools/server/server-chat.cpp b/tools/server/server-chat.cpp
+index 1724a6702..51df7c7dd 100644
+--- a/tools/server/server-chat.cpp
++++ b/tools/server/server-chat.cpp
+@@ -352,29 +352,102 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
+     return chatcmpl_body;
+ }
+ 
+-// Edits the cch section of an "x-anthropic-billing-header" system prompt.
++// Removes the "x-anthropic-billing-header:" attribution segment that Claude Code prepends to the
++// system prompt, or, for a layout this build does not recognize, clears its per-request "cch" stamp.
+ // Does nothing to any other prompt.
+ //
+-// This is a claude message with a "cch=ef01a" attribute that breaks prefix caching.
+-// The cch stamp is a whitebox end-to-end integrity hint. It's not meaningful as a
+-// system prompt data, particularly to llama.cpp, but its presence means the prefix
+-// cache will not get past it: It changes on each request.
++// The segment is client attribution metadata: in some versions the volatile part is "cch=xxxxx",
++// in others it is the build suffix of "cc_version=X.Y.Z.suffix" (derived from the conversation).
++// Either way it changes on every new conversation, and because it sits inside the system/tools
++// prefix it invalidates the KV prefix cache from that token on. Removing the whole segment makes
++// the prompt identical to what Claude Code sends with CLAUDE_CODE_ATTRIBUTION_HEADER=0, so the
++// prefix cache and the system cache work without any client-side configuration.
+ //
+ // Reference: https://github.com/ggml-org/llama.cpp/pull/21793
+-// Example header:
++// Example headers:
+ // ```
+ // x-anthropic-billing-header: cc_version=2.1.101.e51; cc_entrypoint=cli; cch=a5145;You are Claude Code, Anthropic's official CLI for Claude.
+-//                                                                            ^^^^^
++// x-anthropic-billing-header: cc_version=2.1.341.8a5; cc_entrypoint=sdk-cli;You are a Claude agent, built on Anthropic's Claude Agent SDK.
+ // ```
+-static void normalize_anthropic_billing_header(std::string & system_text) {
+-    if (system_text.rfind("x-anthropic-billing-header:", 0) != 0) {
++//
++// Only a chain of "key=value;" pairs directly after the marker is removed, so a system prompt that
++// merely mentions the marker is untouched. The text after the last ';' is kept byte for byte.
++void normalize_anthropic_billing_header(std::string & system_text) {
++    static const char * k_marker = "x-anthropic-billing-header:";
++    const size_t marker_len = strlen(k_marker);
++    if (system_text.rfind(k_marker, 0) != 0) {
++        return;
++    }
++
++    // Consume the "key=value;" pairs of the header line; stop at the first segment that is not one.
++    // A pair must end in ';' before any line break, which keeps the real system text (which may
++    // contain '=' or ';') out of the match.
++    size_t pos  = marker_len;
++    size_t cut  = std::string::npos;
++    int    pairs = 0;
++    while (pairs < 16) {
++        size_t p = pos;
++        while (p < system_text.size() && (system_text[p] == ' ' || system_text[p] == '\t')) {
++            ++p;
++        }
++        const size_t key_begin = p;
++        while (p < system_text.size()) {
++            const char c = system_text[p];
++            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                  (c >= '0' && c <= '9') || c == '_' || c == '-')) {
++                break;
++            }
++            ++p;
++        }
++        if (p == key_begin || p >= system_text.size() || system_text[p] != '=') {
++            break;
++        }
++        // the first pair must be one this header actually carries, so a system prompt that
++        // merely starts with the marker and then contains "key=value;" is left alone
++        if (pairs == 0 &&
++            system_text.compare(key_begin, p - key_begin, "cc_version") != 0 &&
++            system_text.compare(key_begin, p - key_begin, "cch") != 0) {
++            break;
++        }
++        ++p; // '='
++        while (p < system_text.size() && system_text[p] != ';' && system_text[p] != '\n' && system_text[p] != '\r') {
++            ++p;
++        }
++        if (p >= system_text.size() || system_text[p] != ';') {
++            break;
++        }
++        pos = ++p; // ';'
++        cut = pos;
++        ++pairs;
++    }
++
++    if (pairs > 0) {
++        // a single line break that only separated the header from the system text goes with it
++        if (cut < system_text.size() && system_text[cut] == '\r') {
++            ++cut;
++        }
++        if (cut < system_text.size() && system_text[cut] == '\n') {
++            ++cut;
++        }
++        system_text.erase(0, cut);
++
++        static bool logged = false;
++        if (!logged) {
++            logged = true;
++            LOG_INF("%s: removed the Claude Code billing header (%d field(s))\n", __func__, pairs);
++        }
+         return;
+     }
+ 
+-    const size_t header_prefix_length = strlen("x-anthropic-billing-header:");
++    // Unknown layout: keep the previous behaviour and at least clear a per-request "cch" stamp.
+     const size_t cch_length = 5;
+-    const size_t index_cch = system_text.find("cch=", header_prefix_length);
++    const size_t index_cch = system_text.find("cch=", marker_len);
+     if (index_cch == std::string::npos) {
++        static bool warned = false;
++        if (!warned) {
++            warned = true;
++            LOG_WRN("%s: unrecognized billing header, left as is: %s\n", __func__, system_text.c_str());
++        }
+         return;
+     }
+ 
+diff --git a/tools/server/server-chat.h b/tools/server/server-chat.h
+index cba4a073c..30b19a082 100644
+--- a/tools/server/server-chat.h
++++ b/tools/server/server-chat.h
+@@ -17,6 +17,11 @@ json server_chat_convert_responses_tools(const json & tools);
+ // Convert Anthropic Messages API format to OpenAI Chat Completions API format
+ json server_chat_convert_anthropic_to_oai(const json & body);
+ 
++// Remove the Claude Code "x-anthropic-billing-header:" attribution segment from a system prompt,
++// so its per-conversation stamp does not break the prefix cache. Also used for OpenAI-compatible
++// requests, which proxies may fill with the same Anthropic prompt.
++void normalize_anthropic_billing_header(std::string & system_text);
++
+ // convert OpenAI transcriptions API format to OpenAI Chat Completions API format
+ json convert_transcriptions_to_chatcmpl(
+     const json & body,
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 45f1e518b..94c9dabd0 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -10,6 +10,7 @@
+ #include "hash/hash.h"
+ 
+ #include "server-common.h"
++#include "server-chat.h"
+ 
+ #include <cpp-httplib/httplib.h>
+ 
+@@ -1652,6 +1653,13 @@ json oaicompat_chat_params_parse(
+ 
+     common_chat_templates_inputs inputs;
+     inputs.messages               = common_chat_msgs_parse_oaicompat(messages);
++    // a proxy may forward an Anthropic prompt (and its per-conversation billing header) to this
++    // endpoint; drop the header so it does not split the KV prefix cache
++    for (auto & msg : inputs.messages) {
++        if (msg.role == "system") {
++            normalize_anthropic_billing_header(msg.content);
++        }
++    }
+     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
+     inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice);
+     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();
