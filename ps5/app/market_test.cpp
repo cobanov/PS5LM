@@ -39,7 +39,7 @@ int https_template() { return 0; }
 
 void FtpWriter::close() {}
 bool FtpWriter::write_at(const std::string &, uint64_t, const char *, size_t, std::string &) { return false; }
-bool connect_ftp_writer(FtpWriter &, std::string &) { return false; }
+bool connect_ftp_writer(FtpWriter &, std::string &, bool) { return false; }
 bool ftp_disk_full(const std::string &) { return false; }
 
 FetchResult https_get(const std::string & url, const std::string & /*range*/,
