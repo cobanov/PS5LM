@@ -271,12 +271,13 @@ bool mtp_supported_arch(const std::string & arch) {
 
 // The directory can be truncated in a downloaded header. A partial scan
 // never authorizes draft decoding, even when an early entry matches.
-bool has_nextn_tensor(Reader r, uint64_t count) {
+bool has_nextn_tensor(Reader & r, uint64_t count) {
     bool found = false;
     for (uint64_t i = 0; i < count && !r.bad; ++i) {
         const std::string name = r.str();
         const uint32_t dims = r.get<uint32_t>();
         if (dims == 0 || dims > 4) {
+            r.bad = true;
             return false;
         }
         r.skip(dims * sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t));
@@ -429,7 +430,9 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
     }
     const auto nextn_layers = ints.find(strs["general.architecture"] + ".nextn_predict_layers");
     if (!r.bad && (last_shard || (nextn_layers != ints.end() && nextn_layers->second > 0))) {
-        m.has_mtp = has_nextn_tensor(r, n_tensors);
+        Reader directory = r;
+        m.has_mtp = has_nextn_tensor(directory, n_tensors);
+        m.tensor_directory_complete = !directory.bad;
     }
     if (last_shard) {
         if (f) {
@@ -832,10 +835,12 @@ ModelInfo read_model_info(const std::string & path) {
         m.file_bytes        = split.total_bytes;
         m.split_parts_found = split.parts_found;
         m.split_parts_total = split.parts_total;
-        if (m.n_nextn && !m.has_mtp && !m.is_split_incomplete() && !split.last_path.empty()) {
+        if (m.n_nextn && m.tensor_directory_complete && !m.is_split_incomplete() && !split.last_path.empty()) {
             Reader last;
             last.f = std::fopen(split.last_path.c_str(), "rb");
-            m.has_mtp = parse_model_info(last, split.last_path, 0, true).has_mtp;
+            const auto tail = parse_model_info(last, split.last_path, 0, true);
+            m.tensor_directory_complete = tail.tensor_directory_complete;
+            m.has_mtp = m.tensor_directory_complete && (m.has_mtp || tail.has_mtp);
         }
     }
     m.mmproj = find_mmproj(path, m.n_embd);
@@ -1387,14 +1392,14 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     const double headroom_gib = std::max(0.0, budget_gib - p.total_gib);
     const bool   disk_enabled = disk_supported && (dmode == "on" || (dmode == "auto" && near_full_vram));
     std::string why_extra;
-    if (p.mtp) {
-        why_extra += ", MTP";
-    }
     if (compact_compute) {
         why_extra += ", ub " + std::to_string(p.ubatch);
     }
     if (overflow_kv_step || kv_forced_incompatible) {
         why_extra += ", adjusted KV";
+    }
+    if (p.mtp) {
+        why_extra += ", MTP";
     }
     if (disk_enabled) {
         why_extra += " + disk";
@@ -1441,10 +1446,6 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
                "-ub", std::to_string(p.ubatch), "-np", "1",
                "-ctxcp", "1", "-cram", std::to_string(cram_mib),
                "--host", "0.0.0.0", "--port", "8081" };
-    if (p.mtp) {
-        p.args.insert(p.args.end(), { "--spec-type", "draft-mtp", "--spec-draft-n-max", "2",
-                                      "--spec-draft-backend-sampling", "-ctkd", draft_type, "-ctvd", draft_type });
-    }
     if (disk_enabled) {
         p.args.insert(p.args.end(), { "--cache-disk", disk_cache_dir, "--cache-disk-mib", std::to_string(disk_cache_mib) });
         if (presave_enabled) {
@@ -1456,6 +1457,10 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     }
     if (causal_vision) {
         p.args.insert(p.args.end(), { "--image-max-tokens", std::to_string(kVisionImageCap) });
+    }
+    if (p.mtp) {
+        p.args.insert(p.args.end(), { "--spec-type", "draft-mtp", "--spec-draft-n-max", "2",
+                                      "--spec-draft-backend-sampling", "-ctkd", draft_type, "-ctvd", draft_type });
     }
     if (preset) {
         p.args.insert(p.args.end(), preset->args.begin(), preset->args.end());

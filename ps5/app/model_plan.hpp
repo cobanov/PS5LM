@@ -36,6 +36,7 @@ struct ModelInfo {
     uint32_t    n_ctx_train           = 0;
     uint32_t    n_nextn = 0;
     bool        has_mtp = false;
+    bool        tensor_directory_complete = false;
     uint32_t    n_expert              = 0;   // 0: dense
     uint64_t    state_bytes           = 0;   // recurrent state, all layers (f32)
     double      bias_bytes            = 0;   // attention bias buffers, per context token and ubatch token
@@ -137,13 +138,13 @@ constexpr uint32_t kVisionImageCap = 1280;
 bool causal_projector(const std::string & projector_type);
 
 struct Plan {
-    bool        mtp = false;
     bool        fits = false;
     uint32_t    ctx  = 0;
     uint32_t    ubatch = 0;
     std::string kv_type;      // cache type summary ("f16", "q8_0", "q8_0/q4_0", "q4_0")
     std::string kv_type_k;    // actual -ctk type (draft caches in #162 keep floor >= q8_0, never q8_0/q4_0)
     std::string kv_type_v;    // actual -ctv type
+    bool        mtp = false;
     double      weights_gib   = 0;
     double      kv_gib        = 0;
     uint64_t    scratch_bytes = 0;  // flash attention's dense f16 K/V scratch (ggml-vulkan prealloc_x)
