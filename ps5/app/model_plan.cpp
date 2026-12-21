@@ -1393,17 +1393,17 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
                "-ub", std::to_string(p.ubatch), "-np", "1",
                "-ctxcp", "1", "-cram", std::to_string(cram_mib),
                "--host", "0.0.0.0", "--port", "8081" };
+    if (disk_enabled) {
+        p.args.insert(p.args.end(), { "--cache-disk", disk_cache_dir, "--cache-disk-mib", std::to_string(disk_cache_mib) });
+        if (presave_enabled) {
+            p.args.insert(p.args.end(), { "--cache-disk-presave-ms", "3000" });
+        }
+    }
     if (p.moe_stream) {
         p.args.insert(p.args.end(), { "--moe-stream", "--moe-cache-mib", std::to_string(p.moe_cache_mib) });
         if (p.stream_rows) {
             const char * draft = p.kv_type == "f16" ? "f16" : "q8_0";
             p.args.insert(p.args.end(), { "-ctkd", draft, "-ctvd", draft });
-        }
-    }
-    if (disk_enabled) {
-        p.args.insert(p.args.end(), { "--cache-disk", disk_cache_dir, "--cache-disk-mib", std::to_string(disk_cache_mib) });
-        if (presave_enabled) {
-            p.args.insert(p.args.end(), { "--cache-disk-presave-ms", "3000" });
         }
     }
     if (!m.mmproj.empty()) {
