@@ -1,0 +1,116 @@
+Subject: [PATCH] mtmd: warm the Qwen-VL vision encoder at the image token cap
+
+With --image-max-tokens N below the model's warm-up count, a Qwen-VL encoder
+was warmed with the largest square under N: 35 x 35 = 1,225 tokens for 1,280.
+Photos get more. smart_resize rounds each side to 32 px and scales down only
+when the product is over N, so every count up to N is reached: a 1280x1261
+photo gets 36 x 35 = 1,260 tokens, a 1280x1024 one 40 x 32 = 1,280. Each image
+bigger than any before rebuilt the encoder's compute buffers. On a device that
+does not page, the new buffer is cut from the largest free block and the old
+one is left as a hole: on a PS5 the largest block fell in steps through the
+first 25 photos of a run, and one 1280x1261 photo ran out of memory by 148 MiB.
+
+The Qwen-VL graphs (Qwen2-VL, 2.5-VL with its window attention, 3-VL, Ling3-VL)
+size every tensor by the patch count, width times height, and never by either
+side alone. So the most the buffers ever need is N tokens, in any shape. With
+--image-max-tokens set, these projectors now warm with the smallest square
+that holds N: ceil(sqrt(N)) a side, 36 x 36 = 1,296 tokens for 1,280. This is
+the rule llama.cpp adopted upstream in ggml-org/llama.cpp#33377 (warm-up at
+ceil(sqrt(max tokens)) a side, "so no image needs a bigger compute buffer than
+the warmup"), limited here to the Qwen-VL case and to a user-set cap; the patch
+can go with the next llama.cpp update past that commit. Without the flag
+nothing changes.
+
+Vision and audio share one scheduler. Once every sub-context has warmed up,
+its compute buffer sizes are kept, and the encoder logs when an input grows
+one ("compute buffer grew from A to B MiB for a W x H input"); ggml's own line
+for that is a debug line compiled out of release builds.
+
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+index 570750b9b..bd84bd81b 100644
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -678,6 +678,7 @@ struct mtmd_model_loader {
+                             get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
+                         }
+                         hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
++                        hparams.set_warmup_max_tokens_square(); // PS5LM: no image above the cap needs more
+                         const int warn_min_pixels = 1024 * hparams.n_merge * hparams.n_merge * hparams.patch_size * hparams.patch_size;
+                         if (hparams.image_min_pixels < warn_min_pixels) {
+                             LOG_WRN("%s: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks\n", __func__);
+diff --git a/tools/mtmd/mtmd-model.h b/tools/mtmd/mtmd-model.h
+index 10c3154e8..6029d7466 100644
+--- a/tools/mtmd/mtmd-model.h
++++ b/tools/mtmd/mtmd-model.h
+@@ -288,6 +288,19 @@ struct mtmd_hparams {
+         }
+         warmup_image_size = n_tok_per_side * patch_size * n_merge;
+     }
++
++    // PS5LM: backport of llama.cpp#33377's rule for --image-max-tokens. The image preprocessor
++    // never goes over the cap, and a projector whose buffers depend only on width x height
++    // needs the most for an image of the cap, in any shape (1280x1261 gets 36 x 35 = 1260
++    // tokens under 1280). The largest square under the cap (35 x 35 = 1225) is too small and
++    // the first bigger image rebuilds the compute buffers; the smallest square that holds the
++    // cap (36 x 36 = 1296) is not.
++    void set_warmup_max_tokens_square() {
++        if (custom_image_max_tokens > 0) {
++            const int side = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(custom_image_max_tokens))));
++            warmup_image_size = side * patch_size * n_merge;
++        }
++    }
+     // sam vit deepseek-ocr
+     std::vector<int32_t> global_attn_indices() const {
+         return {  2,  5,  8, 11 };
+diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
+index 078f154c7..c4ddd51f9 100644
+--- a/tools/mtmd/mtmd-subcontext.cpp
++++ b/tools/mtmd/mtmd-subcontext.cpp
+@@ -653,6 +653,18 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+         LOG_ERR("%s: failed to allocate compute graph\n", __func__);
+         return false;
+     }
++    // PS5LM: say when an input bigger than the warmup rebuilt a compute buffer: the new one is
++    // cut from the largest free block and the old one leaves a hole where nothing pages
++    for (size_t i = 0; i < backends.ptrs.size() && i < backends.buf_size_warm.size(); ++i) {
++        const size_t size = ggml_backend_sched_get_buffer_size(backends.sched.get(), backends.ptrs[i]);
++        if (size > backends.buf_size_warm[i]) {
++            LOG_WRN("%s: %s compute buffer grew from %.2f to %.2f MiB for a %d x %d input\n", __func__,
++                    ggml_backend_buft_name(backends.bufts[i]),
++                    backends.buf_size_warm[i] / 1024.0 / 1024.0, size / 1024.0 / 1024.0,
++                    imgs.entries[0].nx(), imgs.entries[0].ny());
++            backends.buf_size_warm[i] = size;
++        }
++    }
+ 
+     // set inputs
+     const auto & hparams = model.hparams;
+diff --git a/tools/mtmd/mtmd-subcontext.h b/tools/mtmd/mtmd-subcontext.h
+index 853268bc8..8259dd126 100644
+--- a/tools/mtmd/mtmd-subcontext.h
++++ b/tools/mtmd/mtmd-subcontext.h
+@@ -46,6 +46,10 @@ struct mtmd_backends {
+     // its buffers fit the largest graph reserved by the subcontexts
+     ggml_backend_sched_ptr sched;
+ 
++    // PS5LM: per backend, the compute buffer after every subcontext warmed up, or as last grown;
++    // empty without a warmup
++    std::vector<size_t> buf_size_warm;
++
+     // device nullptr means CPU
+     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
+                   ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index fdac762ac..3d8f835e0 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -998,6 +998,9 @@ struct mtmd_context {
+                 LOG_INF("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
+                         ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0);
+             }
++            if (ctx_params.warmup) {
++                backends->buf_size_warm.push_back(size); // PS5LM: every subcontext has warmed up by now
++            }
+         }
+ 
+         // if both vision and audio mmproj are present, we need to validate their n_embd

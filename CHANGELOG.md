@@ -294,6 +294,16 @@ v0.1.x are the upstream payload releases by cobanov.
   build against one CPU RPC worker, with and without flash attention.
 
 ### Fixed
+- **The vision encoder's buffers are sized once**: with `--image-max-tokens N`, llama.cpp warmed a
+  Qwen-VL encoder with the largest square under N (35×35 = 1,225 tokens for 1,280), but photos get up
+  to N (a 1280×1261 photo gets 1,260). Each photo bigger than any before rebuilt the encoder's GPU
+  buffers from the largest free block and left the old ones as a hole. `patches/0021` warms with the
+  smallest square that holds N (36×36 for 1,280), the rule llama.cpp itself adopted in
+  ggml-org/llama.cpp#33377, and logs when an input still grows a buffer of the shared vision/audio
+  scheduler. On a PS5 (Qwen3.8-27B UD-IQ2_S, F16 projector, 25 photos) the largest free block ends at
+  2,120 MiB instead of 1,836; the warm-up reserves 8.3 MiB more (PC, same projector). Other projectors,
+  and runs without `--image-max-tokens`, are unchanged.
+  `tests/server_vision_warmup_test.py` checks it on a host build.
 - **The planner counts only a hybrid model's attention layers as KV cache** (#107). Files that
   list `attention.head_count_kv` per layer (Nemotron-H, Granite 4 hybrid, LFM2, Jamba) give a
   cache only to the layers where it is not zero, and the recurrent state to the layers llama.cpp
