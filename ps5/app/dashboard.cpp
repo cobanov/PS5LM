@@ -80,7 +80,7 @@ constexpr int          kMarketChipCount = 7;
 
 // ---- Settings -------------------------------------------------------------------
 
-enum class Setting : int { auto_load, default_model, ctx_cap, kv_type, disk_cache, disk_cache_mib, sounds, tools, introspect, scratch_limit, clear_scratch, download_dir,
+enum class Setting : int { auto_load, default_model, ctx_cap, kv_type, disk_cache, disk_cache_mib, sounds, tools, introspect, scratch_limit, clear_scratch, download_dir, api_key,
                            storage, debug_report, report_kernel_log };
 
 struct SettingRow {
@@ -109,8 +109,9 @@ constexpr SettingCategory kCategories[] = {
     { "Chat",
       { { Setting::tools, "File tools", "The browser chat may read and write files in /data/PS5LM/scratch" },
         { Setting::scratch_limit, "Warn above", "A notification when that folder grows past this" },
-        { Setting::clear_scratch, "Clear the scratch folder", "Deletes everything the chat's tools wrote" } },
-      3 },
+        { Setting::clear_scratch, "Clear the scratch folder", "Deletes everything the chat's tools wrote" },
+        { Setting::api_key, "API key", "The chat page and every client must send it. A change restarts the model" } },
+      4 },
     { "Sound and storage",
       { { Setting::sounds, "Sounds", "Interface sounds on the TV" },
         { Setting::download_dir, "Save downloads to", "Internal storage, or PS5LM/models on an M.2 or USB drive" },
@@ -504,6 +505,7 @@ std::string setting_text(const Settings & s, Setting id, const std::vector<Model
             return s.disk_cache == "on" ? "Always on" : (s.disk_cache == "auto" ? "Auto (when near full)" : "Off");
         case Setting::disk_cache_mib: return format("%.0f GB", s.disk_cache_mib / 1024.0);
         case Setting::scratch_limit: return format("%.0f GB", (double) s.scratch_limit_gib);
+        case Setting::api_key: return s.api_key.empty() ? "Off" : s.api_key;
         case Setting::download_dir: {
             for (const auto & d : drives) {
                 if (d.models == s.download_dir) {
@@ -617,6 +619,14 @@ std::vector<Choice> choices_of(const Settings & s, Setting id, const std::vector
             for (uint32_t g : kScratchSteps) {
                 add(format("%.0f GB", (double) g), "", s.scratch_limit_gib == g, [g](Settings & v) { v.scratch_limit_gib = g; });
             }
+            break;
+        case Setting::api_key:
+            add("Off", "Anyone on this network", s.api_key.empty(), [](Settings & v) { v.api_key.clear(); });
+            if (!s.api_key.empty()) {
+                add(s.api_key, "In use", true, [](Settings &) {});
+            }
+            add("Make a new key", s.api_key.empty() ? "" : "The old one stops working", false,
+                [](Settings & v) { v.api_key = kMakeApiKey; });
             break;
         case Setting::download_dir:
             for (const auto & d : drives) {
@@ -1937,8 +1947,11 @@ void Dashboard::draw_api(gfx::DrawList & l) const {
     const std::string base = live_.address.empty() ? std::string("http://<PS5 address>:8081") : "http://" + live_.address;
     put(l, f.regular, "Base address", kLeft, 262, 24, kInk2);
     put(l, f.regular, base + "/v1", kLeft, 316, 44, kInk);
-    put(l, f.regular, "Any device on this network can call it, with any model name: the loaded one answers.", kLeft, 360, 22,
-         kInk3);
+    const std::string & key = settings_.api_key;
+    put(l, f.regular, key.empty() ? "Any device on this network can call it, with any model name: the loaded one answers."
+                                  : "Any model name works, the loaded one answers. Every request needs this API key:",
+         kLeft, 360, 22, kInk3);
+    put(l, f.mono, key, kLeft, 402, 26, kInk);
 
     struct Ep { const char * method; const char * path; const char * about; bool decision; };
     const Ep all[] = {
@@ -1971,6 +1984,9 @@ void Dashboard::draw_api(gfx::DrawList & l) const {
     } else {
         code = { "curl " + base + "/v1/chat/completions \\", "  -H 'Content-Type: application/json' \\", "  -d '{", "    \"messages\": [",
                  "      {\"role\": \"user\",", "       \"content\": \"Hello from my PS5\"}", "    ]", "  }'" };
+    }
+    if (!key.empty()) {
+        code.insert(code.begin() + 1, "  -H 'Authorization: Bearer " + key + "' \\");
     }
     float cy = p.y + 130;
     for (const auto & line : code) {

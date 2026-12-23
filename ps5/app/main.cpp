@@ -827,8 +827,21 @@ struct Models {
             chdir(g_files.scratch.c_str());
             args.insert(args.end(), { "--tools", kTools, "--allow-unauthenticated-tools" });
         }
-        for (const auto & a : args) {
-            ps5lm::log_line("arg %s\n", a.c_str());
+        // The keys clients may send: the Settings page's and those in env.txt. In the
+        // environment, because the arguments go to the log.
+        static const char *      given = std::getenv("LLAMA_API_KEY");
+        static const std::string from_env = given ? given : "";
+        const std::string        keys = settings.api_key + (settings.api_key.empty() || from_env.empty() ? "" : ",") + from_env;
+        if (keys.empty()) {
+            unsetenv("LLAMA_API_KEY");
+        } else {
+            setenv("LLAMA_API_KEY", keys.c_str(), 1);
+            ps5lm::log_line("the API asks for a key\n");
+        }
+        set_server_key(kPort, own_api_key(settings, args, from_env));
+        for (size_t i = 0; i < args.size(); ++i) {
+            const std::string pair = i > 0 ? args[i - 1] + " " + args[i] : args[i];
+            ps5lm::log_line("arg %s\n", redact_secrets(pair) == pair ? args[i].c_str() : "[removed]");
         }
         g_server_args = args;
         g_server_rc = -1;
@@ -947,7 +960,7 @@ int main(int, char **) {
         if (known) {
             setenv(name.c_str(), line.c_str() + eq + 1, 1);
         }
-        ps5lm::log_line("env %s%s\n", line.c_str(), known ? "" : " (ignored)");
+        ps5lm::log_line("env %s%s\n", redact_secrets(line).c_str(), known ? "" : " (ignored)");
     }
     mkdir(g_files.models.c_str(), 0777);
     ps5lm::log_line("start\n");
@@ -1534,6 +1547,14 @@ int main(int, char **) {
             // reads every model's header, seconds with a USB drive.
             const Settings was = models.settings;
             models.settings = dash.settings();
+            if (models.settings.api_key == kMakeApiKey) {
+                models.settings.api_key = make_api_key();
+                if (models.settings.api_key.empty()) {
+                    models.settings.api_key = was.api_key;
+                    notify("PS5LM: the console gave no random numbers for a new API key");
+                }
+                dash.set_settings(models.settings);
+            }
             save_settings(g_files.settings.c_str(), models.settings);
             if (models.settings.disk_cache == "off" && models.running.empty()) {
                 clear_prompt_cache_dir();
@@ -1544,14 +1565,17 @@ int main(int, char **) {
                 market.replan(models.settings);
             }
             ps5lm::log_line("settings saved\n");
-            // The server reads LLAMA_INTROSPECT only when it starts: restart with the
+            // The server reads LLAMA_INTROSPECT and its keys only when it starts: restart with the
             // same model, so that the switch never says something the server does not do.
-            if (was.introspect != models.settings.introspect && !models.running.empty() && restart_at == 0) {
+            const bool new_key = was.api_key != models.settings.api_key;
+            if ((new_key || was.introspect != models.settings.introspect) && !models.running.empty() && restart_at == 0) {
                 std::ofstream(g_files.choice) << models.running << "\n";
-                ps5lm::log_line("restarting %s with the introspection API %s\n", models.running.c_str(),
-                            models.settings.introspect ? "on" : "off");
-                dash.set_busy(std::string(models.settings.introspect ? "Opening" : "Closing") + " the logits and activations API",
-                              "The app restarts with " + base_name(models.running));
+                std::string what = std::string(models.settings.introspect ? "Opening" : "Closing") + " the logits and activations API";
+                if (new_key) {
+                    what = models.settings.api_key.empty() ? "Turning the API key off" : "Setting the new API key";
+                }
+                ps5lm::log_line("restarting %s: %s\n", models.running.c_str(), what.c_str());
+                dash.set_busy(what, "The app restarts with " + base_name(models.running));
                 restart_at = n + 3;
             }
         }
