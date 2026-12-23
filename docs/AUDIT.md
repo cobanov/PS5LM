@@ -207,6 +207,8 @@ The patches read 91 names. 18 are in the docs, 73 are not.
 
 ## Checks
 
+Before the fixes, at `cb9c7e3`:
+
 | Check | Result |
 |---|---|
 | 171 Python tests | pass |
@@ -220,6 +222,22 @@ The patches read 91 names. 18 are in the docs, 73 are not.
 | `test-server-component`, ASan and UBSan, and TSan | pass, no report |
 | llama-server under ASan: 4 clients, 35% cancelled, restarts, disk cache writing and restoring, tiny hybrid model | 271 answers, 130 cancelled, no report |
 | The same under TSan | 167 answers, 75 cancelled, 14 reports, all F22 |
+| `test-backend-ops -b Vulkan0` on an RTX 3090 | 11,434 ok, 0 failed, stopped by its 590 s limit before the end |
+
+After the fixes, from a clean checkout of the branch:
+
+| Check | Result |
+|---|---|
+| 176 Python tests | pass |
+| `scripts/test-app-host.sh address` and `thread` (10 host C++ tests) | pass, no report |
+| Patch stack on a clean submodule, after each patch commit and at the end | applies, 60 patches |
+| `scripts/test-fleet.sh --rpc`, with the new server tests | pass |
+| `scripts/test-native-build.sh` (in a build folder used before) | pass |
+| Greedy answers, old and new server with the same build flags, Qwen3.5 0.8B on the CPU: 3 chats of 2 turns with a restart between the turns, both prompt caches on | 6 of 6 the same, the same number of cached tokens |
+
+16 of the 20 fixes have a test that fails without them. The others: F19 and F24 are in code that only builds for the console, F22 was
+found by TSan and needs its stress run, and F23 needs a folder that disappears at the right moment. The size check of F21 has no test
+either.
 
 Not run: anything on a PS5. The stress runs never saved a system prompt cache entry, so that cache was tested only by the
 single-client programs for F5 to F7. `src/llama-memory-hybrid-idx.cpp` (one model family) was read only in its state functions, and
