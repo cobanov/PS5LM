@@ -144,10 +144,24 @@ index d98a38e..04584d6 100644
                              constexpr size_t kAnchorMinGain = 1024; // must beat the current restore by this much
                              constexpr size_t kAnchorSnap    = 256;  // snap back to a line start within this window
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index efc33e3..48160bf 100644
+index aec7bba..cd129b7 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
-@@ -5775,8 +5775,8 @@ void server_sys_cache::scan() {
+@@ -5750,11 +5750,8 @@ void server_sys_cache::scan() {
+         std::filesystem::remove(base + ".spec", e);
+     };
+ 
+-    for (const auto & it : std::filesystem::directory_iterator(dir, ec)) {
+-        if (ec) {
+-            break;
+-        }
+-        const std::string path = it.path().string();
++    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
++        const std::string path = it->path().string();
+         if (path.size() < 5 || path.compare(path.size() - 4, 4, ".hdr") != 0) {
+             continue;
+         }
+@@ -5771,8 +5768,8 @@ void server_sys_cache::scan() {
              continue;
          }
          if (hdr.fp != fp) {
@@ -158,7 +172,7 @@ index efc33e3..48160bf 100644
              continue;
          }
          if (hdr.n_tokens == 0 || hdr.n_tokens > (1u << 20)) {
-@@ -6058,6 +6058,16 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
+@@ -6054,6 +6051,16 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
  
      const auto t_start = std::chrono::steady_clock::now();
  
@@ -175,7 +189,7 @@ index efc33e3..48160bf 100644
      size_t   size_tgt = 0;
      uint64_t hash_tgt = 0;
      {
-@@ -6176,7 +6186,13 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
+@@ -6172,7 +6179,13 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
  bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
      llama_token dummy_tok = 0;
  

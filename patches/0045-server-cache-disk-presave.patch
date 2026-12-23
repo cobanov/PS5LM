@@ -1205,7 +1205,7 @@ index f9d66be..a03b993 100644
      // for example: register order cb0, cb1, cb2
      // entering sleep: queue.sleeping = true --> cb0(true) --> cb1(true) --> cb2(true)
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index aae2361..bf5024a 100644
+index aae2361..e7ab613 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -8,15 +8,18 @@
@@ -1412,21 +1412,22 @@ index aae2361..bf5024a 100644
  
      if (!this->disk_disabled) {
          std::error_code ec;
-@@ -842,23 +911,89 @@ server_prompt_cache::server_prompt_cache(
+@@ -842,23 +911,85 @@ server_prompt_cache::server_prompt_cache(
                  const size_t n = std::strlen(suf);
                  return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
              };
 -            // Sweep stale checkpoint and partial temp files left by any prior hard crash.
+-            for (const auto & entry : std::filesystem::directory_iterator(this->disk_dir, ec)) {
+-                if (ec) {
+-                    break;
 +            // Remove leftover ps5lm_ckpt_*.part temps before validating manifest (leave #159 sys_* files untouched).
-+            for (const auto & entry : std::filesystem::directory_iterator(this->disk_dir, ec)) {
-+                if (ec) {
-+                    break;
-+                }
++            for (std::filesystem::directory_iterator it(this->disk_dir, ec), end; !ec && it != end; it.increment(ec)) {
++                const auto & entry = *it;
 +                const std::string name = entry.path().filename().string();
 +                if (name.rfind("ps5lm_ckpt_", 0) == 0 && ends_with(name, ".part")) {
 +                    std::error_code rm_ec;
 +                    std::filesystem::remove(entry.path(), rm_ec);
-+                }
+                 }
 +            }
 +            std::unordered_set<std::string> keep_files;
 +            if (this->manifest_enabled_) {
@@ -1434,10 +1435,8 @@ index aae2361..bf5024a 100644
 +            }
 +            // Sweep ONLY unreferenced ps5lm_ckpt_* files (leave #159 sys_* files untouched).
 +            ec.clear();
-             for (const auto & entry : std::filesystem::directory_iterator(this->disk_dir, ec)) {
-                 if (ec) {
-                     break;
-                 }
++            for (std::filesystem::directory_iterator it(this->disk_dir, ec), end; !ec && it != end; it.increment(ec)) {
++                const auto & entry = *it;
                  const std::string name = entry.path().filename().string();
 -                if (name.rfind("ps5lm_ckpt_", 0) == 0 &&
 -                    (ends_with(name, ".bin") || ends_with(name, ".seq") || ends_with(name, ".chk") || ends_with(name, ".part"))) {
@@ -1505,7 +1504,7 @@ index aae2361..bf5024a 100644
      for (auto & kv : active_slots) {
          for (auto & seg : kv.second.attn_segs) {
              if (seg.file) {
-@@ -882,8 +1017,11 @@ server_prompt_cache::~server_prompt_cache() {
+@@ -882,8 +1013,11 @@ server_prompt_cache::~server_prompt_cache() {
      }
      active_slots.clear();
      for (auto & state : states) {
@@ -1518,7 +1517,7 @@ index aae2361..bf5024a 100644
      unlink_queue.stop_and_join();
  }
  
-@@ -1065,15 +1203,362 @@ void server_prompt_cache::drain_deferred_removals() {
+@@ -1065,15 +1199,362 @@ void server_prompt_cache::drain_deferred_removals() {
      unlink_queue.drain();
  }
  
@@ -1883,7 +1882,7 @@ index aae2361..bf5024a 100644
          return false;
      }
      const char magic[4] = {'P', 'C', 'K', '1'};
-@@ -1082,9 +1567,12 @@ bool server_prompt_cache::write_disk_blob(
+@@ -1082,9 +1563,12 @@ bool server_prompt_cache::write_disk_blob(
             && writer.write(hdr, sizeof(hdr))
             && (tgt_size == 0 || writer.write(tgt, tgt_size))
             && (dft_size == 0 || writer.write(dft, dft_size));
@@ -1897,7 +1896,7 @@ index aae2361..bf5024a 100644
          writer.abort();
          return false;
      }
-@@ -1097,11 +1585,11 @@ bool server_prompt_cache::write_disk_blob(
+@@ -1097,11 +1581,11 @@ bool server_prompt_cache::write_disk_blob(
      return true;
  }
  
@@ -1912,7 +1911,7 @@ index aae2361..bf5024a 100644
      auto read_with = [&](auto & reader) -> bool {
          if (!reader.open(path)) {
              return false;
-@@ -1113,20 +1601,35 @@ bool server_prompt_cache::read_disk_blob(
+@@ -1113,20 +1597,35 @@ bool server_prompt_cache::read_disk_blob(
                 && reader.read(hdr, sizeof(hdr))
                 && hdr[0] == uint64_t(tgt_size)
                 && hdr[1] == uint64_t(dft_size);
@@ -1962,7 +1961,7 @@ index aae2361..bf5024a 100644
                  ok = false;
              }
          }
-@@ -1142,21 +1645,12 @@ bool server_prompt_cache::read_disk_blob(
+@@ -1142,21 +1641,12 @@ bool server_prompt_cache::read_disk_blob(
          return ok;
      };
  
@@ -1988,7 +1987,7 @@ index aae2361..bf5024a 100644
  }
  
  bool server_prompt_cache::write_checkpoints_file(
-@@ -1165,25 +1659,42 @@ bool server_prompt_cache::write_checkpoints_file(
+@@ -1165,25 +1655,42 @@ bool server_prompt_cache::write_checkpoints_file(
          size_t * out_bytes,
          uint64_t * out_hash,
          int channel,
@@ -2036,7 +2035,7 @@ index aae2361..bf5024a 100644
              if (!writer.write(ptr + off, n)) {
                  return false;
              }
-@@ -1229,6 +1740,9 @@ bool server_prompt_cache::write_checkpoints_file(
+@@ -1229,6 +1736,9 @@ bool server_prompt_cache::write_checkpoints_file(
      const uint64_t payload_hash = writer.checksum();
      ok = ok && !is_cancelled() && writer.write(&payload_hash, sizeof(payload_hash)) && writer.finish();
      if (!ok) {
@@ -2046,7 +2045,7 @@ index aae2361..bf5024a 100644
          writer.abort();
          return false;
      }
-@@ -1559,29 +2073,38 @@ std::string server_prompt_cache::active_slot_first_file_for_test(int32_t id_slot
+@@ -1559,29 +2069,38 @@ std::string server_prompt_cache::active_slot_first_file_for_test(int32_t id_slot
      return {};
  }
  
@@ -2090,7 +2089,7 @@ index aae2361..bf5024a 100644
  }
  
  bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes, int32_t protected_slot) {
-@@ -1604,6 +2127,13 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes, int32_t
+@@ -1604,6 +2123,13 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes, int32_t
              avail = sp_drained.available;
          }
      }
@@ -2104,7 +2103,7 @@ index aae2361..bf5024a 100644
      while (avail < need) {
          const size_t before = disk_size();
          auto it = std::find_if(states.begin(), states.end(), [](const server_prompt_cache_state & s) {
-@@ -1611,20 +2141,25 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes, int32_t
+@@ -1611,20 +2137,25 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes, int32_t
          });
          if (it != states.end()) {
              remove_disk_file(*it);
@@ -2131,7 +2130,7 @@ index aae2361..bf5024a 100644
      drain_deferred_removals();
      const auto sp_after = std::filesystem::space(disk_dir, ec);
      if (!ec && sp_after.available != static_cast<uintmax_t>(-1) && sp_after.available < need) {
-@@ -1636,18 +2171,27 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes, int32_t
+@@ -1636,18 +2167,27 @@ bool server_prompt_cache::ensure_disk_free_space(size_t incoming_bytes, int32_t
  }
  
  bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state) {
@@ -2162,7 +2161,7 @@ index aae2361..bf5024a 100644
      const uint64_t fid = next_disk_id++;
      const std::string path = (std::filesystem::path(disk_dir) / ("ps5lm_ckpt_" + std::to_string(fid) + ".bin")).string();
      std::string ckpt_path;
-@@ -1662,7 +2206,8 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
+@@ -1662,7 +2202,8 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
          try {
              chk_thread = std::thread([&]() {
                  try {
@@ -2172,7 +2171,7 @@ index aae2361..bf5024a 100644
                  } catch (...) {
                      chk_ok = false;
                  }
-@@ -1676,8 +2221,8 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
+@@ -1676,8 +2217,8 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
      bool blob_ok = false;
      {
          thread_join_guard chk_guard{ chk_thread };
@@ -2183,7 +2182,7 @@ index aae2361..bf5024a 100644
                                    &hdr_bytes, &blob_hash, /*channel=*/0);
          if (!blob_ok) {
              chk_cancel.store(true, std::memory_order_release);
-@@ -1693,23 +2238,29 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
+@@ -1693,23 +2234,29 @@ bool server_prompt_cache::spill_state_to_disk(server_prompt_cache_state & state)
          }
          return false;
      }
@@ -2220,7 +2219,7 @@ index aae2361..bf5024a 100644
      SRV_TRC(" - spilled prompt cache state to disk: %s (%.3f MiB)\n",
              path.c_str(), state.disk_size() / (1024.0 * 1024.0));
      return true;
-@@ -1720,6 +2271,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+@@ -1720,6 +2267,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
          return nullptr;
      }
  
@@ -2229,7 +2228,7 @@ index aae2361..bf5024a 100644
      // first check if the current state is contained fully in the cache
      for (auto it = states.begin(); it != states.end(); ++it) {
          const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-@@ -1745,6 +2298,21 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+@@ -1745,6 +2294,21 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
          return nullptr;
      }
  
@@ -2251,7 +2250,7 @@ index aae2361..bf5024a 100644
      // remove any cached prompts that are fully contained in the current prompt
      for (auto it = states.begin(); it != states.end();) {
          const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-@@ -1752,6 +2320,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+@@ -1752,6 +2316,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
          if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
              SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
  
@@ -2261,7 +2260,7 @@ index aae2361..bf5024a 100644
              remove_disk_file(*it);
              it = states.erase(it);
          } else {
-@@ -1759,33 +2330,82 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+@@ -1759,33 +2326,82 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
          }
      }
  
@@ -2357,7 +2356,7 @@ index aae2361..bf5024a 100644
      } catch (const std::bad_alloc & e) {
          SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
  
-@@ -1807,10 +2427,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+@@ -1807,10 +2423,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
          /*.checkpoints =*/ prompt.checkpoints,
          /*.lora        =*/ prompt.lora,
      };
@@ -2370,11 +2369,15 @@ index aae2361..bf5024a 100644
      states.push_back(std::move(st));
  
      return &states.back();
-@@ -1860,7 +2478,20 @@ bool server_prompt_cache::save_incremental(
+@@ -1860,11 +2474,24 @@ bool server_prompt_cache::save_incremental(
          llama_context * ctx_tgt,
          llama_context * ctx_dft,
          int32_t id_slot,
 -        const std::vector<uint8_t> * tail_spec) {
+-    const auto t_save_start = std::chrono::steady_clock::now();
+-
+-    for (auto it = states.begin(); it != states.end(); ++it) {
+-        const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 +        const std::vector<uint8_t> * tail_spec,
 +        const std::function<bool()> & should_abort,
 +        bool preserve_slot_lineage,
@@ -2389,10 +2392,14 @@ index aae2361..bf5024a 100644
 +        return false;
 +    }
 +    const bool defer_mutations = preserve_slot_lineage || static_cast<bool>(should_abort);
-     const auto t_save_start = std::chrono::steady_clock::now();
- 
-     for (auto it = states.begin(); it != states.end(); ++it) {
-@@ -2140,9 +2771,9 @@ bool server_prompt_cache::save_incremental(
++    const auto t_save_start = std::chrono::steady_clock::now();
++
++    for (auto it = states.begin(); it != states.end(); ++it) {
++        const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+         if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+             return false;
+@@ -2140,9 +2767,9 @@ bool server_prompt_cache::save_incremental(
          return false;
      }
  
@@ -2405,7 +2412,7 @@ index aae2361..bf5024a 100644
  
      std::unordered_set<const server_prompt_cache_state *> sup_set;
      for (auto it : superseded_states) {
-@@ -2200,15 +2831,19 @@ bool server_prompt_cache::save_incremental(
+@@ -2200,15 +2827,19 @@ bool server_prompt_cache::save_incremental(
          });
          if (it != states.end()) {
              remove_disk_file(*it);
@@ -2426,7 +2433,7 @@ index aae2361..bf5024a 100644
              const size_t after = disk_size();
              space_avail_bump += (before > after ? before - after : 0);
              return true;
-@@ -2216,46 +2851,131 @@ bool server_prompt_cache::save_incremental(
+@@ -2216,46 +2847,131 @@ bool server_prompt_cache::save_incremental(
          return false;
      };
  
@@ -2587,7 +2594,7 @@ index aae2361..bf5024a 100644
          }
      }
  
-@@ -2310,6 +3030,7 @@ bool server_prompt_cache::save_incremental(
+@@ -2310,6 +3026,7 @@ bool server_prompt_cache::save_incremental(
      bool idx_ok  = !(need_idx_seg || need_idx_tail);
      bool dft_ok  = !need_dft;
      bool chk_ok  = true;
@@ -2595,7 +2602,7 @@ index aae2361..bf5024a 100644
  
      constexpr size_t kAsyncWriteMinBytes = 256u << 10;
  
-@@ -2317,32 +3038,59 @@ bool server_prompt_cache::save_incremental(
+@@ -2317,32 +3034,59 @@ bool server_prompt_cache::save_incremental(
                                  llama_pos pmin, llama_pos pmax, size_t meta_sz, size_t tens_sz,
                                  std::vector<uint8_t> & meta_out, uint64_t * hash_out, size_t * bytes_out,
                                  size_t est, size_t max_slot_cap, int channel) -> bool {
@@ -2664,7 +2671,7 @@ index aae2361..bf5024a 100644
                  if (!r.ok) {
                      all_ok = false;
                      break;
-@@ -2363,26 +3111,38 @@ bool server_prompt_cache::save_incremental(
+@@ -2363,26 +3107,38 @@ bool server_prompt_cache::save_incremental(
                          kv_meta_size, kv_tensor_bytes, attn_meta, &attn_hash, &attn_bytes,
                          new_attn_est, 512u << 10, /*channel=*/0);
              }
@@ -2708,7 +2715,7 @@ index aae2361..bf5024a 100644
              recr_ok = write_park_async(
                      recr_path, LLAMA_STATE_PARK_RECR, 0, DISK_PART_RECR_TAIL, rs_pos_min, rs_pos_max,
                      rs_meta_size, rs_tensor_bytes, recr_meta, &recr_hash, &recr_bytes,
-@@ -2391,10 +3151,17 @@ bool server_prompt_cache::save_incremental(
+@@ -2391,10 +3147,17 @@ bool server_prompt_cache::save_incremental(
                  aw.abort();
                  attn_ok = false;
              } else if (!aw.wait_finish()) {
@@ -2726,7 +2733,7 @@ index aae2361..bf5024a 100644
          }
      } else {
          // Branch C: single GPU file on ch0 async writer (2 x <= 1 MiB = <= 2 MiB transient cap).
-@@ -2404,15 +3171,18 @@ bool server_prompt_cache::save_incremental(
+@@ -2404,15 +3167,18 @@ bool server_prompt_cache::save_incremental(
                      kv_meta_size, kv_tensor_bytes, attn_meta, &attn_hash, &attn_bytes,
                      new_attn_est, 1u << 20, /*channel=*/0);
          }
@@ -2747,7 +2754,7 @@ index aae2361..bf5024a 100644
          const llama_pos idx_base = need_idx_tail ? 0 : base_pos;
          const llama_pos idx_pmin = need_idx_tail ? 0 : base_pos;
          const disk_part_kind idx_kind = need_idx_tail ? DISK_PART_IDX_TAIL : DISK_PART_IDX_SEG;
-@@ -2420,23 +3190,37 @@ bool server_prompt_cache::save_incremental(
+@@ -2420,23 +3186,37 @@ bool server_prompt_cache::save_incremental(
                  idx_path, LLAMA_STATE_PARK_IDX, idx_base, idx_kind, idx_pmin, n_kv - 1,
                  idx_meta_size, idx_tensor_bytes, idx_meta, &idx_hash, &idx_bytes,
                  new_idx_est, 1u << 20, /*channel=*/0);
@@ -2776,10 +2783,10 @@ index aae2361..bf5024a 100644
 -                    &dft_raw_size, &dft_hash, &dft_bytes, /*async_finish=*/false);
 +                    &dft_raw_size, &dft_hash, &dft_bytes, /*async_finish=*/false,
 +                    should_abort, &dft_aborted, kAbortSlabCap);
-         }
++        }
 +        if (dft_aborted) {
 +            any_aborted.store(true, std::memory_order_release);
-+        }
+         }
 +    } else if (need_dft && should_abort && should_abort()) {
 +        any_aborted.store(true, std::memory_order_release);
 +        dft_ok = false;
@@ -2791,7 +2798,7 @@ index aae2361..bf5024a 100644
          if (!attn_path.empty()) { std::remove(attn_path.c_str()); }
          if (!recr_path.empty()) { std::remove(recr_path.c_str()); }
          if (!idx_path.empty())  { std::remove(idx_path.c_str()); }
-@@ -2444,18 +3228,29 @@ bool server_prompt_cache::save_incremental(
+@@ -2444,18 +3224,29 @@ bool server_prompt_cache::save_incremental(
          for (const auto & job : ckpt_jobs) {
              std::remove(job.path.c_str());
          }
@@ -2826,7 +2833,7 @@ index aae2361..bf5024a 100644
  
      if (need_attn) {
          disk_attn_seg new_seg;
-@@ -2524,7 +3319,28 @@ bool server_prompt_cache::save_incremental(
+@@ -2524,7 +3315,28 @@ bool server_prompt_cache::save_incremental(
          st.disk_dft_tail_hash     = dft_hash;
      }
      st.disk_recr_ckpts        = std::move(final_ckpts);
@@ -2855,7 +2862,7 @@ index aae2361..bf5024a 100644
  
      const double save_s      = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_save_start).count();
      const size_t wrote_total = attn_bytes + recr_bytes + idx_bytes + dft_bytes + wrote_chk_bytes;
-@@ -2540,7 +3356,14 @@ bool server_prompt_cache::save_incremental(
+@@ -2540,7 +3352,14 @@ bool server_prompt_cache::save_incremental(
              (ckpt_deduped && wrote_chk_bytes == 0) ? " dedup" : "",
              save_s,
              save_mbps);
@@ -2871,7 +2878,7 @@ index aae2361..bf5024a 100644
      return true;
  }
  
-@@ -2922,6 +3745,11 @@ bool server_prompt_cache::load_incremental(
+@@ -2922,6 +3741,11 @@ bool server_prompt_cache::load_incremental(
  
      states.erase(it_best);
      maybe_ps5lm_heap_trim();
@@ -2883,7 +2890,7 @@ index aae2361..bf5024a 100644
      return true;
  }
  
-@@ -3109,10 +3937,38 @@ bool server_prompt_cache::rewind_active_slot_from_disk(
+@@ -3109,10 +3933,38 @@ bool server_prompt_cache::rewind_active_slot_from_disk(
      return true;
  }
  
@@ -2925,7 +2932,7 @@ index aae2361..bf5024a 100644
      }
      if (compact_kpool) {
          return false;
-@@ -3125,21 +3981,27 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3125,21 +3977,27 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
      SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
              (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
  
@@ -2957,7 +2964,7 @@ index aae2361..bf5024a 100644
      }
  
      const size_t ckpts_est = estimate_checkpoints_bytes(prompt.checkpoints);
-@@ -3148,26 +4010,112 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3148,26 +4006,112 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
          return false;
      }
  
@@ -3086,7 +3093,7 @@ index aae2361..bf5024a 100644
          return false;
      }
  
-@@ -3193,22 +4141,31 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3193,22 +4137,31 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
      // Strict Memory-First transient budget: <= 2 MiB total across concurrent channels
      // (2 x 512 KiB ring on ch0 + 1 MiB lazy slab on ch1 when .chk runs; full 2 x 1 MiB ring on ch0 when solo).
      const bool has_checkpoints = !prompt.checkpoints.empty();
@@ -3121,7 +3128,7 @@ index aae2361..bf5024a 100644
                  } catch (...) {
                      chk_ok = false;
                  }
-@@ -3224,12 +4181,20 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3224,12 +4177,20 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
      uint64_t hash_dft = 0;
      bool seq_ok = false;
      bool dft_ok = true;
@@ -3143,7 +3150,7 @@ index aae2361..bf5024a 100644
              } else {
                  wrote_tgt = llama_state_seq_save_stream_buf(
                          ctx_tgt, id_slot, &dummy_tok, 0,
-@@ -3238,17 +4203,28 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3238,17 +4199,28 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
                      hash_tgt = writer.checksum();
                      seq_ok = true;
                  } else {
@@ -3175,7 +3182,7 @@ index aae2361..bf5024a 100644
              } else {
                  wrote_dft = llama_state_seq_save_stream_buf(
                          ctx_dft, id_slot, &dummy_tok, 0,
-@@ -3257,10 +4233,17 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3257,10 +4229,17 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
                      hash_dft = writer_dft.checksum();
                      dft_ok = true;
                  } else {
@@ -3194,7 +3201,7 @@ index aae2361..bf5024a 100644
          }
          if (!seq_ok || !dft_ok) {
              chk_cancel.store(true, std::memory_order_release);
-@@ -3268,31 +4251,62 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3268,31 +4247,62 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
      }
  
      if (seq_ok && dft_ok && chk_sync_fallback) {
@@ -3262,7 +3269,7 @@ index aae2361..bf5024a 100644
      st.disk_path        = path_tgt;
      st.disk_path_dft    = path_dft;
      st.disk_ckpt_path   = path_chk;
-@@ -3303,19 +4317,30 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
+@@ -3303,19 +4313,30 @@ bool server_prompt_cache::save(const server_prompt & prompt, llama_context * ctx
      st.disk_hash_dft    = hash_dft;
      st.disk_hash_ckpt   = hash_chk;
      st.disk_is_seq_file = true;
@@ -3294,7 +3301,7 @@ index aae2361..bf5024a 100644
      bool had_incremental_failure = false;
      std::unordered_set<const server_prompt_cache_state *> skip_states;
      const size_t max_attempts = states.size() + 1;
-@@ -3358,7 +4383,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3358,7 +4379,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
  
              if (attempt == 0) {
                  SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f (%s)\n",
@@ -3304,7 +3311,7 @@ index aae2361..bf5024a 100644
              }
  
              // don't trash large prompts
-@@ -3387,7 +4413,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3387,7 +4409,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
          }
  
          SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f (%s)\n",
@@ -3314,7 +3321,7 @@ index aae2361..bf5024a 100644
  
          const int64_t t_start = ggml_time_us();
  
-@@ -3406,12 +4433,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3406,12 +4429,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
          }
  
          std::list<std::shared_ptr<const common_prompt_checkpoint>> loaded_ckpts;
@@ -3329,7 +3336,7 @@ index aae2361..bf5024a 100644
              const bool has_ckpt_file = !it_best->disk_ckpt_path.empty();
              std::vector<common_prompt_checkpoint> loaded_ckpts_vec;
              bool ckpt_ok = false;
-@@ -3491,35 +4519,17 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3491,35 +4515,17 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                                             it_best->disk_size_dft, it_best->disk_hash_dft, "draft");
                      }
                  } else {
@@ -3369,7 +3376,7 @@ index aae2361..bf5024a 100644
                      }
                  }
                  if (!ok) {
-@@ -3582,44 +4592,53 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3582,44 +4588,53 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
              const double mbps      = load_s > 0.0 ? (loaded_disk_bytes / 1e6) / load_s : 0.0;
              SRV_INF("prompt-cache: loaded %.1f MiB (+ %.1f MiB chk) from disk in %.2f s (%.0f MB/s, hash=%016" PRIx64 " ok)\n",
                      state_mib, ckpt_mib, load_s, mbps, restored_hash);
@@ -3447,7 +3454,7 @@ index aae2361..bf5024a 100644
          }
  
          SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
-@@ -3629,6 +4648,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3629,6 +4644,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
              SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
          }
  
@@ -3458,7 +3465,7 @@ index aae2361..bf5024a 100644
          release_slot_lineage(id_slot, /*defer=*/true);
          prompt = std::move(it_best->prompt);
          if (!loaded_ckpts.empty()) {
-@@ -3636,6 +4659,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3636,6 +4655,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
          }
  
          states.erase(it_best);
@@ -3469,7 +3476,7 @@ index aae2361..bf5024a 100644
  
          SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
          return true;
-@@ -3645,45 +4672,74 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+@@ -3645,45 +4668,74 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
  }
  
  void server_prompt_cache::update() {
@@ -3550,7 +3557,7 @@ index aae2361..bf5024a 100644
  
      SRV_TRC(" - cache state: %zu prompts, RAM %.3f MiB + disk %.3f MiB (limits: RAM %.3f MiB, disk %.3f MiB, %zu tokens, %zu est)\n",
              states.size(), ram_size() / (1024.0 * 1024.0), disk_size() / (1024.0 * 1024.0),
-@@ -3696,6 +4752,738 @@ void server_prompt_cache::update() {
+@@ -3696,6 +4748,738 @@ void server_prompt_cache::update() {
      }
  }
  
