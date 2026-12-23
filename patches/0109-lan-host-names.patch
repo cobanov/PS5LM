@@ -13,7 +13,7 @@ index 89ff7d5..66f643d 100644
          [](common_params & params, const std::string & value) {
              params.cors_origins = value;
 diff --git a/tools/server/server-http.cpp b/tools/server/server-http.cpp
-index e06144b..05dbf79 100644
+index e06144b..7290f1e 100644
 --- a/tools/server/server-http.cpp
 +++ b/tools/server/server-http.cpp
 @@ -116,16 +116,38 @@ static std::string host_name(const std::string & host) {
@@ -77,7 +77,17 @@ index e06144b..05dbf79 100644
          return false;
      }
  
-@@ -454,6 +477,14 @@ bool server_http_context::init_listener(const common_params & params) {
+@@ -433,7 +456,8 @@ bool server_http_context::init_listener(const common_params & params) {
+     const bool managed_by_router = std::getenv(SERVER_ENV_ROUTER_PORT) != nullptr;
+ 
+     // register server middlewares
+-    srv->set_pre_routing_handler([&params, managed_by_router, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
++    // params is a copy: loading the model writes to the caller's while requests already come in
++    srv->set_pre_routing_handler([params = params, managed_by_router, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
+         if (managed_by_router && (req.has_header("Origin") || req.has_header("Sec-Fetch-Site") || req.has_header("Sec-Fetch-Mode"))) {
+             SRV_WRN("rejected browser request on router child: %s %s\n", req.method.c_str(), req.path.c_str());
+             res.status = 403;
+@@ -454,6 +478,14 @@ bool server_http_context::init_listener(const common_params & params) {
              res.set_header("Access-Control-Allow-Origin", req.get_header_value("Origin"));
          } else if (params.cors_origins == "localhost") {
              // special case: same-origin only, no CORS header needed
@@ -92,7 +102,7 @@ index e06144b..05dbf79 100644
          } else {
              res.set_header("Access-Control-Allow-Origin", params.cors_origins);
          }
-@@ -465,7 +496,7 @@ bool server_http_context::init_listener(const common_params & params) {
+@@ -465,7 +497,7 @@ bool server_http_context::init_listener(const common_params & params) {
              res.set_content("", "text/html"); // blank response, no data
              return httplib::Server::HandlerResponse::Handled; // skip further processing
          }
