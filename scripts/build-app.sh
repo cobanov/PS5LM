@@ -199,6 +199,11 @@ kitflags=(-std=c++20 -O2 -ffunction-sections -fdata-sections -DGL_GLEXT_PROTOTYP
 mkdir -p "$obj/kit"
 mapfile -t kit_sources < <(find "$kit/src/gfx" "$kit/src/ui" "$kit/src/core" "$kit/src/audio" "$kit/src/third_party" \
     "$kit/src/platform/ps5" -type f \( -name '*.cpp' -o -name '*.c' \) ! -name display_egl.cpp | sort)
+# Other flags, or a header newer than an object, make it stale too.
+if [ "$(cat "$obj/kit/flags" 2>/dev/null)" != "${kitflags[*]}" ]; then
+    rm -f "$obj/kit/"*.o
+    printf '%s\n' "${kitflags[*]}" > "$obj/kit/flags"
+fi
 kit_objects=()
 kit_pending=()
 jobs_limit=${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}
@@ -206,7 +211,8 @@ jobs_limit=${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}
 for src in "${kit_sources[@]}"; do
     o="$obj/kit/$(echo "${src#"$kit/src/"}" | tr '/' '_').o"
     kit_objects+=("$o")
-    [ -f "$o" ] && [ "$o" -nt "$src" ] && continue
+    [ -f "$o" ] && [ "$o" -nt "$src" ] &&
+        [ -z "$(find "$kit/src" "$kit/third_party" "$glsdk/include" -name '*.h*' -newer "$o" -print -quit 2>/dev/null)" ] && continue
     if [[ $src == *.c ]]; then
         "$root/ps5/app/ps5cc" -std=c11 -O2 -w -I "$kit/src" -c "$src" -o "$o" &
     else
