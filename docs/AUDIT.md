@@ -17,18 +17,18 @@ whole patch stack applied. Line numbers are from the audited commit.
 
 | # | Finding | Evidence | Status |
 |---|---|---|---|
-| F1 | One file name that is not UTF-8 wipes all settings | confirmed | open |
-| F2 | A damaged `downloads.json` crashes the app at every start | confirmed | open |
-| F3 | An odd Hugging Face search answer crashes the app | confirmed | open |
-| F4 | A finished download is deleted when it cannot be read for the check | confirmed | open |
+| F1 | One file name that is not UTF-8 wipes all settings | confirmed | fixed, 8242df9 |
+| F2 | A damaged `downloads.json` crashes the app at every start | confirmed | fixed, c7eea21 |
+| F3 | An odd Hugging Face search answer crashes the app | confirmed | fixed, c7eea21 |
+| F4 | A finished download is deleted when it cannot be read for the check | confirmed | fixed, 10e922b |
 | F5 | The system prompt cache can restore the state of another model | confirmed | your call |
-| F6 | The system prompt cache ignores LoRA adapters | confirmed | open |
-| F7 | A steered answer (interventions) stays in the caches and changes later answers | confirmed | open |
-| F8 | One failed read of a MoE expert ends the app | suspected | open |
+| F6 | The system prompt cache ignores LoRA adapters | confirmed | fixed, 0712681 |
+| F7 | A steered answer (interventions) stays in the caches and changes later answers | confirmed | fixed, 0712681 |
+| F8 | One failed read of a MoE expert ends the app | suspected | open, needs a console |
 | F9 | With file tools off, any website can use the console | confirmed | your call |
 | F10 | With file tools on, DNS rebinding still gets through on the LAN address | confirmed | your call |
-| F11 | Debug reports can leak part of a key or a password in a URL | confirmed | open |
-| F12 | `scripts/apply-patches.sh` deletes hand edits without a word | confirmed | open |
+| F11 | Debug reports can leak part of a key or a password in a URL | confirmed | fixed, 8013b9b |
+| F12 | `scripts/apply-patches.sh` deletes hand edits without a word | confirmed | fixed, 32319de |
 
 **F1. `ps5/app/settings.cpp`, `save_settings`.** The file is truncated first and the JSON is made after
 that. `dump()` throws on a `default_model` that is not UTF-8 (a file name from a USB drive is enough), so the
@@ -84,19 +84,19 @@ stamps it), change a patch, run it again: `git reset --hard` and `git clean` del
 
 | # | Finding | Evidence | Status |
 |---|---|---|---|
-| F13 | `X-Tool-Runtime: ssh:host` in a request leaves the tools folder (`server-tools.cpp:837-865, 2123-2138`). It started `ssh` on a PC. On the PS5 it should only fail, since a title has no `fork` | confirmed on a PC | open |
-| F14 | File tools follow a symlink out of the tools folder (`server-tools.cpp:306-343`). `..` and absolute paths are handled correctly. No tool can make a symlink, and a title cannot either | confirmed on a PC | open |
-| F15 | Chat bodies such as `"content":["hi"]` or `"role":5` throw inside the Home feed hook (`activity.cpp:62, 95, 152`). The request fails before llama-server sees it, and the "in flight" count stays one too high until a restart | confirmed | open |
-| F16 | A stream that begins with a keepalive line (a long prompt) is not seen as a stream (`activity.cpp:259`). Home shows no answer, and the whole buffer is parsed again for every chunk | confirmed | open |
-| F17 | A model search started while another one runs is dropped, and the first answer is thrown away too (`market.cpp:326`). The page stays on "Searching" | suspected | open |
-| F18 | File names with a space, `#` or `?` are not encoded in download URLs (`market.cpp:405, 462, 771`) | suspected | open |
-| F19 | Request files keep only the first word (`main.cpp:298`), so `ps5lm-app.sh load` fails for a path with a space and `search` looks for one word | suspected | open |
-| F20 | On a full disk the prompt cache deletes every other entry before it finds out that there is still not enough room (`server-slot-sched.cpp:2110-2164, 2860-2889`). On the PS5 `statvfs` always answers 16 GiB, so this check does nothing there | suspected | open |
-| F21 | The system prompt cache checks its size limit only after writing the whole state (`server-slot-sched.cpp:6103-6118`), and never counts or removes files of other models (5764-5768) | suspected | open |
-| F22 | Two chat requests at once share the static buffer of `localtime` (`common/chat.cpp:40`). A template that prints the date can get a wrong one. This is an upstream bug | confirmed with TSan | open |
-| F23 | Directory loops that throw when a folder disappears (`server-slot-sched.cpp:915, 931, 5744`) | suspected | open |
-| F24 | A redirect from `https` to plain `http` is followed (`fetch.cpp:159`). Downloads from the model page have a SHA-256 to catch a changed file, `fetch` from the PC does not | suspected | open |
-| F25 | The Fleet API without a key does not check `Host` on GET (`fleet/router.py:141-153`), so a rebinding page can read `/v1/models` and `/props`. POST is refused | suspected | open |
+| F13 | `X-Tool-Runtime: ssh:host` in a request leaves the tools folder (`server-tools.cpp:837-865, 2123-2138`). It started `ssh` on a PC. On the PS5 it should only fail, since a title has no `fork` | confirmed on a PC | fixed, e15621d |
+| F14 | File tools follow a symlink out of the tools folder (`server-tools.cpp:306-343`). `..` and absolute paths are handled correctly. No tool can make a symlink, and a title cannot either | confirmed on a PC | fixed, e15621d |
+| F15 | Chat bodies such as `"content":["hi"]` or `"role":5` throw inside the Home feed hook (`activity.cpp:62, 95, 152`). The request fails before llama-server sees it, and the "in flight" count stays one too high until a restart | confirmed | fixed, 64655b7 |
+| F16 | A stream that begins with a keepalive line (a long prompt) is not seen as a stream (`activity.cpp:259`). Home shows no answer, and the whole buffer is parsed again for every chunk | confirmed | fixed, 64655b7 |
+| F17 | A model search started while another one runs is dropped, and the first answer is thrown away too (`market.cpp:326`). The page stays on "Searching" | confirmed by its test | fixed, 400de51 |
+| F18 | File names with a space, `#` or `?` are not encoded in download URLs (`market.cpp:405, 462, 771`) | confirmed by its test | fixed, 69e884b |
+| F19 | Request files keep only the first word (`main.cpp:298`), so `ps5lm-app.sh load` fails for a path with a space and `search` looks for one word | suspected | fixed, 01b0b1b |
+| F20 | On a full disk the prompt cache deletes every other entry before it finds out that there is still not enough room (`server-slot-sched.cpp:2110-2164, 2860-2889`). On the PS5 `statvfs` always answers 16 GiB, so this check does nothing there | confirmed by its test | fixed, a721ca7 |
+| F21 | The system prompt cache checks its size limit only after writing the whole state (`server-slot-sched.cpp:6103-6118`), and never counts or removes files of other models (5764-5768) | suspected | size check fixed, bccab48; files of other models open |
+| F22 | Two chat requests at once share the static buffer of `localtime` (`common/chat.cpp:40`). A template that prints the date can get a wrong one. This is an upstream bug | confirmed with TSan | fixed, c3cdb74 |
+| F23 | Directory loops that throw when a folder disappears (`server-slot-sched.cpp:915, 931, 5744`) | suspected | fixed, b8e4263 |
+| F24 | A redirect from `https` to plain `http` is followed (`fetch.cpp:159`). Downloads from the model page have a SHA-256 to catch a changed file, `fetch` from the PC does not | suspected | fixed, 77f5219 |
+| F25 | The Fleet API without a key does not check `Host` on GET (`fleet/router.py:141-153`), so a rebinding page can read `/v1/models` and `/props`. POST is refused | confirmed by its test | fixed, 164fd9e |
 
 ### Low
 
@@ -108,8 +108,9 @@ stamps it), change a patch, run it again: `git reset --hard` and `git clean` del
 - `ggml-vulkan.cpp`, `ggml_vk_record_graph_nodes`: patch 0042 dropped upstream's reset of its debug counters and many of its
   comments, which makes every rebase harder.
 - `scripts/build-app.sh:209`: objects of the UI kit are rebuilt only when the `.cpp` is newer. A changed header or flag leaves an old
-  object in the build.
+  object in the build. Fixed, 0117911.
 - `market_test` is flaky: it counts HTTP calls while the download worker may make one. Failed once in four runs under TSan.
+  Fixed, d7faceb.
 - `fetch_worker` and other detached threads have no last `catch`. `read_text` does not check `tellg`.
 - `server-context.cpp:1574`: `GGML_ABORT` when the model cannot be loaded again after sleeping. The app never sleeps.
 - The prompt cache's fingerprint leaves out control vectors and the time of the model file. The app uses no control vectors.
@@ -195,12 +196,14 @@ The patches read 91 names. 18 are in the docs, 73 are not.
 
 ## CI and docs
 
-- There is no sanitizer job. The host tests take under a minute with ASan and UBSan, and also with TSan.
-- The activity, settings and market tests run only in the 45 minute native job, though they need no PS5 toolchain. The FTP writer,
-  report, planner and cache writer tests run in two or three jobs.
+- There was no sanitizer job. `scripts/test-app-host.sh` now runs ten host tests under ASan and UBSan, or under TSan, and CI runs
+  both (8efb096). A patched llama-server under a sanitizer takes 20 minutes to build, so it is not in CI.
+- The activity, settings and market tests ran only in the 45 minute native job, though they need no PS5 toolchain. The new job runs
+  them too. The FTP writer, report, planner and cache writer tests still run in two or three jobs.
 - `docs/PORTING.md` lists two source patches; there are 59. `docs/CI.md` names a different OpenGL SDK archive hash than
   `scripts/test-native-build.sh` checks. The memory of the title is given as 11.4, 11.4375, 12 and 12.1875 GiB in different places.
-  12.1875 GiB is the current value (13.375 on a PS5 Pro).
+  12.1875 GiB is the current value (13.375 on a PS5 Pro). All corrected, and the switches people set are now listed in
+  `docs/BUILDING.md` (eb1d64a).
 
 ## Checks
 

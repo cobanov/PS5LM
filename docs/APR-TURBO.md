@@ -1,7 +1,7 @@
 # PS5 Hardware APR Turbo & Large MoE Streaming
 
 PS5LM supports running large sparse Mixture-of-Experts (MoE) models — well beyond the
-console's 12.19 GiB memory pool (11.4 GiB when this was written) — by streaming cold expert weights on demand directly from
+console's 12.19 GiB memory pool (11.4 GiB when this was written), by streaming cold expert weights on demand directly from
 the PlayStation 5 NVMe SSD through Sony's hardware AMPR/APR DMA engine (`libSceAmpr.prx`).
 
 The stack is split into two opt-in layers:
