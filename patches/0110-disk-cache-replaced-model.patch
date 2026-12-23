@@ -1,0 +1,51 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 3df5bc1..88cb13d 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2244,6 +2244,18 @@ private:
+                 hash_file_identity(params_base.mmproj.path, mmh);
+                 fp.mmproj_hash = mmh.checksum();
+             }
++            if (has_disk_cache) {
++                weights_hash weights;
++                weights.model(params_base.model.path, model_tgt);
++                if (mctx != nullptr && !params_base.mmproj.path.empty()) {
++                    weights.file(params_base.mmproj.path);
++                }
++                for (const auto & cv : params_base.control_vectors) {
++                    weights.file(cv.fname);
++                    weights.mix(&cv.strength, sizeof(cv.strength));
++                }
++                drop_disk_cache_of_other_weights(params_base.cache_disk_dir, weights);
++            }
+             prompt_cache = std::make_unique<server_prompt_cache>(
+                     params_base.cache_ram_mib, n_ctx,
+                     params_base.cache_disk_dir, params_base.cache_disk_mib, &fp);
+@@ -2288,6 +2300,27 @@ private:
+         return true;
+     }
+ 
++    // The fingerprint sees a model file's name, size and first 64 KiB, all of them tokenizer in a
++    // real model: a new version under the same name got the old one's states. A file beside the
++    // entries says which weights made them; entries without one are kept, they are from before it.
++    static void drop_disk_cache_of_other_weights(const std::string & dir, const weights_hash & weights) {
++        if (!weights.ok) {
++            return;
++        }
++        const std::filesystem::path id = std::filesystem::path(dir) / "ps5lm_model.id";
++        std::error_code ec;
++        uint64_t saved = 0;
++        if (std::ifstream(id, std::ios::binary).read(reinterpret_cast<char *>(&saved), sizeof(saved))) {
++            if (saved == weights.h) {
++                return;
++            }
++            SRV_INF("%s", "prompt-cache: the model file is another one than before, dropping its saved entries\n");
++            std::filesystem::remove(std::filesystem::path(dir) / "ps5lm_ckpt_manifest.bin", ec);
++        }
++        std::filesystem::create_directories(dir, ec);
++        std::ofstream(id, std::ios::binary).write(reinterpret_cast<const char *>(&weights.h), sizeof(weights.h));
++    }
++
+     // identity of the model and of the context layout: a prefix state made with another
+     // model, quantization, context size or KV type must never be restored; 0 if a file of
+     // the model cannot be read
