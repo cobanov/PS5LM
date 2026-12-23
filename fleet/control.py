@@ -1433,6 +1433,8 @@ class Fleet:
                 return
             device_status = status.get(replica.spec['devices'][0], {})
             serving = device_status.get('mode') == 'serving' and Path(device_status.get('model') or '').name == replica.expect
+            if serving:
+                replica.api_key = devices.console_keys.get(urllib.parse.urlsplit(url).hostname, '')
             if serving and state != 'ready':
                 self._ready(replica)
             elif state == 'starting' and deadline and time.time() > deadline:
