@@ -21,12 +21,13 @@ whole patch stack applied. Line numbers are from the audited commit.
 | F2 | A damaged `downloads.json` crashes the app at every start | confirmed | fixed, c7eea21 |
 | F3 | An odd Hugging Face search answer crashes the app | confirmed | fixed, c7eea21 |
 | F4 | A finished download is deleted when it cannot be read for the check | confirmed | fixed, 10e922b |
-| F5 | The system prompt cache can restore the state of another model | confirmed | your call |
+| F5 | The system prompt cache can restore the state of another model | confirmed | fixed, 3ec2b4b |
+| F26 | The disk prompt cache restores the state of a model file that was replaced | confirmed | fixed, f9a3805 |
 | F6 | The system prompt cache ignores LoRA adapters | confirmed | fixed, 0712681 |
 | F7 | A steered answer (interventions) stays in the caches and changes later answers | confirmed | fixed, 0712681 |
 | F8 | One failed read of a MoE expert ends the app | suspected | open, needs a console |
-| F9 | With file tools off, any website can use the console | confirmed | your call |
-| F10 | With file tools on, DNS rebinding still gets through on the LAN address | confirmed | your call |
+| F9 | With file tools off, any website can use the console | confirmed | fixed, 31e9438 |
+| F10 | With file tools on, DNS rebinding still gets through on the LAN address | confirmed | fixed, 4da5188 |
 | F11 | Debug reports can leak part of a key or a password in a URL | confirmed | fixed, 8013b9b |
 | F12 | `scripts/apply-patches.sh` deletes hand edits without a word | confirmed | fixed, 32319de |
 
@@ -65,6 +66,12 @@ normal end of a request clears it. Later requests then give changed answers with
 drive with the model is enough. The abort is there because the slot map already counts on the data, so an error cannot
 just be returned: the cache has to be emptied too. See "Left open".
 
+**F26. `tools/server/server-context.cpp:2095`, `hash_file_identity`.** Found while fixing F5. The disk prompt cache knows a model
+by its file's name, size and first 64 KiB, and in a real model those 64 KiB are all tokenizer. A new version of
+a model saved under the old name (an updated quantization has the same size) got the old one's state: 268 cached tokens and a
+different greedy answer. The app uses this cache when the user turns it on. The weights' hash of F5 is now kept in a small file beside
+the entries (`ps5lm_model.id`), so the format and the existing caches stay as they are.
+
 **F9. `common/arg.cpp:957-961`, `tools/server/server-http.cpp:147, 452-459`.** Turning tools on limits CORS to
 localhost. Turning them off puts it back to `*`. A page on `http://evil.example` could then send chat requests, read the
 answers and read `/props`. So the setting that sounds safer opens the console to every website the user visits.
@@ -97,6 +104,7 @@ stamps it), change a patch, run it again: `git reset --hard` and `git clean` del
 | F23 | Directory loops that throw when a folder disappears (`server-slot-sched.cpp:915, 931, 5744`) | suspected | fixed, b8e4263 |
 | F24 | A redirect from `https` to plain `http` is followed (`fetch.cpp:159`). Downloads from the model page have a SHA-256 to catch a changed file, `fetch` from the PC does not | suspected | fixed, 77f5219 |
 | F25 | The Fleet API without a key does not check `Host` on GET (`fleet/router.py:141-153`), so a rebinding page can read `/v1/models` and `/props`. POST is refused | confirmed by its test | fixed, 164fd9e |
+| F27 | `--cors-origins` with two or more websites lets none of them in: the whole list goes into `Access-Control-Allow-Origin` (`server-http.cpp:481`), and a browser takes one name. This is an upstream bug | confirmed | fixed, c89c348 |
 
 ### Low
 
@@ -162,13 +170,15 @@ CPU work around it is small.
 ## Security notes
 
 The app listens on every interface without a key, and the file tools are on. Everyone on the LAN can use the model and the
-scratch folder. That is a choice, and the confinement of the folder holds on the console. The two real gaps are F9 and F10,
-because there the attacker is a web page and not somebody on the LAN.
+scratch folder. That is a choice, and the confinement of the folder holds on the console. The two real gaps were F9 and F10,
+because there the attacker is a web page and not somebody on the LAN. Both are closed. What is left: a page can still make the browser
+send a GET to the console's IP address, but it cannot read the answer, and no GET changes anything.
 
-**An API key that keeps the first run simple (proposal).** Add `api_key` to `settings.json`, empty by default, so nothing changes for
-anyone. A row "API key" in Settings makes a random 24-character key and shows it with the address. The app hands it to the server through
-the `LLAMA_API_KEY` environment variable and not as an argument, so it never gets into the log. Fleet already has a field for a
-replica's key, so it can share such a console.
+**An API key that keeps the first run simple (4fdefa9).** `api_key` in `settings.json` is empty by default, so nothing changes for
+anyone. The row "API key" in Settings makes a random 24-character key and shows it with the address. The app hands it to the server through
+the `LLAMA_API_KEY` environment variable and not as an argument, and keys are taken out of the log. Fleet reads the key from the
+console (fb39c41), and the console scripts send `PS5LM_API_KEY` (cb51f93). The key does not stop somebody who can reach the
+console's FTP server: `settings.json` is there to read.
 
 ## Patch stack
 
@@ -180,7 +190,7 @@ replica's key, so it can share such a console.
 - **A better stack** (a proposal, not done): (1) platform and safety, (2) server hooks and tools, (3) Vulkan kernels, (4) Vulkan
   pre-recording, (5) MoE streaming and APR, (6) prompt disk cache as one patch, (7) system prompt cache as one patch, (8) model support,
   (9) fleet. Squash 6 and 7 first. That gives the biggest gain and touches the fewest other patches.
-- **Could go upstream:** the listener that survives network drops (0005), the `localtime` fix (F22), the RPC cache that writes to a temporary
+- **Could go upstream:** the listener that survives network drops (0005), the `localtime` fix (F22), the website list (F27), the RPC cache that writes to a temporary
   file and checks the hash, and splitting large RPC tensors.
 
 ## Environment switches
@@ -269,13 +279,20 @@ for f in app-args.txt env.txt settings.json; do curl -s "ftp://$PS5_HOST:2121/da
 | 4 | Damaged queue | Upload `[1]` as `downloads.json`, launch | The app starts with an empty queue | A crash: revert the F2 fix |
 | 5 | File tools | Ask for `write_file` on `../../x.txt` and on `notes/x.txt` | Both land in the scratch folder | A refused normal write: revert the F14 fix |
 | 6 | Memory guesses | `scripts/ps5lm-app.sh memory` after loading a model with an image encoder, and one at `-ub 2048` | Free pool larger than planned | Lower a guess only if at least 0.3 GiB stays free |
+| 7 | Another website, tools off | Turn the file tools off, then `curl -si http://$PS5_HOST:8081/v1/models -H 'Origin: http://evil.example' \| grep -i allow-origin` | No line | A line: the F9 fix does not reach the server |
+| 8 | Host names | `curl -s -o /dev/null -w '%{http_code}\n' http://$PS5_HOST:8081/props`, and again with `-H 'Host: evil.example'` | 200, then 403 | A refused IP address: revert the F10 fix |
+| 9 | API key | Settings, Chat, API key, "Make a new key" twice, then restart the app. `/props` without and with `-H "Authorization: Bearer $KEY"`. Open the chat page | Two different keys, the last one still there after the restart, 401 then 200, the page asks for the key, and Home and the dashboard's figures work as before | Equal keys: do not ship the setting |
+| 10 | No key in the log | `curl -s "ftp://$PS5_HOST:2121/data/PS5LM/app.log" \| grep -c "$KEY"` after test 9 | 0 | Anything else: do not ship the setting |
+| 11 | Disk cache over an update | Turn the disk prompt cache on, chat, start the new build over the old one, send the same chat | Cached tokens as before the update | None: the F26 fix drops good caches |
 
 ## Questions
+
+All four were answered on 2026-12-23: do as recommended.
 
 1. **CORS without tools (F9).** Should the server answer other websites when the file tools are off? Recommendation: no, use the same
    localhost rule in both cases, and let people who run a web client elsewhere opt out with `--cors-origins`.
 2. **Host names on the LAN (F10).** Should the server refuse a request whose `Host` is a public domain name? Recommendation: yes. Accept IP
    addresses, `localhost`, names without a dot, and `.local`, `.lan`, `.home.arpa` and `.ts.net` names.
-3. **API key.** Is the proposal above fine? Recommendation: add it, off by default.
+3. **API key.** Should the app have one, as described under "Security notes"? Recommendation: add it, off by default.
 4. **Fingerprint of the system prompt cache (F5).** The fix makes saved entries of the old kind useless; they are built again on the next
    request. Recommendation: do it. The app does not use this cache, so only manual setups notice.

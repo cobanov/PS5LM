@@ -8,6 +8,9 @@ v0.1.x are the upstream payload releases by cobanov.
 ## [Unreleased]
 
 ### Added
+- **An API key, off unless you want one.** **Settings > Chat > API key** makes a random key and shows it there
+  and on the API page. With a key, every request needs it (`Authorization: Bearer`), the chat page asks for it
+  once, and Fleet reads it from the console. Someone who can reach the console's FTP server can read it too.
 - **`PS5LM_BUSY_FPS` in `env.txt`** draws the dashboard fewer times a second while the model answers and
   nobody uses it. Off unless set; what it gives is not measured on a console yet.
 - **USB keyboard, USB mouse, and HDMI-CEC TV remote input** on the native
@@ -170,6 +173,13 @@ v0.1.x are the upstream payload releases by cobanov.
   next one although the worker was fine.
 
 ### Changed
+- **Websites cannot use the console any more.** With the file tools off, any page open in a browser on your
+  network could send chats and read the answers. Now only the console's own chat page can, with the tools on or
+  off. Programs are not affected. For a web client hosted elsewhere, put its address in
+  `LLAMA_ARG_CORS_ORIGINS` (docs/BUILDING.md).
+- **The console answers only to its address or a local name.** A request that calls it by a public domain
+  name is refused, unless an API key is set or the name is in `LLAMA_ARG_CORS_ORIGINS`: that is how a web page could
+  reach the file tools. An IP address, `ps5`, `ps5.local`, `.lan`, `.home.arpa` and `.ts.net` names work as before.
 - **The app without its screen**: `PS5LM_SCREEN=off` in `env.txt` starts the app
   without its screen and dashboard, as `PS5LM_WORKER_SCREEN=off` does for a fleet
   worker. The server answers as before and the TV keeps the system's splash; the
@@ -296,6 +306,12 @@ v0.1.x are the upstream payload releases by cobanov.
   build against one CPU RPC worker, with and without flash attention.
 
 ### Fixed
+- **A model file replaced by a new version no longer answers with the old one's memory.** With the disk
+  prompt cache on, a file saved under the same name with the same size got the chats the old one had
+  computed, and answered wrong. Such entries are now dropped. Caches that are in order are kept.
+- **The system prompt cache (`--sys-cache-dir`) tells models of one shape apart**, such as a model and its
+  fine-tune. Entries saved before are not used any more and can be deleted. The app does not use this cache.
+- **API keys in `env.txt` or `app-args.txt` no longer appear in the app's log.**
 - **Settings and the download queue survive a crash or a power loss.** Both files were emptied before the
   new text was made, so a file name that is not UTF-8 could wipe every setting. They are now written to a
   new file that replaces the old one.

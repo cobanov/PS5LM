@@ -128,6 +128,8 @@ kernel or one cache policy and are listed with a plan for each in [AUDIT.md](AUD
 | `LLAMA_ARG_SYS_CACHE_DIR`, `_MIB`, `_ENTRIES`, `_ANCHORS` | keep the state of system prompts across restarts (`--sys-cache-dir` and the rest). The app does not set it |
 | `LLAMA_SYS_CKPT_MIN` | the shortest system prompt, in tokens, that gets a checkpoint of its own (1024; 0 for none) |
 | `LLAMA_ARG_SLOT_PARK_PATH` | where idle chats are parked (`--slot-park-path`, see FLEET.md) |
+| `LLAMA_ARG_CORS_ORIGINS` | the websites that may use the server from a browser, comma separated (`--cors-origins`), such as `https://chat.example.com`. The app sets `localhost`: only the server's own page. `*` lets every website in. A host name in the list is also accepted as the console's own name |
+| `LLAMA_API_KEY` | API keys, comma separated. They work beside the one in **Settings > Chat > API key**, which is the only one the screen shows |
 | `LLAMA_TOOLS_ROOT` | the one folder the file tools see. The app sets its scratch folder |
 | `GGML_RPC_PARK_DIR`, `_GB`, `_RESERVE_GB` | an RPC worker's own park folder, its size limit (128) and the room it leaves free (16) |
 | `GGML_RPC_NO_GRAPH_FREE` | an RPC client does not tell its workers to free old graphs |

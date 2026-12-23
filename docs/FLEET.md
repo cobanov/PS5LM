@@ -806,9 +806,9 @@ The control server runs a fleet of any size from one JSON document,
   | Replica | Runs as |
   |---|---|
   | `{"devices": ["ps5-a", "pc-gpu"]}` | a layer split over RPC, 1 to 15 devices in layer order (`"via": "rpc"`), planned and checked like `serve` |
-  | `{"devices": ["ps5-b"]}` | one console serving the model with PS5LM itself (`"via": "app"`): the model is copied to `/data/PS5LM/models` over FTP once, and `app-args.txt` sets the pool's context, slots and cache |
+  | `{"devices": ["ps5-b"]}` | one console serving the model with PS5LM itself (`"via": "app"`): the model is copied to `/data/PS5LM/models` over FTP once, and `app-args.txt` sets the pool's context, slots and cache. A key made in the console's Settings is read over FTP; one from its `env.txt` is not, so use a `url` replica there |
   | `{"devices": ["pc-gpu"]}` | one of this computer's GPUs, directly (`"via": "direct"`), checked with `llama-fit-params` first |
-  | `{"url": "http://10.0.0.9:8080"}` | a server run elsewhere (another control server, a plain llama-server), only routed to |
+  | `{"url": "http://10.0.0.9:8080"}` | a server run elsewhere (another control server, a plain llama-server), only routed to. `"api_key"` is the key it asks for |
 
   `"split": [40, 25]` sets a split's block counts by hand. Pools may share
   devices, so the same consoles can be laid out several ways (two-console splits

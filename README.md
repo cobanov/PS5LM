@@ -121,6 +121,9 @@ these payloads loaded:
 4. Load it. Once Home says Ready, open `http://<console>:8081` in a browser, or point your OpenAI or
    Anthropic client at it.
 
+Anyone on your network can use the model. To ask for a key, turn on **Settings > Chat > API key**: it makes one
+and shows it.
+
 To update, copy the new folder over the old one. Settings, models and downloads stay in
 `/data/PS5LM`.
 
