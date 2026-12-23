@@ -46,6 +46,18 @@ std::string url_encode(const std::string & s) {
     return out;
 }
 
+// A field of an object from a file or a server, or `none` when it is missing or
+// of another type: json's value() throws on those.
+std::string field(const nlohmann::json & j, const char * key) {
+    const auto it = j.is_object() ? j.find(key) : j.end();
+    return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
+uint64_t field(const nlohmann::json & j, const char * key, uint64_t none) {
+    const auto it = j.is_object() ? j.find(key) : j.end();
+    return it != j.end() && it->is_number_unsigned() ? it->get<uint64_t>() : none;
+}
+
 // A whole response as a string, or empty with `error` set.
 std::string get_text(const std::string & url, const std::string & range, std::string * error, size_t limit = 64u << 20) {
     std::string body;
@@ -372,8 +384,8 @@ void Market::search(const std::string & query) {
         if (j.is_array()) {
             for (const auto & m : j) {
                 MarketRepo r;
-                r.id = m.value("id", std::string());
-                r.downloads = m.value("downloads", (uint64_t) 0);
+                r.id = field(m, "id");
+                r.downloads = field(m, "downloads", 0);
                 if (!r.id.empty()) {
                     repos.push_back(r);
                 }
@@ -553,7 +565,7 @@ void Market::save_queue() {
                       { "state", state_name(d.state) }, { "note", d.note }, { "resume", d.resume }, { "save_as", d.save_as },
                       { "revision", d.revision } });
     }
-    std::ofstream(data_path("downloads.json")) << j.dump(1) << "\n";
+    write_whole(data_path("downloads.json"), j.dump(1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n");
 }
 
 void Market::load_queue() {
@@ -567,14 +579,14 @@ void Market::load_queue() {
         std::lock_guard<std::mutex> lock(mutex_);
         for (const auto & e : j) {
             Download d;
-            d.repo = e.value("repo", std::string());
-            d.file = e.value("file", std::string());
-            d.sha256 = e.value("sha256", std::string());
-            d.dir = e.value("dir", std::string());
-            d.bytes = e.value("bytes", (uint64_t) 0);
-            d.note = e.value("note", std::string());
-            d.save_as = e.value("save_as", std::string());
-            d.revision = e.value("revision", std::string());
+            d.repo = field(e, "repo");
+            d.file = field(e, "file");
+            d.sha256 = field(e, "sha256");
+            d.dir = field(e, "dir");
+            d.bytes = field(e, "bytes", 0);
+            d.note = field(e, "note");
+            d.save_as = field(e, "save_as");
+            d.revision = field(e, "revision");
             // Queued before Suggested entries were pinned: a file of one of them
             // goes to its revision, so the resumed download gets the pinned file.
             if (d.revision.empty()) {
@@ -586,12 +598,12 @@ void Market::load_queue() {
                     }
                 }
             }
-            const std::string st = e.value("state", std::string());
+            const std::string st = field(e, "state");
             // Running when the app stopped: carry on.
             d.state = st == "paused" ? DownloadState::paused : st == "failed" ? DownloadState::failed
                     : st == "done" ? DownloadState::done : DownloadState::queued;
             // v0.7 queues had no "resume": their partial files were written in order.
-            d.resume = e.value("resume", file_size(part_path(d)));
+            d.resume = field(e, "resume", file_size(part_path(d)));
             d.done = d.state == DownloadState::done ? d.bytes : d.resume;
             if (!d.repo.empty() && !d.file.empty()) {
                 if (d.state == DownloadState::queued) {

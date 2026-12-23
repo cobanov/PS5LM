@@ -10,6 +10,8 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <fstream>
+#include <functional>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -30,6 +32,7 @@ struct Gguf {
 std::atomic<int> g_http_calls{ 0 };
 std::string      g_tree_json;
 std::string      g_head_bytes;
+std::string      g_search_json = R"([{"id":"test/split-moe","downloads":100}])";
 
 }  // namespace
 
@@ -48,7 +51,7 @@ FetchResult https_get(const std::string & url, const std::string & /*range*/,
     FetchResult r;
     std::string body;
     if (url.find("/api/models?filter=gguf") != std::string::npos) {
-        body = R"([{"id":"test/split-moe","downloads":100}])";
+        body = g_search_json;
     } else if (url.find("/tree/main") != std::string::npos) {
         body = g_tree_json;
     } else if (url.find("/resolve/main/") != std::string::npos) {
@@ -237,6 +240,34 @@ int main() {
         assert(vq.downloads[2].file == "Q4_K_M/Split-Q4_K_M-00003-of-00003.gguf");
     }  // ~Market() joins browse/plan/worker threads deterministically (no sleep_for needed).
 
+    const std::string queue = std::string(tmpdir) + "/downloads.json";
+    const auto settle = [](ps5lm::Market & m, const std::function<bool(const ps5lm::MarketView &)> & done) {
+        for (int i = 0; i < 500 && !done(m.snapshot()); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return m.snapshot();
+    };
+    // A queue file with fields of the wrong type: those entries are read as far
+    // as they go, and the app starts.
+    {
+        std::ofstream(queue) << R"([7, null, {"repo":null,"file":3}, {"repo":"a/b","file":"x.gguf","bytes":"9","state":5,)"
+                                R"("note":null,"resume":-1,"state":"paused"}])";
+        ps5lm::Market mkt;
+        mkt.start(11.38, s, tmpdir);
+        mkt.load_queue();
+        const auto v = mkt.snapshot();
+        assert(v.downloads.size() == 1 && v.downloads[0].repo == "a/b" && v.downloads[0].bytes == 0);
+    }
+    // Search results with fields of the wrong type.
+    {
+        ps5lm::Market mkt;
+        mkt.start(11.38, s, tmpdir);
+        g_search_json = R"([3, {"id":null}, {"id":"a/b","downloads":null}])";
+        mkt.search("first");
+        const auto v = settle(mkt, [](const ps5lm::MarketView & x) { return !x.busy && !x.repos.empty(); });
+        assert(v.repos.size() == 1 && v.repos[0].id == "a/b");
+        assert(v.status.empty() && !v.busy);
+    }
     // Clean up any temp files created by Market::save_queue / worker fetch.
     unlink((std::string(tmpdir) + "/downloads.json").c_str());
     unlink((std::string(tmpdir) + "/Split-Q4_K_M-00001-of-00003.gguf.part").c_str());
