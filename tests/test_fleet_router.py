@@ -192,7 +192,8 @@ class RouterTests(unittest.TestCase):
                                        ('POST', '/v1/chat/completions', dict(model='alpha'))):
                 response, _ = self.request(method, path, body, {'Host': host})
                 self.assertEqual(response.status, 403, (host, path))
-        for host in (f'localhost:{port}', '127.0.0.1', f'[::1]:{port}', '192.168.1.24:8080'):
+        for host in (f'localhost:{port}', '127.0.0.1', f'[::1]:{port}', '192.168.1.24:8080',
+                     f'host.docker.internal:{port}', 'nas:8080', 'nas.lan'):
             self.assertEqual(self.request('GET', '/v1/models', None, {'Host': host})[0].status, 200, host)
         self.fleet.set_settings(dict(api_key='secret'))
         response, _ = self.request('GET', '/v1/models', None, {'Host': 'llm.example', 'Authorization': 'Bearer secret'})

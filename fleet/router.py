@@ -61,12 +61,16 @@ class _Unreachable(Exception):
     pass
 
 
+_LOCAL_SUFFIXES = ('.localhost', '.local', '.lan', '.internal', '.home.arpa')
+
+
 def _local_name(host):
-    """Whether a Host header is empty, a loopback name or an IP address: no other
-    site's page can be served under those."""
+    """Whether a Host header is empty, an IP address, or a name that nobody can point
+    at this machine from the public DNS (host.docker.internal is how a container
+    reaches it): no other site's page can be served under those."""
     try:
-        name = urllib.parse.urlsplit('//' + host).hostname
-        if not name or name in _LOOPBACK:
+        name = (urllib.parse.urlsplit('//' + host).hostname or '').rstrip('.')
+        if '.' not in name and ':' not in name or name.endswith(_LOCAL_SUFFIXES):
             return True
         ipaddress.ip_address(name)
         return True
@@ -118,8 +122,8 @@ def handler_for(fleet):
             # Nor a page whose own name was pointed at this machine (DNS rebinding): to the
             # browser that is the same site, so a GET carries no origin, only the name.
             if not _local_name(self.headers.get('Host', '')):
-                self._error(403, 'This API has no key, so it answers to this machine\'s address only; '
-                                 'set an API key to use it under another name', 'permission_error')
+                self._error(403, 'This API has no key, so it answers to a local name or address only; '
+                                 'set an API key to use it under this one', 'permission_error')
                 self.close_connection = True
                 return False
             origin = self.headers.get('Origin')

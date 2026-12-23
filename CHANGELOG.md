@@ -318,8 +318,9 @@ v0.1.x are the upstream payload releases by cobanov.
 - **LoRA adapters and steered answers stay out of the shared prompt caches.** With `--sys-cache-dir`, a
   prefix computed with an adapter could answer later requests without it (`patches/0009`, `patches/0107`).
   The app itself does not use that cache.
-- **The Fleet API without a key refuses requests under another host name**, so a web page cannot read it
-  through DNS rebinding.
+- **The Fleet API without a key refuses requests under a public host name**, so a web page cannot read it
+  through DNS rebinding. IP addresses, names without a dot, and names such as `host.docker.internal`
+  and `nas.lan` work as before.
 - **`scripts/apply-patches.sh` stops instead of deleting hand edits** in the submodule.
 - **The vision encoder's buffers are sized once**: with `--image-max-tokens N`, llama.cpp warmed a
   Qwen-VL encoder with the largest square under N (35×35 = 1,225 tokens for 1,280), but photos get up
