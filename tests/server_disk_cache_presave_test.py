@@ -73,9 +73,10 @@ def complete(port: int, prompt: str, n_predict: int = 8) -> dict:
 
 
 def list_files(d: Path) -> list[str]:
+    """The files that hold chats. ps5lm_model.id, which names the weights, is written at each new model."""
     if not d.exists():
         return []
-    return sorted(p.name for p in d.iterdir() if p.is_file())
+    return sorted(p.name for p in d.glob("ps5lm_ckpt_*") if p.is_file())
 
 
 def wait_log_contains(log_path: Path, needle: str, timeout: float = 10.0, min_count: int = 1) -> str:
