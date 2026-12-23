@@ -217,14 +217,6 @@ int main() {
         assert(mkt.snapshot().downloads.empty());
         assert(mkt.snapshot().note.find("split parts") != std::string::npos);
 
-        // With 12 GiB free, all 3 shards enqueue atomically and ~Market() cleanly stops + joins worker without sleep.
-        assert(mkt.enqueue(all_jobs, 12.0));
-        const auto vq = mkt.snapshot();
-        assert(vq.downloads.size() == 3);
-        assert(vq.downloads[0].file == "Q4_K_M/Split-Q4_K_M-00001-of-00003.gguf");
-        assert(vq.downloads[1].file == "Q4_K_M/Split-Q4_K_M-00002-of-00003.gguf");
-        assert(vq.downloads[2].file == "Q4_K_M/Split-Q4_K_M-00003-of-00003.gguf");
-
         const int calls_before_replan = g_http_calls.load();
         ps5lm::Settings s2 = s;
         s2.ctx_cap = 16384;
@@ -235,6 +227,14 @@ int main() {
         assert(v2.repos[0].files[0].fits == 1);
         assert(v2.repos[0].files[0].plan.find("16k context") != std::string::npos);
         assert(v2.repos[0].files[0].plan.find("f16 cache") != std::string::npos);
+
+        // With 12 GiB free, all 3 shards enqueue atomically and ~Market() cleanly stops + joins worker without sleep.
+        assert(mkt.enqueue(all_jobs, 12.0));
+        const auto vq = mkt.snapshot();
+        assert(vq.downloads.size() == 3);
+        assert(vq.downloads[0].file == "Q4_K_M/Split-Q4_K_M-00001-of-00003.gguf");
+        assert(vq.downloads[1].file == "Q4_K_M/Split-Q4_K_M-00002-of-00003.gguf");
+        assert(vq.downloads[2].file == "Q4_K_M/Split-Q4_K_M-00003-of-00003.gguf");
     }  // ~Market() joins browse/plan/worker threads deterministically (no sleep_for needed).
 
     // Clean up any temp files created by Market::save_queue / worker fetch.
