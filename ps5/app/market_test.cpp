@@ -37,6 +37,7 @@ std::string      g_search_json = R"([{"id":"test/split-moe","downloads":100}])";
 std::string      g_last_url;       // of a file, read once the threads are done
 std::string      g_payload;        // what a "payload" file holds
 std::function<void()> g_on_payload;  // run once its bytes were handed over
+std::atomic<bool> g_hold_search{ false };
 
 }  // namespace
 
@@ -55,6 +56,9 @@ FetchResult https_get(const std::string & url, const std::string & /*range*/,
     FetchResult r;
     std::string body;
     if (url.find("/api/models?filter=gguf") != std::string::npos) {
+        while (g_hold_search) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
         body = g_search_json;
     } else if (url.find("/tree/main") != std::string::npos) {
         body = g_tree_json;
@@ -271,14 +275,18 @@ int main() {
         const auto v = mkt.snapshot();
         assert(v.downloads.size() == 1 && v.downloads[0].repo == "a/b" && v.downloads[0].bytes == 0);
     }
-    // Search results with fields of the wrong type.
+    // Search results with fields of the wrong type; and a second search while
+    // the first still runs is not lost.
     {
         ps5lm::Market mkt;
         mkt.start(11.38, s, tmpdir);
         g_search_json = R"([3, {"id":null}, {"id":"a/b","downloads":null}])";
+        g_hold_search = true;
         mkt.search("first");
+        mkt.search("second");
+        g_hold_search = false;
         const auto v = settle(mkt, [](const ps5lm::MarketView & x) { return !x.busy && !x.repos.empty(); });
-        assert(v.repos.size() == 1 && v.repos[0].id == "a/b");
+        assert(v.query == "second" && v.repos.size() == 1 && v.repos[0].id == "a/b");
         assert(v.status.empty() && !v.busy);
     }
     // A file that cannot be read back for its check is kept, not called wrong and

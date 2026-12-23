@@ -350,20 +350,28 @@ MarketView Market::snapshot() {
 }
 
 void Market::run(std::atomic<bool> & flag, std::function<void()> job) {
-    if (shutting_down_ || flag.exchange(true)) {
-        return;  // one at a time; the screen shows it is busy
-    }
     std::lock_guard<std::mutex> tlock(thread_mu_);
     if (shutting_down_) {
-        flag = false;
         return;
     }
+    if (flag) {
+        next_browse_ = std::move(job);  // one at a time: the newest asked for runs next
+        return;
+    }
+    flag = true;
     if (browse_thread_.joinable()) {
         browse_thread_.join();
     }
-    browse_thread_ = std::thread([&flag, job = std::move(job)] {
-        job();
-        flag = false;
+    browse_thread_ = std::thread([this, &flag, job = std::move(job)]() mutable {
+        while (job) {
+            job();
+            std::lock_guard<std::mutex> lock(thread_mu_);
+            job = shutting_down_ ? nullptr : std::move(next_browse_);
+            next_browse_ = nullptr;
+            if (!job) {
+                flag = false;
+            }
+        }
     });
 }
 
@@ -431,9 +439,10 @@ void Market::open_repo(int index) {
         const std::string body = get_text(std::string(kHub) + "/api/models/" + url_path(id) + "/tree/main", "", &error);
         std::vector<MarketFile> files = parse_tree(body);
         std::lock_guard<std::mutex> lock(mutex_);
-        if (view_.open == index && index < (int) view_.repos.size()) {
-            view_.repos[(size_t) index].files = files;
+        if (view_.open != index || index >= (int) view_.repos.size() || view_.repos[(size_t) index].id != id) {
+            return;  // another list or repository by now
         }
+        view_.repos[(size_t) index].files = files;
         view_.status = !error.empty() ? error : files.empty() ? "No GGUF files in this repository" : "";
     });
 }
