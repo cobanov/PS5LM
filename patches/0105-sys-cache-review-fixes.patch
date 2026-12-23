@@ -1,8 +1,8 @@
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index c612441..b908057 100644
+index d98a38e..04584d6 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -4775,59 +4775,6 @@ private:
+@@ -5091,59 +5091,6 @@ private:
                                  n_past = 0;
                              }
  
@@ -62,7 +62,7 @@ index c612441..b908057 100644
                              llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
  
                              // number of cached tokens shared with the new prompt, before any checkpoint is restored
-@@ -4929,6 +4876,67 @@ private:
+@@ -5263,6 +5210,67 @@ private:
                                      }
                                  }
                              }
@@ -130,7 +130,7 @@ index c612441..b908057 100644
                          }
  
                          // [TAG_PROMPT_LOGITS]
-@@ -4950,8 +4958,10 @@ private:
+@@ -5284,8 +5292,10 @@ private:
                          // differs only later (another cwd, another project memory path) then
                          // restores everything before the divergence instead of re-prefilling it.
                          slot.anchor_pos = -1;
@@ -144,10 +144,10 @@ index c612441..b908057 100644
                              constexpr size_t kAnchorMinGain = 1024; // must beat the current restore by this much
                              constexpr size_t kAnchorSnap    = 256;  // snap back to a line start within this window
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index 606404b..f11ae0e 100644
+index efc33e3..48160bf 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
-@@ -1723,8 +1723,8 @@ void server_sys_cache::scan() {
+@@ -5775,8 +5775,8 @@ void server_sys_cache::scan() {
              continue;
          }
          if (hdr.fp != fp) {
@@ -158,7 +158,24 @@ index 606404b..f11ae0e 100644
              continue;
          }
          if (hdr.n_tokens == 0 || hdr.n_tokens > (1u << 20)) {
-@@ -2124,7 +2124,13 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
+@@ -6058,6 +6058,16 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
+ 
+     const auto t_start = std::chrono::steady_clock::now();
+ 
++    if (limit_bytes > 0) {
++        // before writing: a state over the whole limit would only fill the drive for a moment
++        const size_t need = llama_state_seq_get_size(ctx_tgt, id_slot) + (ctx_dft ? llama_state_seq_get_size(ctx_dft, id_slot) : 0);
++        if (need > limit_bytes) {
++            SRV_WRN("system cache: state is %.1f MiB, larger than the whole limit %.1f MiB; not written\n",
++                    need / (1024.0 * 1024.0), limit_bytes / (1024.0 * 1024.0));
++            return fail(false);
++        }
++    }
++
+     size_t   size_tgt = 0;
+     uint64_t hash_tgt = 0;
+     {
+@@ -6176,7 +6186,13 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
  bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
      llama_token dummy_tok = 0;
  
