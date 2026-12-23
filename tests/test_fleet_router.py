@@ -182,6 +182,22 @@ class RouterTests(unittest.TestCase):
         response, data = self.request('POST', '/v1/chat/completions', dict(model='alpha'), {'Origin': own})
         self.assertEqual((response.status, json.loads(data)['backend']), (200, 'a1'))
 
+    def test_without_a_key_no_page_can_use_the_api_under_another_name(self):
+        # DNS rebinding: evil.example now resolves to this machine, so its page is on
+        # the same site to the browser and its GET carries no Origin.
+        self.ready('alpha/0')
+        port = self.api.server_address[1]
+        for host in (f'evil.example:{port}', 'evil.example', 'localhost.evil.example'):
+            for method, path, body in (('GET', '/v1/models', None), ('GET', '/props', None),
+                                       ('POST', '/v1/chat/completions', dict(model='alpha'))):
+                response, _ = self.request(method, path, body, {'Host': host})
+                self.assertEqual(response.status, 403, (host, path))
+        for host in (f'localhost:{port}', '127.0.0.1', f'[::1]:{port}', '192.168.1.24:8080'):
+            self.assertEqual(self.request('GET', '/v1/models', None, {'Host': host})[0].status, 200, host)
+        self.fleet.set_settings(dict(api_key='secret'))
+        response, _ = self.request('GET', '/v1/models', None, {'Host': 'llm.example', 'Authorization': 'Bearer secret'})
+        self.assertEqual(response.status, 200)
+
     def test_with_a_key_pages_on_other_sites_use_the_api_with_it(self):
         self.ready('alpha/0')
         self.fleet.set_settings(dict(api_key='fleet-key'))
