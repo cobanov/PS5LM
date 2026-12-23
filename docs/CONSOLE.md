@@ -113,7 +113,7 @@ PS5LM's app (`ps5/app`, PPSA99575) is a title, not a payload: it gets the consol
 
 | What | Value |
 |---|---|
-| Direct memory for the title | 11.4375 GiB up to v0.9.1, 12 GiB expected after; RADV reports it all as one device heap with `radv_enable_unified_heap_on_apu` (2/3 of it without) |
+| Direct memory for the title | 12.1875 GiB, 13.375 GiB on a PS5 Pro (11.4375 GiB up to v0.9.1); RADV reports it all as one device heap with `radv_enable_unified_heap_on_apu` (2/3 of it without) |
 | Device | PlayStation 5 GPU (RADV NAVI21), Vulkan 1.4 |
 | Qwen3.8-27B UD-IQ2_XXS, `-ngl 999 -lm none -c 4096 -ub 64` | loads in 82 s |
 | Prompt | 35 to 50 tok/s |

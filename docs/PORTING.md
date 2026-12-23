@@ -6,7 +6,7 @@ What it took to build llama.cpp for the PS5, and why. Upstream is pinned at `d2b
 
 The SDK compiles with clang's own PS5 target, `x86_64-sie-ps5`, which defines `__PROSPERO__`, `__SCE__` and `__FreeBSD__ 9`. Its CMake toolchain (`prospero-cmake`) presents the console as FreeBSD on x86_64. Programs link dynamically against stubs of Sony's libraries (`libSceLibcInternal`, `libkernel_web`, `libSceNet`, ...) and run as payloads under elfldr.
 
-ggml and libllama build for it as they are. Two source patches so far, for the console's CPUs rather than for building (below).
+ggml and libllama build for it as they are. The patches in `patches/` are for the console's CPUs, GPU and memory and for the app's features, not for building; the first two are described below.
 
 ## Build fixes (all in `scripts/build-llama.sh`)
 
@@ -22,7 +22,9 @@ After `main` returns, the SDK's start code (`crt/crt.c`) unloads the Sony module
 
 ProsperoAI's libc replacements (`pthread_once`, `strtof`, `fseek`, an mmap allocator for large blocks) are not copied: ProsperoAI is a native app on a clean-room `libc.prx` whose stubs they patch over, while a payload binds to Sony's own libc, and a second allocator would bring exactly the mixed frees the heap check catches.
 
-## Source patches (`patches/`, applied by `scripts/build-llama.sh`)
+## Source patches (`patches/` and `patches/fleet/`, applied by `scripts/build-llama.sh` and `scripts/build-app.sh`)
+
+There are 60 by now, applied in name order. The first two set how every build here uses the CPU:
 
 1. **`0001-ps5-safe-cpu-defaults.patch`.** A payload may only use 5 of the 16 logical CPUs, and system services share them. llama.cpp's defaults (one thread per physical core, busy-waiting at `--poll 50`) took all five and the console shut down. On `__PROSPERO__` the default thread count becomes the CPUs in the affinity mask (`scePthreadGetaffinity`) minus two, and polling defaults to 0. `-t` and `--poll` still override.
 2. **`0002-ps5-thread-affinity-and-priority.patch`.** The SDK's compiler defines `__FreeBSD__` but not `__linux__`, so ggml's thread pinning and priority fell into its "unsupported platforms" branch and `-C`, `--cpu-strict` and `--prio` did nothing. On `__PROSPERO__` they go through `scePthreadSetaffinity` and `scePthreadSetprio`. Priority is only lowered (`--prio -1` gives 720; the default is 700, and 256 runs first), the way PS5SX2 and PS5CEMU-HAR only raise threads that mostly sleep. The calling thread is never pinned: threads it starts later inherit its mask, which left a PS5SX2 helper thread stuck on one CPU (PS5SX2 commit f9abb4a). `set_process_priority` refuses to raise anything, since what `setpriority` does to a payload is unknown.

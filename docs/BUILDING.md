@@ -114,3 +114,26 @@ PS5_HOST=<console IP> scripts/ps5lm-app.sh screenshot out.bmp
 | `patches/` | PS5 changes to llama.cpp, kept small; `patches/mesa` the driver's, `patches/ftpsrv` ftpsrv's |
 | `ps5/compat`, `probes/` | the payload build's libc additions and memory probes ([PAYLOAD.md](PAYLOAD.md)) |
 | `scripts/` | build, release, artwork, deploy and console tools |
+
+## Switches in `env.txt`
+
+The patches read about 90 `LLAMA_` and `GGML_` names. The ones meant to be set are these; the rest tune one
+kernel or one cache policy and are listed with a plan for each in [AUDIT.md](AUDIT.md). An argument in
+`app-args.txt` wins over its `LLAMA_ARG_` name.
+
+| Name | What |
+|---|---|
+| `LLAMA_ARG_CACHE_DISK`, `_MIB`, `_PRESAVE_MS` | the prompt cache on the drive: its folder, its size, and how long a chat is idle before it is saved (`--cache-disk`, `--cache-disk-mib`, `--cache-disk-presave-ms`) |
+| `LLAMA_ARG_MOE_STREAM` | read the experts that are not in the GPU cache from the model file (`--moe-stream`, needs `--moe-cache-mib`) |
+| `LLAMA_ARG_SYS_CACHE_DIR`, `_MIB`, `_ENTRIES`, `_ANCHORS` | keep the state of system prompts across restarts (`--sys-cache-dir` and the rest). The app does not set it |
+| `LLAMA_SYS_CKPT_MIN` | the shortest system prompt, in tokens, that gets a checkpoint of its own (1024; 0 for none) |
+| `LLAMA_ARG_SLOT_PARK_PATH` | where idle chats are parked (`--slot-park-path`, see FLEET.md) |
+| `LLAMA_TOOLS_ROOT` | the one folder the file tools see. The app sets its scratch folder |
+| `GGML_RPC_PARK_DIR`, `_GB`, `_RESERVE_GB` | an RPC worker's own park folder, its size limit (128) and the room it leaves free (16) |
+| `GGML_RPC_NO_GRAPH_FREE` | an RPC client does not tell its workers to free old graphs |
+
+For finding a problem: `GGML_VK_CPU_PROF=1` (CPU time per step of the Vulkan backend; `GGML_VK_CPU_PROF_EVERY` sets how often it prints),
+`GGML_VK_PRERECORD_MAX_FLOPS=0` (no pre-recorded command buffers), `GGML_VK_UMA_HOST_READ=0` (no direct reads of
+GPU memory), `GGML_VK_FENCE_SPIN_ITERS`, `LLAMA_MOE_CACHE_TRACE=<file>`, `LLAMA_DISK_NT_COPY`, `LLAMA_APR_PIPELINE`,
+`LLAMA_APR_PREFETCH_K` and `LLAMA_APR_SHADOW_K` (APR-TURBO.md). `LLAMA_PARK_DIE_AT`, `GGML_RPC_PARK_DIE_AT` and
+`LLAMA_REPLY_AS_GENERATED_TEST_REJECT` are for tests only.
