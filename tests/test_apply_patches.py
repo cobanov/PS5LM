@@ -43,6 +43,12 @@ class ApplyPatchesTest(unittest.TestCase):
     def text(self):
         return (self.tree / 'a.txt').read_text()
 
+    def test_an_empty_stamp_counts_as_none(self):
+        self.assertEqual(self.apply().returncode, 0)
+        (self.tree / '.git/ps5lm-patches').write_text('')
+        self.assertEqual(self.apply().returncode, 0)
+        self.assertIn('two\n', self.text())
+
     def test_applies_and_follows_a_changed_patch(self):
         self.assertEqual(self.apply().returncode, 0)
         self.assertIn('one\n', self.text())

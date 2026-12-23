@@ -43,7 +43,7 @@ desired_trimmed=${desired%$'\n'}
 known=""
 edited=""
 stamped=""
-[ ! -f "$stamp" ] || read -r stamped edited < "$stamp"
+[ ! -f "$stamp" ] || read -r stamped edited < "$stamp" || true  # an empty stamp is no stamp
 if [ -n "$stamped" ] && [ "$stamped" = "$(state)" ]; then
     known=$(tail -n +2 "$stamp")
     if [ "$known" = "$desired_trimmed" ]; then
