@@ -31,7 +31,7 @@ def lan_address():
 
 
 def ask(address, port, host, headers=None, method="POST", path="/tokenize"):
-    """The status of a request with this Host header."""
+    """The status of a request with this Host header, and the website that may read the answer."""
     connection = http.client.HTTPConnection(address, port, timeout=30)
     connection.putrequest(method, path, skip_host=True)
     body = json.dumps({"content": "hello"}).encode() if method == "POST" else b""
@@ -41,7 +41,7 @@ def ask(address, port, host, headers=None, method="POST", path="/tokenize"):
     response = connection.getresponse()
     response.read()
     connection.close()
-    return response.status
+    return response.status, response.getheader("Access-Control-Allow-Origin")
 
 
 def run(build, output):
@@ -66,9 +66,12 @@ def run(build, output):
         with ExitStack() as stack:
             wait_ready(spawn(stack, command, output / f"{name}.log", dict(env, **extra)), port, http=True)
             for what, host, headers, want in checks:
-                got = ask(lan, port, host, headers)
+                got, reader = ask(lan, port, host, headers)
                 if got != want:
                     failed.append(f"{name}, {what}: {got}, want {want}")
+                origin = (headers or {}).get("Origin", "").replace("PORT", str(port))
+                if got == 200 and origin and not origin.endswith("//" + host.replace("PORT", str(port))) and reader not in (origin, "*"):
+                    failed.append(f"{name}, {what}: only {reader} may read the answer, not {origin}")
 
     app = {"LLAMA_ARG_CORS_ORIGINS": "localhost"}
     evil = {"Origin": "http://evil.example:PORT"}
@@ -93,8 +96,10 @@ def run(build, output):
         ("a proxy's public name, the key", "ai.example.com", {"Authorization": f"Bearer {KEY}"}, 200),
         ("another website, the key", f"{lan}:PORT", {**evil, "Authorization": f"Bearer {KEY}"}, 403),
     ])
-    serve("listed", {"LLAMA_ARG_CORS_ORIGINS": "https://ai.example.com"}, [
-        ("a listed website", "ai.example.com", {"Origin": "https://ai.example.com"}, 200),
+    serve("listed", {"LLAMA_ARG_CORS_ORIGINS": "https://ai.example.com, https://chat.example.com"}, [
+        ("a listed name", "ai.example.com", {"Origin": "https://ai.example.com"}, 200),
+        ("a listed website", f"{lan}:PORT", {"Origin": "https://ai.example.com"}, 200),
+        ("another listed website", f"{lan}:PORT", {"Origin": "https://chat.example.com"}, 200),
         ("one that is not", "evil.example:PORT", evil, 403),
     ])
     serve("open", {"LLAMA_ARG_CORS_ORIGINS": "*"}, [("any website, asked for", "evil.example:PORT", evil, 200)])
