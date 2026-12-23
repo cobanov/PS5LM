@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <unistd.h>
 
 namespace ps5lm {
 
@@ -106,14 +107,14 @@ bool save_settings(const char * path, const Settings & s) {
 
 bool write_whole(const std::string & path, const std::string & text) {
     const std::string part = path + ".tmp";
-    {
-        std::ofstream out(part, std::ios::binary);
-        out << text;
-        out.close();
-        if (!out) {
-            std::remove(part.c_str());
-            return false;
-        }
+    std::FILE * f = std::fopen(part.c_str(), "wb");
+    bool ok = f && std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    // On the drive before the rename, or a power loss could leave the new name empty.
+    ok = f && std::fflush(f) == 0 && fsync(fileno(f)) == 0 && ok;
+    ok = f && std::fclose(f) == 0 && ok;
+    if (!ok) {
+        std::remove(part.c_str());
+        return false;
     }
     if (std::rename(part.c_str(), path.c_str()) == 0) {
         return true;
