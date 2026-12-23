@@ -931,6 +931,9 @@ int main(int, char **) {
     setenv("radv_enable_unified_heap_on_apu", "true", 1);
     setenv("HOME", data_root().c_str(), 0);
     setenv("LLAMA_CACHE", data_path("cache").c_str(), 0);
+    // Only the server's own chat page may use it from a browser. llama-server does that
+    // by itself with file tools on; without them any website the user visits could.
+    setenv("LLAMA_ARG_CORS_ORIGINS", "localhost", 0);
     // Driver and backend switches to measure with, one NAME=value a line in
     // env.txt, set before the GPU opens; only the driver's, ggml's, llama's and
     // the app's own (PS5LM_SCREEN and PS5LM_WORKER_SCREEN, below).
