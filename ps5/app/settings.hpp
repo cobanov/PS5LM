@@ -31,4 +31,8 @@ struct Settings {
 Settings load_settings(const char * path);
 bool     save_settings(const char * path, const Settings & s);
 
+// Writes a small file as a whole: a new file beside it first, then a rename, so
+// a crash or a full drive leaves the old one and never half of the new one.
+bool write_whole(const std::string & path, const std::string & text);
+
 }  // namespace ps5lm

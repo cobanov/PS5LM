@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <fstream>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int main() {
@@ -142,6 +143,24 @@ int main() {
     assert(clamped_hi.disk_cache_mib == 16384);
     assert(clamped_hi.kv_type == "q4_0");
     assert(clamped_hi.disk_cache == "on");
+
+    // A model file name that is not UTF-8 is saved with replacement characters; the
+    // other settings stay. It threw after emptying the file.
+    ps5lm::Settings odd = custom;
+    odd.default_model   = "/mnt/usb0/mod\xE8le.gguf";
+    assert(ps5lm::save_settings(path.c_str(), odd));
+    const ps5lm::Settings back = ps5lm::load_settings(path.c_str());
+    assert(back.ctx_cap == custom.ctx_cap && back.kv_type == custom.kv_type && !back.sounds);
+    assert(back.default_model.find("/mnt/usb0/mod") == 0);
+
+    // A save that cannot be written keeps the settings there were: the new file's
+    // place is taken by a folder.
+    const std::string part = path + ".tmp";
+    assert(access(part.c_str(), F_OK) != 0);
+    assert(mkdir(part.c_str(), 0755) == 0);
+    assert(!ps5lm::save_settings(path.c_str(), defaults));
+    assert(ps5lm::load_settings(path.c_str()).ctx_cap == custom.ctx_cap);
+    rmdir(part.c_str());
 
     unlink(path.c_str());
     rmdir(dir);

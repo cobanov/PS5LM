@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdio>
 #include <fstream>
 #include <limits>
 
@@ -99,8 +100,29 @@ bool save_settings(const char * path, const Settings & s) {
         { "scratch_limit_gib", s.scratch_limit_gib }, { "download_dir", s.download_dir },
         { "report_kernel_log", s.report_kernel_log }, { "report_explained", s.report_explained },
     };
-    std::ofstream out(path);
-    out << j.dump(2) << "\n";
+    // A file name that is not UTF-8 gets replacement characters: dump() would throw.
+    return write_whole(path, j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n");
+}
+
+bool write_whole(const std::string & path, const std::string & text) {
+    const std::string part = path + ".tmp";
+    {
+        std::ofstream out(part, std::ios::binary);
+        out << text;
+        out.close();
+        if (!out) {
+            std::remove(part.c_str());
+            return false;
+        }
+    }
+    if (std::rename(part.c_str(), path.c_str()) == 0) {
+        return true;
+    }
+    // A drive that does not rename over a file: written in place, as before.
+    std::remove(part.c_str());
+    std::ofstream out(path, std::ios::binary);
+    out << text;
+    out.close();
     return (bool) out;
 }
 
