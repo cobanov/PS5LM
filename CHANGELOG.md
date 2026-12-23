@@ -8,6 +8,8 @@ v0.1.x are the upstream payload releases by cobanov.
 ## [Unreleased]
 
 ### Added
+- **`PS5LM_BUSY_FPS` in `env.txt`** draws the dashboard fewer times a second while the model answers and
+  nobody uses it. Off unless set; what it gives is not measured on a console yet.
 - **USB keyboard, USB mouse, and HDMI-CEC TV remote input** on the native
   dashboard: type prompts directly with a keyboard, navigate and click pages,
   rows, hints, and dialogs with a mouse (with an auto-hiding cursor), or use a
@@ -294,6 +296,31 @@ v0.1.x are the upstream payload releases by cobanov.
   build against one CPU RPC worker, with and without flash attention.
 
 ### Fixed
+- **Settings and the download queue survive a crash or a power loss.** Both files were emptied before the
+  new text was made, so a file name that is not UTF-8 could wipe every setting. They are now written to a
+  new file that replaces the old one.
+- **A damaged download queue no longer crashes PS5LM at every start**, and an odd answer from Hugging
+  Face no longer crashes a search. What cannot be read is skipped.
+- **A finished download is kept when it cannot be read for its check.** It was deleted.
+- **Files with a space, `#` or `?` in their name download**, and a second model search typed while the
+  first one runs is no longer lost.
+- **Request files take a whole line**, so `ps5lm-app.sh load` works for a path with a space and `search`
+  for more than one word.
+- **Chats with unusual message shapes no longer fail in the Home feed**, and Home shows an answer whose
+  stream begins with keep-alive lines (a long prompt).
+- **The file tools stay in their folder.** A request header could send a tool call to another machine or a
+  container, and a link inside the folder was followed out of it (`patches/0003`).
+- **Debug reports hide a whole key.** One with a comma or a quote in it was hidden only in part, and a
+  password inside a URL was not hidden at all.
+- **Downloads never go from `https` to plain `http`** when a server redirects.
+- **A full drive no longer empties the prompt cache**: when even removing every entry would not make enough
+  room, the entries stay (`patches/0045`).
+- **LoRA adapters and steered answers stay out of the shared prompt caches.** With `--sys-cache-dir`, a
+  prefix computed with an adapter could answer later requests without it (`patches/0009`, `patches/0107`).
+  The app itself does not use that cache.
+- **The Fleet API without a key refuses requests under another host name**, so a web page cannot read it
+  through DNS rebinding.
+- **`scripts/apply-patches.sh` stops instead of deleting hand edits** in the submodule.
 - **The vision encoder's buffers are sized once**: with `--image-max-tokens N`, llama.cpp warmed a
   Qwen-VL encoder with the largest square under N (35×35 = 1,225 tokens for 1,280), but photos get up
   to N (a 1280×1261 photo gets 1,260). Each photo bigger than any before rebuilt the encoder's GPU
