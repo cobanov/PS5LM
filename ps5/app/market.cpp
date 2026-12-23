@@ -46,6 +46,20 @@ std::string url_encode(const std::string & s) {
     return out;
 }
 
+// A file's path in a repository: its folders stay, "#", "?" and spaces do not.
+std::string url_path(const std::string & s) {
+    std::string out;
+    for (size_t at = 0; at <= s.size();) {
+        const size_t slash = std::min(s.find('/', at), s.size());
+        out += url_encode(s.substr(at, slash - at));
+        if (slash < s.size()) {
+            out += '/';
+        }
+        at = slash + 1;
+    }
+    return out;
+}
+
 // A field of an object from a file or a server, or `none` when it is missing or
 // of another type: json's value() throws on those.
 std::string field(const nlohmann::json & j, const char * key) {
@@ -414,7 +428,7 @@ void Market::open_repo(int index) {
     }
     run(browsing_, [this, index, id] {
         std::string error;
-        const std::string body = get_text(std::string(kHub) + "/api/models/" + id + "/tree/main", "", &error);
+        const std::string body = get_text(std::string(kHub) + "/api/models/" + url_path(id) + "/tree/main", "", &error);
         std::vector<MarketFile> files = parse_tree(body);
         std::lock_guard<std::mutex> lock(mutex_);
         if (view_.open == index && index < (int) view_.repos.size()) {
@@ -471,7 +485,7 @@ void Market::plan_file(int repo, int file) {
                 plans_.pop_back();
             }
             std::string error;
-            const std::string head = get_text(std::string(kHub) + "/" + job.repo + "/resolve/main/" + job.file,
+            const std::string head = get_text(std::string(kHub) + "/" + url_path(job.repo) + "/resolve/main/" + url_path(job.file),
                                               "bytes=0-16777215", &error, 16u << 20);
             const uint64_t total_sz = job.total_bytes ? job.total_bytes : job.bytes;
             const ModelInfo m = read_model_header(job.file, head, total_sz);
@@ -780,7 +794,8 @@ bool Market::fetch(Download & d) {
     constexpr uint64_t kPiece = 32ull << 20;
     const std::string part = part_path(d);
     const std::string to = part.substr(0, part.size() - 5);
-    const std::string url = std::string(kHub) + "/" + d.repo + "/resolve/" + (d.revision.empty() ? "main" : d.revision) + "/" + d.file;
+    const std::string url = std::string(kHub) + "/" + url_path(d.repo) + "/resolve/" +
+                            (d.revision.empty() ? "main" : d.revision) + "/" + url_path(d.file);
     std::error_code ec;
     std::filesystem::create_directories(d.dir, ec);
     const auto publish = [&](bool save) {

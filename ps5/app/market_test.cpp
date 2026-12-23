@@ -34,6 +34,7 @@ std::atomic<int> g_http_calls{ 0 };
 std::string      g_tree_json;
 std::string      g_head_bytes;
 std::string      g_search_json = R"([{"id":"test/split-moe","downloads":100}])";
+std::string      g_last_url;       // of a file, read once the threads are done
 std::string      g_payload;        // what a "payload" file holds
 std::function<void()> g_on_payload;  // run once its bytes were handed over
 
@@ -58,6 +59,7 @@ FetchResult https_get(const std::string & url, const std::string & /*range*/,
     } else if (url.find("/tree/main") != std::string::npos) {
         body = g_tree_json;
     } else if (url.find("payload") != std::string::npos) {
+        g_last_url = url;
         r.status = 206;
         r.bytes  = g_payload.size();
         sink(g_payload.data(), g_payload.size());
@@ -280,7 +282,7 @@ int main() {
         assert(v.status.empty() && !v.busy);
     }
     // A file that cannot be read back for its check is kept, not called wrong and
-    // deleted: here a folder takes its place.
+    // deleted: here a folder takes its place. Its name reaches the server whole.
     {
         const std::string part = std::string(tmpdir) + "/payload #1.gguf.part";
         g_payload    = "0123456789";
@@ -297,6 +299,7 @@ int main() {
         });
         assert(v.downloads.size() == 1 && v.downloads[0].note.find("could not be read") != std::string::npos);
         assert(v.downloads[0].resume == 10);
+        assert(g_last_url.find("/a/b/resolve/main/q/payload%20%231.gguf") != std::string::npos);
         assert(access(part.c_str(), F_OK) == 0);
         rmdir(part.c_str());
         // Cut short on the drive: what is there stays, the rest is asked for again.
