@@ -13,6 +13,7 @@
 #include <fstream>
 #include <functional>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -33,6 +34,8 @@ std::atomic<int> g_http_calls{ 0 };
 std::string      g_tree_json;
 std::string      g_head_bytes;
 std::string      g_search_json = R"([{"id":"test/split-moe","downloads":100}])";
+std::string      g_payload;        // what a "payload" file holds
+std::function<void()> g_on_payload;  // run once its bytes were handed over
 
 }  // namespace
 
@@ -54,6 +57,14 @@ FetchResult https_get(const std::string & url, const std::string & /*range*/,
         body = g_search_json;
     } else if (url.find("/tree/main") != std::string::npos) {
         body = g_tree_json;
+    } else if (url.find("payload") != std::string::npos) {
+        r.status = 206;
+        r.bytes  = g_payload.size();
+        sink(g_payload.data(), g_payload.size());
+        if (g_on_payload) {
+            g_on_payload();
+        }
+        return r;
     } else if (url.find("/resolve/main/") != std::string::npos) {
         body = g_head_bytes;
     } else {
@@ -268,6 +279,42 @@ int main() {
         assert(v.repos.size() == 1 && v.repos[0].id == "a/b");
         assert(v.status.empty() && !v.busy);
     }
+    // A file that cannot be read back for its check is kept, not called wrong and
+    // deleted: here a folder takes its place.
+    {
+        const std::string part = std::string(tmpdir) + "/payload #1.gguf.part";
+        g_payload    = "0123456789";
+        g_on_payload = [part] {
+            unlink(part.c_str());
+            assert(mkdir(part.c_str(), 0755) == 0);
+        };
+        std::ofstream(queue) << R"([{"repo":"a/b","file":"q/payload #1.gguf","bytes":10,"state":"queued","sha256":"00","dir":")" << tmpdir << R"("}])";
+        ps5lm::Market mkt;
+        mkt.start(11.38, s, tmpdir);
+        mkt.load_queue();
+        const auto v = settle(mkt, [](const ps5lm::MarketView & x) {
+            return !x.downloads.empty() && x.downloads[0].state == ps5lm::DownloadState::failed;
+        });
+        assert(v.downloads.size() == 1 && v.downloads[0].note.find("could not be read") != std::string::npos);
+        assert(v.downloads[0].resume == 10);
+        assert(access(part.c_str(), F_OK) == 0);
+        rmdir(part.c_str());
+        // Cut short on the drive: what is there stays, the rest is asked for again.
+        g_on_payload = [part] { assert(truncate(part.c_str(), 4) == 0); };
+    }
+    {
+        const std::string part = std::string(tmpdir) + "/payload #1.gguf.part";
+        ps5lm::Market mkt;
+        mkt.start(11.38, s, tmpdir);
+        std::ofstream(queue) << R"([{"repo":"a/b","file":"payload #1.gguf","bytes":10,"state":"queued","sha256":"00","dir":")" << tmpdir << R"("}])";
+        mkt.load_queue();
+        const auto v = settle(mkt, [](const ps5lm::MarketView & x) {
+            return !x.downloads.empty() && x.downloads[0].state == ps5lm::DownloadState::failed;
+        });
+        assert(v.downloads.size() == 1 && v.downloads[0].resume == 4 && access(part.c_str(), F_OK) == 0);
+        unlink(part.c_str());
+    }
+
     // Clean up any temp files created by Market::save_queue / worker fetch.
     unlink((std::string(tmpdir) + "/downloads.json").c_str());
     unlink((std::string(tmpdir) + "/Split-Q4_K_M-00001-of-00003.gguf.part").c_str());

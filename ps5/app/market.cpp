@@ -1020,20 +1020,22 @@ bool Market::fetch(Download & d) {
     publish(true);
     sha256_t h;
     sha256_init(&h);
+    uint64_t checked = 0;
+    bool readable = false;
     if (FILE * in = std::fopen(part.c_str(), "rb")) {
         std::vector<unsigned char> buf(8u << 20);
-        uint64_t read = 0;
         auto shown = std::chrono::steady_clock::now();
         for (size_t n; (n = std::fread(buf.data(), 1, buf.size(), in)) > 0;) {
             sha256_update(&h, buf.data(), n);
-            read += n;
+            checked += n;
             const auto now = std::chrono::steady_clock::now();
             if (now - shown >= std::chrono::seconds(1)) {
                 shown = now;
-                d.note = "Checking the SHA-256, " + std::to_string((int) (100.0 * (double) read / (double) d.bytes)) + "%";
+                d.note = "Checking the SHA-256, " + std::to_string((int) (100.0 * (double) checked / (double) d.bytes)) + "%";
                 publish(false);
             }
         }
+        readable = std::ferror(in) == 0;
         std::fclose(in);
     }
     unsigned char digest[32];
@@ -1042,7 +1044,13 @@ bool Market::fetch(Download & d) {
     for (int i = 0; i < 32; ++i) {
         std::snprintf(hex + 2 * i, 3, "%02x", digest[i]);
     }
-    if (!d.sha256.empty() && d.sha256 != hex) {
+    if (!readable || checked < d.bytes) {
+        // Not a wrong file, one that could not be read back: it stays, and
+        // trying again checks it again (or gets what is missing of it).
+        d.resume = d.done = readable ? checked : d.bytes;
+        d.state = DownloadState::failed;
+        d.note = "Failed: the file could not be read to check it; Cross tries again";
+    } else if (!d.sha256.empty() && d.sha256 != hex) {
         unlink(part.c_str());
         d.resume = d.done = 0;
         d.state = DownloadState::failed;
