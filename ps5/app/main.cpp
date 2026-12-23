@@ -27,6 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -300,8 +301,14 @@ std::string take_request_file(const std::string & path) {
         return {};
     }
     std::string line;
-    std::ifstream(path) >> line;
+    {
+        std::ifstream in(path);
+        std::getline(in, line);
+    }
     unlink(path.c_str());
+    while (!line.empty() && std::isspace((unsigned char) line.back())) {
+        line.pop_back();  // "\r" from a PC
+    }
     return line.empty() ? std::string("-") : line;
 }
 
