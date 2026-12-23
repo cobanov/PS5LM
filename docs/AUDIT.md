@@ -105,6 +105,7 @@ stamps it), change a patch, run it again: `git reset --hard` and `git clean` del
 | F24 | A redirect from `https` to plain `http` is followed (`fetch.cpp:159`). Downloads from the model page have a SHA-256 to catch a changed file, `fetch` from the PC does not | suspected | fixed, 77f5219 |
 | F25 | The Fleet API without a key does not check `Host` on GET (`fleet/router.py:141-153`), so a rebinding page can read `/v1/models` and `/props`. POST is refused | confirmed by its test | fixed, 164fd9e |
 | F27 | `--cors-origins` with two or more websites lets none of them in: the whole list goes into `Access-Control-Allow-Origin` (`server-http.cpp:481`), and a browser takes one name. This is an upstream bug | confirmed | fixed, c89c348 |
+| F28 | The check of each request reads the settings while loading a model writes them (`server-http.cpp:459`, `server-context.cpp:2290`). The values do not change, so nothing was seen to go wrong. This is an upstream bug | confirmed with TSan | fixed, a7e4852 |
 
 ### Low
 
@@ -137,6 +138,7 @@ stamps it), change a patch, run it again: `git reset --hard` and `git clean` del
 | State streaming and parking in `llama-context.cpp` | Failures return 0, offsets are checked, the caller waits for the GPU first |
 | `activity.cpp` slows down generation | See the table below: 5 us per token |
 | Fleet's config export shows keys | Keys are masked |
+| The disk prompt cache restores the state of a LoRA adapter that was replaced under its name (like F26) | Entries made with an adapter are never restored after a restart (`are_lora_equal` compares the loaded adapter); tested |
 | Tests that no script runs | All of them are run by `test-fleet.sh` or `test-native-build.sh` |
 
 ## Where the time goes
@@ -238,18 +240,19 @@ After the fixes, from a clean checkout of the branch:
 
 | Check | Result |
 |---|---|
-| 176 Python tests | pass |
+| 177 Python tests | pass |
 | `scripts/test-app-host.sh address` and `thread` (10 host C++ tests) | pass, no report |
-| Patch stack on a clean submodule, after each patch commit and at the end | applies, 60 patches |
+| Patch stack on a clean submodule, after each patch commit and at the end | applies, 62 patches |
 | `scripts/test-fleet.sh --rpc`, with the new server tests | pass |
 | `scripts/test-native-build.sh` (in a build folder used before) | pass |
 | Greedy answers, old and new server with the same build flags, Qwen3.5 0.8B on the CPU: 3 chats of 2 turns with a restart between the turns, both prompt caches on | 6 of 6 the same, the same number of cached tokens |
 | `test-server-component`, ASan and UBSan, and TSan | pass, no report |
 | 4 disk cache C++ tests, ASan and UBSan | pass, no report |
-| llama-server under ASan, the same stress run, two rounds | 142 answers, 72 cancelled, no failed request, no report |
-| The same under TSan | 100 answers, 48 cancelled, no failed request, no report (14 before, all F22) |
+| llama-server under ASan, the same stress run, two rounds | 248 answers, 139 cancelled, no failed request, no report |
+| The same under TSan | 242 answers, 133 cancelled, no failed request, no report (14 before, all F22), 65 chats restored from the drive after a restart |
 
-16 of the 20 fixes have a test that fails without them. The others: F19 and F24 are in code that only builds for the console, F22 is
+20 of the 26 fixes have a test that fails without them. The others: F19 and F24 are in code that only builds for the console, and so is
+the line that turns F9 on (the test starts the server with the same setting). F22 and F28 are
 shown by the TSan run above, which is not in CI, and F23 needs a folder that disappears at the right moment. The size check of F21 has no test
 either.
 
