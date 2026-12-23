@@ -98,6 +98,8 @@ PS5_HOST=<console IP> scripts/ps5lm-app.sh screenshot out.bmp
   `NAME=value` a line) sets `RADV_`, `MESA_`, `ACO_`, `GGML_`, `LLAMA_` and `PS5LM_` switches before the
   GPU opens. `PS5LM_SCREEN=off` there starts the app without its screen, leaving its memory to the model;
   remove the line and restart PS5LM (a `load` request restarts it too) to bring the screen back.
+  `PS5LM_BUSY_FPS=10` draws the dashboard ten times a second instead of sixty while the model answers and
+  nobody uses it. It is off unless set: what it gives is not measured on a console yet (docs/AUDIT.md).
 - The artwork comes from SVG: `brand/build.py` draws the icon and the home screen background with
   their letters outlined (see `brand/README.md`), and `scripts/render-artwork.sh` renders them to PNG.
   `scripts/bake-fonts.sh` bakes Manrope for the dashboard.
