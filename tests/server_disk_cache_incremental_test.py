@@ -221,9 +221,9 @@ def make_mamba_fixture(path: Path, context: int = 1024) -> Path:
     return w.write(path)
 
 
-def make_qwen35_fixture(path: Path, context: int = 1024) -> Path:
+def make_qwen35_fixture(path: Path, context: int = 1024, seed: int = 20261201) -> Path:
     """2-block Qwen3.5 hybrid: blk.0 = Gated DeltaNet recurrent, blk.1 = Full Attention."""
-    rng = random.Random(20261201)
+    rng = random.Random(seed)
     w = TinyGGUFWriter("qwen35", "PS5LM tiny qwen35 hybrid fixture")
     embd, n_head, n_head_kv, head_dim, ff = 32, 4, 2, 8, 64
     d_conv, d_state, n_group, dt_rank = 4, 8, 4, 4

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A prompt's state computed with a LoRA adapter on, or changed by an intervention
 (patches/0009), must not answer a later request of the plain model, and the other way
-round: neither from the slot nor from the system prompt cache (--sys-cache-dir).
+round: neither from the slot nor from the system prompt cache (--sys-cache-dir). Nor may
+that cache answer for another model of the same shape.
 
 Run after scripts/build-fleet-host.sh. The model is an untrained hybrid fixture, so
 the probabilities of the first tokens are compared, not the words.
@@ -61,6 +62,7 @@ def run(build, output):
     shutil.rmtree(output, ignore_errors=True)
     output.mkdir(parents=True)
     model, lora = make_qwen35_fixture(output / "tiny-qwen35.gguf"), make_lora(output / "tiny-lora.gguf")
+    tuned = make_qwen35_fixture(output / "tuned-qwen35.gguf", seed=5)  # the same metadata, other weights
     template = output / "roles.jinja"
     template.write_text(TEMPLATE)
     server = build / "bin/llama-server"
@@ -69,7 +71,7 @@ def run(build, output):
     env = dict(os.environ, LLAMA_SYS_CKPT_MIN="16", LLAMA_INTROSPECT="1")
     runs = 0
 
-    def serve(requests, cache=None):
+    def serve(requests, cache=None, model=model):
         """The answers of one server, started for them, to `requests` in turn."""
         nonlocal runs
         runs += 1
@@ -96,13 +98,17 @@ def run(build, output):
     serve([LORA_OFF], "plain")
     check("the plain model's own prefix", serve([LORA_OFF], "plain")[0], plain, cached=True)
     check("adapter on, a prefix saved without it", serve([LORA_ON], "plain")[0], adapted)
+    ((other, _),) = serve([LORA_OFF], model=tuned)
+    assert not same(plain, other), f"the two models answer alike: {plain}"
+    check("another model, a prefix saved by the first", serve([LORA_OFF], "plain", tuned)[0], other)
+    check("the first model again", serve([LORA_OFF], "plain")[0], plain, cached=True)
     serve([LORA_ON], "adapted")
     check("adapter off, a prefix saved with it", serve([LORA_OFF], "adapted")[0], plain)
     check("after an intervention, the same slot", serve([{**LORA_OFF, **CHANGED}, LORA_OFF], "changed")[1], plain)
     serve([{**LORA_OFF, **CHANGED}], "changed-2")
     check("after an intervention, a new server", serve([LORA_OFF], "changed-2")[0], plain)
     assert not failed, "\n".join(failed)
-    print("server cache state: adapters and interventions stay out of the plain model's answers")
+    print("server cache state: adapters, interventions and other models stay out of a model's answers")
 
 
 if __name__ == "__main__":
