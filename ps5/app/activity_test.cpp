@@ -82,6 +82,22 @@ int main() {
                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"there\"}}\n\n", 5),
            "Hi Claude", "Hi there");
 
+    // Fields of a type no client should send: nothing thrown into the server's thread.
+    expect(run(stats, 901, "/v1/chat/completions", R"({"messages":[{"role":null,"content":"a"},{"role":"user","content":[7,{"type":null},{"type":"text","text":"b"}]}]})",
+               R"({"error":{"message":null,"code":400}})", 1 << 20),
+           "b", R"(Error: {"message":null,"code":400})");
+    expect(run(stats, 902, "/v1/messages", R"({"messages":[{"role":"user","content":"c"}]})",
+               "data: {\"type\":3,\"object\":4}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":null}}\n\n", 1 << 20),
+           "c", "");
+
+    // A stream that opens with a keep-alive comment, whole events and cut anywhere.
+    const std::string late = ":\n\n:\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"One\"}}]}\n\n"
+                             "data: {\"choices\":[{\"delta\":{\"content\":\" two\"}}]}\n\ndata: [DONE]\n\n";
+    for (size_t chunk : { (size_t) 1 << 20, (size_t) 3, (size_t) 1 }) {
+        expect(run(stats, 910 + (int) (chunk % 7), "/v1/chat/completions", R"({"messages":[{"role":"user","content":"count"}],"stream":true})", late, chunk),
+               "count", "One two");
+    }
+
     std::printf(g_failed ? "activity_test: %d failed\n" : "activity_test: all passed\n", g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
