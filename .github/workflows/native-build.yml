@@ -9,6 +9,22 @@ concurrency:
   group: native-app-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  host-sanitizers:
+    name: App host tests under a sanitizer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [address, thread]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: JSON and SHA-256 sources (the llama.cpp submodule, unpatched)
+        run: git submodule update --init --depth 1 third_party/llama.cpp
+      - name: Host tests
+        run: scripts/test-app-host.sh ${{ matrix.kind }}
   host-checks:
     name: Existing model planner and script syntax
     runs-on: ubuntu-24.04
@@ -21,6 +37,8 @@ jobs:
         run: |
           for script in scripts/*.sh ps5/app/ps5cc ps5/app/ps5cxx; do bash -n "$script"; done
           PYTHONPYCACHEPREFIX=build/pycache python3 -m py_compile scripts/*.py tests/*.py
+      - name: Patch script regressions (hand edits survive a changed patch)
+        run: timeout --kill-after=10 120 env PYTHONPYCACHEPREFIX=build/pycache python3 -m unittest discover -s tests -p 'test_apply_patches.py' -v
       - name: Build-script job limit and compiler-failure regressions
         run: timeout --kill-after=10 120 env PYTHONPYCACHEPREFIX=build/pycache python3 -m unittest discover -s tests -p 'test_build_app.py' -v
       - name: Existing synthetic GGUF model-planner regression test
