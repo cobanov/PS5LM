@@ -234,9 +234,13 @@ After the fixes, from a clean checkout of the branch:
 | `scripts/test-fleet.sh --rpc`, with the new server tests | pass |
 | `scripts/test-native-build.sh` (in a build folder used before) | pass |
 | Greedy answers, old and new server with the same build flags, Qwen3.5 0.8B on the CPU: 3 chats of 2 turns with a restart between the turns, both prompt caches on | 6 of 6 the same, the same number of cached tokens |
+| `test-server-component`, ASan and UBSan, and TSan | pass, no report |
+| 4 disk cache C++ tests, ASan and UBSan | pass, no report |
+| llama-server under ASan, the same stress run, two rounds | 142 answers, 72 cancelled, no failed request, no report |
+| The same under TSan | 100 answers, 48 cancelled, no failed request, no report (14 before, all F22) |
 
-16 of the 20 fixes have a test that fails without them. The others: F19 and F24 are in code that only builds for the console, F22 was
-found by TSan and needs its stress run, and F23 needs a folder that disappears at the right moment. The size check of F21 has no test
+16 of the 20 fixes have a test that fails without them. The others: F19 and F24 are in code that only builds for the console, F22 is
+shown by the TSan run above, which is not in CI, and F23 needs a folder that disappears at the right moment. The size check of F21 has no test
 either.
 
 Not run: anything on a PS5. The stress runs never saved a system prompt cache entry, so that cache was tested only by the
