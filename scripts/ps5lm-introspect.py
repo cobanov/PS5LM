@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
@@ -37,9 +38,14 @@ except ImportError:  # numpy is only needed for --save and array prints
     np = None
 
 
+HEADERS = {"Content-Type": "application/json"}
+if os.environ.get("PS5LM_API_KEY"):  # the key in the app's Settings, when one is set
+    HEADERS["Authorization"] = "Bearer " + os.environ["PS5LM_API_KEY"]
+
+
 def post(url: str, body: dict, timeout: float) -> dict:
     data = json.dumps(body).encode()
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(url, data=data, headers=HEADERS)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read())
