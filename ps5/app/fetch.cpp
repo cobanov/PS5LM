@@ -155,6 +155,10 @@ FetchResult https_get(const std::string & url_in, const std::string & range,
             r.error = "redirect without a Location";
             return r;
         }
+        if (url.rfind("https:", 0) == 0 && next.rfind("http:", 0) == 0) {
+            r.error = "redirect from https to http";
+            return r;
+        }
         // A relative Location keeps the scheme and host.
         url = next.rfind("http", 0) == 0 ? next : url.substr(0, url.find('/', url.find("//") + 2)) + next;
     }
