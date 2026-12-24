@@ -7,12 +7,84 @@ v0.1.x are the upstream payload releases by cobanov.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-24
+
 ### Added
 - **An API key, off unless you want one.** **Settings > Chat > API key** makes a random key and shows it there
   and on the API page. With a key, every request needs it (`Authorization: Bearer`), the chat page asks for it
   once, and Fleet reads it from the console. Someone who can reach the console's FTP server can read it too.
 - **`PS5LM_BUSY_FPS` in `env.txt`** draws the dashboard fewer times a second while the model answers and
   nobody uses it. Off unless set: on a PS5 it gave less than 1%.
+
+### Changed
+- **Chat models pick their tokens on the GPU by default** (`--backend-sampling`, #150).
+- **Models with a built-in draft use it when it fits**: the app checks that the MTP tensors are in the file and
+  leaves room for them (#152).
+- **Mixture of experts models too large for memory are planned by themselves**, with their experts read from the
+  drive (`--moe-stream`), and a model in several files counts with its whole size (#151).
+- **Websites cannot use the console any more.** With the file tools off, any page open in a browser on your
+  network could send chats and read the answers. Now only the console's own chat page can, with the tools on or
+  off. Programs are not affected. For a web client hosted elsewhere, put its address in
+  `LLAMA_ARG_CORS_ORIGINS` (docs/BUILDING.md).
+- **The console answers only to its address or a local name.** A request that calls it by a public domain
+  name is refused, unless an API key is set or the name is in `LLAMA_ARG_CORS_ORIGINS`: that is how a web page could
+  reach the file tools. An IP address, `ps5`, `ps5.local`, `.lan`, `.home.arpa` and `.ts.net` names work as before.
+
+### Fixed
+- **Gemma 4 loads again.** The app ended while Gemma 4 E4B loaded: its graph needs the attention mask in host
+  memory, and `patches/0012` made it on the GPU. v0.12.0 has this fault, v0.11.0 does not.
+- **The disk prompt cache outlives the app.** The list of saved prompts was written only by a clean end, which a
+  PS5 title never has, so each start removed them all. On a PS5 a 2,847 token chat now comes back in 32 ms after a
+  restart instead of 710 ms (Qwen3.5 0.8B).
+- `scripts/ps5lm-app.sh`: a request is no longer read before it is whole, which lost a `load` or a button press.
+- **A model file replaced by a new version no longer answers with the old one's memory.** With the disk
+  prompt cache on, a file saved under the same name with the same size got the chats the old one had
+  computed, and answered wrong. Such entries are now dropped. Caches that are in order are kept.
+- **The system prompt cache (`--sys-cache-dir`) tells models of one shape apart**, such as a model and its
+  fine-tune. Entries saved before are not used any more and can be deleted. The app does not use this cache.
+- **API keys in `env.txt` or `app-args.txt` no longer appear in the app's log.**
+- **Settings and the download queue survive a crash or a power loss.** Both files were emptied before the
+  new text was made, so a file name that is not UTF-8 could wipe every setting. They are now written to a
+  new file that replaces the old one.
+- **A damaged download queue no longer crashes PS5LM at every start**, and an odd answer from Hugging
+  Face no longer crashes a search. What cannot be read is skipped.
+- **A finished download is kept when it cannot be read for its check.** It was deleted.
+- **Files with a space, `#` or `?` in their name download**, and a second model search typed while the
+  first one runs is no longer lost.
+- **Request files take a whole line**, so `ps5lm-app.sh load` works for a path with a space and `search`
+  for more than one word.
+- **Chats with unusual message shapes no longer fail in the Home feed**, and Home shows an answer whose
+  stream begins with keep-alive lines (a long prompt).
+- **The file tools stay in their folder.** A request header could send a tool call to another machine or a
+  container, and a link inside the folder was followed out of it (`patches/0003`).
+- **Debug reports hide a whole key.** One with a comma or a quote in it was hidden only in part, and a
+  password inside a URL was not hidden at all.
+- **Downloads never go from `https` to plain `http`** when a server redirects.
+- **A full drive no longer empties the prompt cache**: when even removing every entry would not make enough
+  room, the entries stay (`patches/0045`).
+- **LoRA adapters and steered answers stay out of the shared prompt caches.** With `--sys-cache-dir`, a
+  prefix computed with an adapter could answer later requests without it (`patches/0009`, `patches/0107`).
+  The app itself does not use that cache.
+- **The Fleet API without a key refuses requests under a public host name**, so a web page cannot read it
+  through DNS rebinding. IP addresses, names without a dot, and names such as `host.docker.internal`
+  and `nas.lan` work as before.
+- **`scripts/apply-patches.sh` stops instead of deleting hand edits** in the submodule.
+- **The vision encoder's buffers are sized once**: with `--image-max-tokens N`, llama.cpp warmed a
+  Qwen-VL encoder with the largest square under N (35×35 = 1,225 tokens for 1,280), but photos get up
+  to N (a 1280×1261 photo gets 1,260). Each photo bigger than any before rebuilt the encoder's GPU
+  buffers from the largest free block and left the old ones as a hole. `patches/0021` warms with the
+  smallest square that holds N (36×36 for 1,280), the rule llama.cpp itself adopted in
+  ggml-org/llama.cpp#33377, and logs when an input still grows a buffer of the shared vision/audio
+  scheduler. On a PS5 (Qwen3.8-27B UD-IQ2_S, F16 projector, 25 photos) the largest free block ends at
+  2,120 MiB instead of 1,836; the warm-up reserves 8.3 MiB more (PC, same projector). Other projectors,
+  and runs without `--image-max-tokens`, are unchanged.
+  `tests/server_vision_warmup_test.py` checks it on a host build.
+
+## [0.12.0] - 2026-12-18
+
+### Added
+- **Reuse the system and tools prefix** across conversations and restarts
+  when the prompt matches (#159).
 - **USB keyboard, USB mouse, and HDMI-CEC TV remote input** on the native
   dashboard: type prompts directly with a keyboard, navigate and click pages,
   rows, hints, and dialogs with a mouse (with an auto-hiding cursor), or use a
@@ -173,13 +245,11 @@ v0.1.x are the upstream payload releases by cobanov.
   next one although the worker was fine.
 
 ### Changed
-- **Websites cannot use the console any more.** With the file tools off, any page open in a browser on your
-  network could send chats and read the answers. Now only the console's own chat page can, with the tools on or
-  off. Programs are not affected. For a web client hosted elsewhere, put its address in
-  `LLAMA_ARG_CORS_ORIGINS` (docs/BUILDING.md).
-- **The console answers only to its address or a local name.** A request that calls it by a public domain
-  name is refused, unless an API key is set or the name is in `LLAMA_ARG_CORS_ORIGINS`: that is how a web page could
-  reach the file tools. An IP address, `ps5`, `ps5.local`, `.lan`, `.home.arpa` and `.ts.net` names work as before.
+- The model planner accounts for split files and architecture-specific memory,
+  supports asymmetric q8_0/q4_0 KV, and recalculates Market plans (#163).
+- The bundled FTP server combines writes into 4 MiB blocks (#133).
+- The release ZIP preserves executable permissions for the title and its
+  runtime library. Check both files after FTP transfers (#169).
 - **The app without its screen**: `PS5LM_SCREEN=off` in `env.txt` starts the app
   without its screen and dashboard, as `PS5LM_WORKER_SCREEN=off` does for a fleet
   worker. The server answers as before and the TV keeps the system's splash; the
@@ -306,54 +376,6 @@ v0.1.x are the upstream payload releases by cobanov.
   build against one CPU RPC worker, with and without flash attention.
 
 ### Fixed
-- **Gemma 4 loads again.** The app ended while Gemma 4 E4B loaded: its graph needs the attention mask in host
-  memory, and `patches/0012` made it on the GPU. v0.12.0 has this fault, v0.11.0 does not.
-- **The disk prompt cache outlives the app.** The list of saved prompts was written only by a clean end, which a
-  PS5 title never has, so each start removed them all. On a PS5 a 2,847 token chat now comes back in 32 ms after a
-  restart instead of 710 ms (Qwen3.5 0.8B).
-- `scripts/ps5lm-app.sh`: a request is no longer read before it is whole, which lost a `load` or a button press.
-- **A model file replaced by a new version no longer answers with the old one's memory.** With the disk
-  prompt cache on, a file saved under the same name with the same size got the chats the old one had
-  computed, and answered wrong. Such entries are now dropped. Caches that are in order are kept.
-- **The system prompt cache (`--sys-cache-dir`) tells models of one shape apart**, such as a model and its
-  fine-tune. Entries saved before are not used any more and can be deleted. The app does not use this cache.
-- **API keys in `env.txt` or `app-args.txt` no longer appear in the app's log.**
-- **Settings and the download queue survive a crash or a power loss.** Both files were emptied before the
-  new text was made, so a file name that is not UTF-8 could wipe every setting. They are now written to a
-  new file that replaces the old one.
-- **A damaged download queue no longer crashes PS5LM at every start**, and an odd answer from Hugging
-  Face no longer crashes a search. What cannot be read is skipped.
-- **A finished download is kept when it cannot be read for its check.** It was deleted.
-- **Files with a space, `#` or `?` in their name download**, and a second model search typed while the
-  first one runs is no longer lost.
-- **Request files take a whole line**, so `ps5lm-app.sh load` works for a path with a space and `search`
-  for more than one word.
-- **Chats with unusual message shapes no longer fail in the Home feed**, and Home shows an answer whose
-  stream begins with keep-alive lines (a long prompt).
-- **The file tools stay in their folder.** A request header could send a tool call to another machine or a
-  container, and a link inside the folder was followed out of it (`patches/0003`).
-- **Debug reports hide a whole key.** One with a comma or a quote in it was hidden only in part, and a
-  password inside a URL was not hidden at all.
-- **Downloads never go from `https` to plain `http`** when a server redirects.
-- **A full drive no longer empties the prompt cache**: when even removing every entry would not make enough
-  room, the entries stay (`patches/0045`).
-- **LoRA adapters and steered answers stay out of the shared prompt caches.** With `--sys-cache-dir`, a
-  prefix computed with an adapter could answer later requests without it (`patches/0009`, `patches/0107`).
-  The app itself does not use that cache.
-- **The Fleet API without a key refuses requests under a public host name**, so a web page cannot read it
-  through DNS rebinding. IP addresses, names without a dot, and names such as `host.docker.internal`
-  and `nas.lan` work as before.
-- **`scripts/apply-patches.sh` stops instead of deleting hand edits** in the submodule.
-- **The vision encoder's buffers are sized once**: with `--image-max-tokens N`, llama.cpp warmed a
-  Qwen-VL encoder with the largest square under N (35×35 = 1,225 tokens for 1,280), but photos get up
-  to N (a 1280×1261 photo gets 1,260). Each photo bigger than any before rebuilt the encoder's GPU
-  buffers from the largest free block and left the old ones as a hole. `patches/0021` warms with the
-  smallest square that holds N (36×36 for 1,280), the rule llama.cpp itself adopted in
-  ggml-org/llama.cpp#33377, and logs when an input still grows a buffer of the shared vision/audio
-  scheduler. On a PS5 (Qwen3.8-27B UD-IQ2_S, F16 projector, 25 photos) the largest free block ends at
-  2,120 MiB instead of 1,836; the warm-up reserves 8.3 MiB more (PC, same projector). Other projectors,
-  and runs without `--image-max-tokens`, are unchanged.
-  `tests/server_vision_warmup_test.py` checks it on a host build.
 - **The planner counts only a hybrid model's attention layers as KV cache** (#107). Files that
   list `attention.head_count_kv` per layer (Nemotron-H, Granite 4 hybrid, LFM2, Jamba) give a
   cache only to the layers where it is not zero, and the recurrent state to the layers llama.cpp

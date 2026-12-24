@@ -2,7 +2,8 @@ name: Native app validation (not PS5 hardware)
 on:
   pull_request:
   push:
-    branches: [main, 'ci/**']
+    branches: [main, 'ci/**', 'release/**']
+    tags: ['v*']
 permissions:
   contents: read
 concurrency:
@@ -107,6 +108,7 @@ jobs:
         shell: bash
     env:
       DEBIAN_FRONTEND: noninteractive
+      PS5LM_RELEASE_UI: ${{ github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v')) && 'ON' || 'OFF' }}
       BUILD_JOBS: '2'
       LLVM_CONFIG: /usr/bin/llvm-config-19
     steps:
@@ -114,7 +116,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential git ca-certificates wget curl unzip rsync cmake ninja-build \
+            build-essential git ca-certificates wget curl zip unzip rsync cmake ninja-build \
             clang-19 llvm-19-dev lld-19 libclang-rt-19-dev libclang-19-dev libclang-cpp19-dev \
             libllvmspirvlib-19-dev libclc-19-dev spirv-tools spirv-headers glslang-tools \
             meson pkgconf flex bison python3 python3-mako python3-yaml python3-packaging python3-setuptools \
@@ -129,8 +131,30 @@ jobs:
           # in the disposable job container; never use safe.directory='*'.
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git submodule update --init --depth 1
+      - name: Set up Node for the pinned browser UI
+        if: env.PS5LM_RELEASE_UI == 'ON'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
       - name: Build patched RADV and title, inspect ELF and FSELF
         run: scripts/test-native-build.sh
+      - name: Verify and package the title
+        if: env.PS5LM_RELEASE_UI == 'ON'
+        run: |
+          scripts/release-app.sh
+          cd build/release
+          sha256sum -c *.zip.sha256
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            test -s "ps5lm-app-$GITHUB_REF_NAME.zip"
+          fi
+      - name: Save candidate for verification
+        if: env.PS5LM_RELEASE_UI == 'ON'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ps5lm-package
+          path: build/release/ps5lm-app-v*.zip*
+          if-no-files-found: error
       - name: State the full-build validation boundary
         if: always()
         run: |
@@ -138,3 +162,20 @@ jobs:
           echo 'Builds the pinned public SDK/runtime, patched RADV, UI and app title; checks ELF/FSELF structure.' >> "$GITHUB_STEP_SUMMARY"
           echo 'Build tools and checksum-verified public SDK/driver dependencies download; no model or proprietary firmware is needed.' >> "$GITHUB_STEP_SUMMARY"
           echo 'This is static cross-build validation, not console boot, Vulkan execution, PS5 emulation or model inference.' >> "$GITHUB_STEP_SUMMARY"
+
+  provenance:
+    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v'))
+    needs: ps5-title
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ps5lm-package
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: 'ps5lm-app-v*.zip'
