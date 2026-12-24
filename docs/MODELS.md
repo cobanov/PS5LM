@@ -36,3 +36,36 @@ The console has 16 GB shared by everything. How much one PS5LM process can hold 
 ## Speed
 
 Decoding reads the active weights once per token, so tokens per second ≈ memory bandwidth / active bytes per token. A dense 27B at 2 to 3 bits reads 7 to 9 GiB per token; a MoE with 3B active reads around 1 GiB. On the CPU the MoE models (Qwen 3.6 35B-A3B, gpt-oss 20B) should be several times faster than the dense 27Bs, at a similar quality. Real numbers come with `llama-bench` on the console.
+
+## Community measurements
+
+### PS5 Slim on firmware 10.01, PS5LM v0.12.0
+
+[JFDishtim's report](https://github.com/cobanov/PS5LM/issues/6#issuecomment-7887297121)
+compares initial decode with decode after filling about 30k tokens of q8 context.
+A dash indicates a missing measurement.
+
+| Model | Load | Prefill (tokens/s) | Initial decode (tokens/s) | At 30k (tokens/s) |
+| --- | ---: | ---: | ---: | ---: |
+| MiniCPM5 2B Q5 KS | 21 s | ~1000 | 102 | 60 |
+| K2 Horizon 3.7B Q5 KS | 40 s | 330 | 75 | 30 |
+| Ministral 3 8B IQ4 XS | 53 s | — | 54 | — |
+| Ornith 1.5 9B IQ4 XS | 61 s | 480 | 55 | 38 |
+
+The reporter also saw a Ministral chat template error in OpenCode. The
+template rejected the role order. To isolate this, first send a single user
+turn to the same server and then try the client again. For a failing case,
+report the ordered roles, tool-call positions, model filename and client
+version. Omit message text, tool arguments and credentials.
+
+### Qwen4-35B-A3B with expert streaming
+
+In [edemir206's comparison](https://github.com/cobanov/PS5LM/issues/168#issuecomment-7756089980),
+both runs used a PS5LM fork with a 6912 MiB expert cache, two draft tokens
+and q8_0/q4_0 KV. Chat decode measured 37.4 tokens/s with IQ3_XXS and 30.9
+with UD-Q4_K_M. Code decode measured 41.8 and 29.4 tokens/s respectively.
+
+The runs used different engram formats and context limits. IQ3 ran at 96k.
+Q4 loaded at 96k but ran out of device memory during decode, so the reporter
+used 40k. These results describe those two configurations. They do not
+isolate the effect of quantization or measure Q8_0 or BF16 performance.
