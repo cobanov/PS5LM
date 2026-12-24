@@ -1,8 +1,9 @@
 # Audit, December 2026
 
 This is a review of the whole project at `cb9c7e3`, with the fixes made after it on the branch
-`audit/2026-12-hardening`. Nothing here was run on a PS5: `PS5_HOST` was not set. Speeds on the PS5
-are quoted only where the repository already had a measurement, and the source is named.
+`audit/2026-12-hardening`. The audit itself was done on a PC. On 2026-12-24 the branch ran on a PS5 Slim
+(software 13.60): see "Console tests". Other speeds on the PS5 are quoted only where the repository already
+had a measurement, and the source is named.
 
 Paths that start with `src/`, `common/`, `ggml/` or `tools/` are in `third_party/llama.cpp` with the
 whole patch stack applied. Line numbers are from the audited commit.
@@ -23,6 +24,8 @@ whole patch stack applied. Line numbers are from the audited commit.
 | F4 | A finished download is deleted when it cannot be read for the check | confirmed | fixed, 10e922b |
 | F5 | The system prompt cache can restore the state of another model | confirmed | fixed, 3ec2b4b |
 | F26 | The disk prompt cache restores the state of a model file that was replaced | confirmed | fixed, f9a3805 |
+| F29 | Gemma 4 ends the app while it loads | confirmed on a PS5 | fixed, 95ce915 |
+| F30 | The disk prompt cache is lost each time the app ends | confirmed on a PS5 | fixed, ad4d9cd |
 | F6 | The system prompt cache ignores LoRA adapters | confirmed | fixed, 0712681 |
 | F7 | A steered answer (interventions) stays in the caches and changes later answers | confirmed | fixed, 0712681 |
 | F8 | One failed read of a MoE expert ends the app | suspected | open, needs a console |
@@ -87,6 +90,17 @@ happens after `;`, for `--api-key alpha,beta`, and for the second entry of a JSO
 **F12. `scripts/apply-patches.sh:42-66`.** Run it, edit the submodule by hand, run it (it accepts the dirty tree and
 stamps it), change a patch, run it again: `git reset --hard` and `git clean` delete the edit and new files.
 
+**F29. `patches/0012` with `src/models/gemma4.cpp:643`.** Patch 0012 builds the attention mask on the GPU. Gemma 4's
+graph drops the tokens without an output before its last layers and copies their mask rows on the host, with an assert
+that the mask is in host memory. Load Gemma 4 E4B on the console: the app ends after about a minute, and only `app.log`
+says why. The tests run on the CPU, where every buffer is host memory. v0.12.0 has the same llama.cpp and the same patch;
+v0.11.0 has neither. A user of v0.12.0 can put `LLAMA_KQ_MASK_HOST=1` in `env.txt`.
+
+**F30. `server-slot-sched.cpp:945`, `~server_prompt_cache`.** Only the destructor writes the list of saved prompts
+(`ps5lm_ckpt_manifest.bin`), and a start removes every file the list does not name. On a PS5 the app ends without running
+destructors, so no saved prompt ever outlived it. The tests stopped the server with a signal it handles. The list is now
+also written when the server is idle and the saved prompts changed.
+
 ### Medium
 
 | # | Finding | Evidence | Status |
@@ -106,6 +120,7 @@ stamps it), change a patch, run it again: `git reset --hard` and `git clean` del
 | F25 | The Fleet API without a key does not check `Host` on GET (`fleet/router.py:141-153`), so a rebinding page can read `/v1/models` and `/props`. POST is refused | confirmed by its test | fixed, 164fd9e |
 | F27 | `--cors-origins` with two or more websites lets none of them in: the whole list goes into `Access-Control-Allow-Origin` (`server-http.cpp:481`), and a browser takes one name. This is an upstream bug | confirmed | fixed, c89c348 |
 | F28 | The check of each request reads the settings while loading a model writes them (`server-http.cpp:459`, `server-context.cpp:2290`). The values do not change, so nothing was seen to go wrong. This is an upstream bug | confirmed with TSan | fixed, a7e4852 |
+| F31 | The app can take a request file (`load`, `press`, ...) before its text has arrived (`ps5/app/main.cpp:299`, `scripts/ps5lm-app.sh`). A `load` then restarts the app with no model, a button press is lost | seen twice on a PS5; the cause is from reading | fixed in the script, a7819ab: 20 of 20 taken |
 
 ### Low
 
@@ -162,11 +177,11 @@ CPU work around it is small.
 
 | Idea | Gain | Memory | Risk | Decision |
 |---|---|---|---|---|
-| Draw the dashboard less often while a request runs | Unknown. The UI and the model share one GPU, and it draws 60 frames a second also when nothing changes | none | low, the page moves less smoothly | Behind `PS5LM_BUSY_FPS`, off by default. **Needs a console** |
+| Draw the dashboard less often while a request runs | On a PS5, Qwen3.5 9B, 256 greedy tokens: 40.36 tok/s (40.07 to 40.57) at 10 frames, 40.54 (40.28 to 40.67) at 1 frame, 40.22 (39.89 to 40.33) at 60 | none | low, the page moves less smoothly | Stays off by default: below 1%, and the ranges overlap |
 | Skip the JSON parse for each chunk in `activity.cpp` | At most 0.03% of a 20 ms token on the PC | none | low | Rejected, too small |
 | Read the MoE experts again after a failed read, then fail the request and not the app | Stability, not speed | none | medium | Open, see below |
 | Link time optimization | Unknown | none | high: two Mesa copies share 4,399 symbol names, and the link step checks archives by name | Rejected. Only app and llama.cpp objects could take part |
-| Smaller fixed guesses in `model_plan.cpp` (0.25 GiB for an image encoder, 0.5 GiB for `-ub 2048`) | Up to 0.75 GiB for context | gives memory back | a load that fails | **Needs a console** |
+| Smaller fixed guesses in `model_plan.cpp` (0.25 GiB for an image encoder, 0.5 GiB for `-ub 2048`) | Up to 0.75 GiB for context | gives memory back | a load that fails | Rejected after a run on a PS5: MiniCPM-V 4.7 used 3.1 GiB of 3.7 planned and Clef Flash (`-ub 2048`) 7.7 of 8.4, but Gemma 4 E4B used 7.8 of 7.1 |
 | Bigger `-ub` | Already done by the planner: +22% prompt speed on the 27B from 64 to 512 | 0.28 GiB | none | Nothing to do |
 
 ## Security notes
@@ -251,16 +266,24 @@ After the fixes, from a clean checkout of the branch:
 | llama-server under ASan, the same stress run, two rounds | 248 answers, 139 cancelled, no failed request, no report |
 | The same under TSan | 242 answers, 133 cancelled, no failed request, no report (14 before, all F22), 65 chats restored from the drive after a restart |
 
-20 of the 26 fixes have a test that fails without them. The others: F19 and F24 are in code that only builds for the console, and so is
+21 of the 29 fixes have a test that fails without them. The others: F29 needs a GPU and F31 a console, F19 and F24 are in code that only builds for the console, and so is
 the line that turns F9 on (the test starts the server with the same setting). F22 and F28 are
 shown by the TSan run above, which is not in CI, and F23 needs a folder that disappears at the right moment. The size check of F21 has no test
 either.
 
-Not run: anything on a PS5. The stress runs never saved a system prompt cache entry, so that cache was tested only by the
+The stress runs never saved a system prompt cache entry, so that cache was tested only by the
 single-client programs for F5 to F7. `src/llama-memory-hybrid-idx.cpp` (one model family) was read only in its state functions, and
 `ps5/app/dashboard.cpp` only where it starts searches and draws.
 
 ## Left open
+
+**Speed changes from one console start to the next.** Qwen3.5 9B made 56.58 tok/s (56.55 to 56.59) in the first start after
+the PS5 was turned on, and 40.1 to 40.5 in the seven later loads, with the same answers. `cb9c7e3` gives 40.08 as well, so
+this is not from the branch. Drawing is not the reason (see "Optimizations"). To check it: turn the console off and on, start
+the app once, measure, close it, start it again and measure. If the first start is always the fast one, 40% is there to win.
+
+**Gemma 4 needs more memory than planned**: 7.8 GiB used, 7.1 planned, with 4.1 GiB left at 64k. The planner's formula for
+its layers should be checked before a longer context is offered.
 
 **F8, a failed MoE read.** Suggested design: throw instead of abort, let `llama_decode` return an error, and mark the
 MoE cache as empty so that the next request reads everything again. It needs a test that makes `pread` fail on purpose, and a run on
@@ -287,6 +310,26 @@ for f in app-args.txt env.txt settings.json; do curl -s "ftp://$PS5_HOST:2121/da
 | 9 | API key | Settings, Chat, API key, "Make a new key" twice, then restart the app. `/props` without and with `-H "Authorization: Bearer $KEY"`. Open the chat page | Two different keys, the last one still there after the restart, 401 then 200, the page asks for the key, and Home and the dashboard's figures work as before | Equal keys: do not ship the setting |
 | 10 | No key in the log | `curl -s "ftp://$PS5_HOST:2121/data/PS5LM/app.log" \| grep -c "$KEY"` after test 9 | 0 | Anything else: do not ship the setting |
 | 11 | Disk cache over an update | Turn the disk prompt cache on, chat, start the new build over the old one, send the same chat | Cached tokens as before the update | None: the F26 fix drops good caches |
+
+## Console tests
+
+Run on 2026-12-24 on a PS5 Slim, software 13.60. The first build was 5d6f33d, the last one a7819ab.
+
+| # | Result |
+|---|---|
+| 1 | Pass. The app starts and Qwen3.5 9B answers |
+| 2 | No gain, the default stays: see "Optimizations" |
+| 3 | Pass. The setting is there after a restart, no `.tmp` file |
+| 4 | Pass. The app starts with `[1]` as its queue |
+| 5 | Pass. `../../x.txt`, `notes/x.txt` and `/data/PS5LM/x.txt` all land in the scratch folder |
+| 6 | Guesses stay as they are: see "Optimizations". Gemma 4 did not load at all, which is F29. With the fix it loads, reads an image and makes 44 tok/s |
+| 7 | Pass. No header for another website with the tools on or off, and its POST gets 403 |
+| 8 | Pass. 200 for the IP address, `ps5` and `ps5.local`, 403 for a public name |
+| 9 | Pass. Two different keys, the last one kept after a restart, 401 without it, 200 with it, the chat page asks for it, Home shows its figures |
+| 10 | Pass. No key in `app.log`, `llama.log` or the debug report |
+| 11 | Failed on `cb9c7e3` too: nothing outlived a restart, which is F30. With the fix 3 of 3 chats come back after a restart: 4 tokens read and not 2,847, in 32 ms and not 710 ms |
+
+Test 11 cannot show the F26 fix over an update from an older build: an older build leaves no list, so there is nothing to keep.
 
 ## Questions
 

@@ -12,7 +12,7 @@ v0.1.x are the upstream payload releases by cobanov.
   and on the API page. With a key, every request needs it (`Authorization: Bearer`), the chat page asks for it
   once, and Fleet reads it from the console. Someone who can reach the console's FTP server can read it too.
 - **`PS5LM_BUSY_FPS` in `env.txt`** draws the dashboard fewer times a second while the model answers and
-  nobody uses it. Off unless set; what it gives is not measured on a console yet.
+  nobody uses it. Off unless set: on a PS5 it gave less than 1%.
 - **USB keyboard, USB mouse, and HDMI-CEC TV remote input** on the native
   dashboard: type prompts directly with a keyboard, navigate and click pages,
   rows, hints, and dialogs with a mouse (with an auto-hiding cursor), or use a
@@ -306,6 +306,12 @@ v0.1.x are the upstream payload releases by cobanov.
   build against one CPU RPC worker, with and without flash attention.
 
 ### Fixed
+- **Gemma 4 loads again.** The app ended while Gemma 4 E4B loaded: its graph needs the attention mask in host
+  memory, and `patches/0012` made it on the GPU. v0.12.0 has this fault, v0.11.0 does not.
+- **The disk prompt cache outlives the app.** The list of saved prompts was written only by a clean end, which a
+  PS5 title never has, so each start removed them all. On a PS5 a 2,847 token chat now comes back in 32 ms after a
+  restart instead of 710 ms (Qwen3.5 0.8B).
+- `scripts/ps5lm-app.sh`: a request is no longer read before it is whole, which lost a `load` or a button press.
 - **A model file replaced by a new version no longer answers with the old one's memory.** With the disk
   prompt cache on, a file saved under the same name with the same size got the chats the old one had
   computed, and answered wrong. Such entries are now dropped. Caches that are in order are kept.
