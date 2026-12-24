@@ -1,7 +1,7 @@
 PS5LM: confine llama-server's built-in tools to LLAMA_TOOLS_ROOT (the app's scratch folder): relative paths start there, and a path outside it is taken as relative to it.
 
 diff --git a/tools/server/server-tools.cpp b/tools/server/server-tools.cpp
-index 63626ddcc..f91b7d0fd 100644
+index 0603619..c5e7993 100644
 --- a/tools/server/server-tools.cpp
 +++ b/tools/server/server-tools.cpp
 @@ -307,6 +307,12 @@ public:
@@ -17,7 +17,7 @@ index 63626ddcc..f91b7d0fd 100644
          if (!full.is_absolute()) {
              if (cwd.empty()) {
                  std::error_code ec;
-@@ -324,6 +330,15 @@ public:
+@@ -324,6 +330,26 @@ public:
          if (!full.has_filename() && full != full.root_path()) {
              full = full.parent_path();
          }
@@ -29,7 +29,41 @@ index 63626ddcc..f91b7d0fd 100644
 +            if (rel.empty() || *rel.begin() == "..") {
 +                full = (root / full.relative_path()).lexically_normal();
 +            }
++            // and a link in it that points outside is refused. Where links cannot be
++            // read (a PS5 title gets EPERM), the path above stands.
++            std::error_code ec_root, ec_full;
++            const fs::path real_root = fs::weakly_canonical(root, ec_root);
++            const fs::path real_full = fs::weakly_canonical(full, ec_full);
++            if (!ec_root && !ec_full) {
++                const fs::path real_rel = real_full.lexically_relative(real_root);
++                if (real_rel.empty() || *real_rel.begin() == "..") {
++                    throw std::runtime_error("the path leaves the tools folder: " + path);
++                }
++            }
 +        }
          return full.generic_string();
      }
  
+@@ -2111,12 +2137,17 @@ void server_tools::setup(const std::vector<std::string> & enabled_tools,
+                 params.erase("runtime");
+             }
+             auto runtime_header = get_header(req.headers, "x-tool-runtime");
++            // PS5LM: LLAMA_TOOLS_ROOT is the sandbox too, a runtime elsewhere would leave it
++            const char * tools_root = std::getenv("LLAMA_TOOLS_ROOT");
++            const bool   confined   = tools_root && *tools_root;
++            if ((runtime || confined) && !runtime_header.empty()) {
++                res->status = 403;
++                res->data   = safe_json_to_str(format_error_response(
++                    confined ? "x-tool-runtime is not allowed when LLAMA_TOOLS_ROOT is set"
++                             : "x-tool-runtime is not allowed when --tools-runtime is set", ERROR_TYPE_PERMISSION));
++                return res;
++            }
+             if (runtime) {
+-                if (!runtime_header.empty()) {
+-                    res->status = 403;
+-                    res->data   = safe_json_to_str(format_error_response("x-tool-runtime is not allowed when --tools-runtime is set", ERROR_TYPE_PERMISSION));
+-                    return res;
+-                }
+                 params["runtime"] = runtime->spec();
+             } else if (!runtime_header.empty()) {
+                 params["runtime"] = runtime_header;

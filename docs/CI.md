@@ -76,7 +76,7 @@ hash, then checked by the pinned UI fetcher's file manifest.
 | Mesa base | `1ba9874f478657ccf6da72ce55f0260164cc0bd0` |
 | Mesa after this repository's patches | `97859a72269931a8e03df0de999c6960dc21eed0` |
 | llama.cpp / UI | The checkout's gitlink revisions (verified before building) |
-| OpenGL SDK archive SHA-256 | `f93643c04c843d56143b00951df1f8042ea7706ae9f19e4e9abf158e1ead77c5` |
+| OpenGL SDK archive SHA-256 (the repacked one, see BUILDING.md) | `a3ce70a1d3278a2367c3135f034d4925dc85cc4bda30916f44aa474d37241053` |
 
 `build/native-ci/result.json` records the source pins and SHA-256 hashes of the
 packaged files after successful inspections. The title is in

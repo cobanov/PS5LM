@@ -9,6 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -51,6 +52,13 @@ std::string one_line(const std::string & s, size_t cap) {
     return out;
 }
 
+// A string field of an object, or "": json's value() throws when the field has
+// another type, and these bodies come from any client.
+std::string str(const json & j, const char * key) {
+    const auto it = j.is_object() ? j.find(key) : j.end();
+    return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
 // A message's content: text, or text parts with the images marked.
 std::string text_of(const json & content) {
     if (content.is_string()) {
@@ -59,7 +67,7 @@ std::string text_of(const json & content) {
     std::string out;
     if (content.is_array()) {
         for (const auto & part : content) {
-            const std::string type = part.value("type", "");
+            const std::string type = str(part, "type");
             if ((type == "text" || type == "input_text" || type == "output_text") && part.contains("text") &&
                 part["text"].is_string()) {
                 out += (out.empty() ? "" : " ") + part["text"].get<std::string>();
@@ -92,7 +100,7 @@ std::string asked_from(const std::string & path, const json & j) {
     for (const char * key : { "messages", "input" }) {
         if (j.contains(key) && j[key].is_array()) {
             for (auto it = j[key].rbegin(); it != j[key].rend(); ++it) {
-                if (it->is_object() && it->value("role", "") == "user" && it->contains("content")) {
+                if (str(*it, "role") == "user" && it->contains("content")) {
                     return text_of((*it)["content"]);
                 }
             }
@@ -149,7 +157,8 @@ std::string answer_from(const json & j) {
     }
     if (j.contains("error")) {
         const json & e = j["error"];
-        return "Error: " + (e.is_object() ? e.value("message", e.dump()) : e.is_string() ? e.get<std::string>() : e.dump());
+        const std::string message = e.is_string() ? e.get<std::string>() : str(e, "message");
+        return "Error: " + (message.empty() ? e.dump(-1, ' ', false, json::error_handler_t::replace) : message);
     }
     if (j.contains("answers") && j["answers"].is_object()) {
         return answers_of(j["answers"]);
@@ -168,21 +177,21 @@ std::string answer_from(const json & j) {
     }
     // OpenAI Responses: a text delta, or a whole response's message text. The
     // stream's closing events repeat the text and are left out.
-    if (j.value("type", "") == "response.output_text.delta") {
+    if (str(j, "type") == "response.output_text.delta") {
         return j.contains("delta") && j["delta"].is_string() ? j["delta"].get<std::string>() : "";
     }
-    if (j.value("object", "") == "response" && j.contains("output") && j["output"].is_array()) {
+    if (str(j, "object") == "response" && j.contains("output") && j["output"].is_array()) {
         std::string out;
         for (const auto & item : j["output"]) {
-            if (item.is_object() && item.value("type", "") == "message" && item.contains("content")) {
+            if (str(item, "type") == "message" && item.contains("content")) {
                 out += text_of(item["content"]);
             }
         }
         return out;
     }
     // Anthropic: a text delta, or a whole message's text blocks.
-    if (j.value("type", "") == "content_block_delta" && j.contains("delta") && j["delta"].is_object()) {
-        return j["delta"].value("type", "") == "text_delta" ? j["delta"].value("text", "") : "";
+    if (str(j, "type") == "content_block_delta" && j.contains("delta")) {
+        return str(j["delta"], "type") == "text_delta" ? str(j["delta"], "text") : "";
     }
     if (j.contains("content")) {
         return text_of(j["content"]);
@@ -256,7 +265,9 @@ void ps5lm_activity_data(int id, const char * data, size_t len) {
         std::lock_guard<std::mutex> lock(g_mutex);
         std::string & buf = g_partial[id];
         buf.append(data, len);
-        const bool stream = buf.rfind("data:", 0) == 0 || buf.rfind("event:", 0) == 0;
+        buf.erase(0, std::min(buf.find_first_not_of(" \r\n"), buf.size()));
+        // A stream can open with a comment (":"), the server's sign of life during a long prompt.
+        const bool stream = buf.rfind("data:", 0) == 0 || buf.rfind("event:", 0) == 0 || buf.rfind(":", 0) == 0;
         if (!stream) {
             // A whole JSON answer arrives in one piece.
             const json j = json::parse(buf, nullptr, false);

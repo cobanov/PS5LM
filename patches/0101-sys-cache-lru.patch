@@ -1,5 +1,5 @@
 diff --git a/common/arg.cpp b/common/arg.cpp
-index c006861f7..0bb1f2369 100644
+index c006861..0bb1f23 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1752,6 +1752,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -17,7 +17,7 @@ index c006861f7..0bb1f2369 100644
          {"-kvu", "--kv-unified"},
          {"-no-kvu", "--no-kv-unified"},
 diff --git a/common/common.h b/common/common.h
-index 9a5ecce7c..41106ec35 100644
+index 9a5ecce..41106ec 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -679,6 +679,7 @@ struct common_params {
@@ -29,7 +29,7 @@ index 9a5ecce7c..41106ec35 100644
      // llama-connect params
      bool        server_connect      = false;
 diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
-index bb531860c..200c65d7d 100644
+index bb53186..200c65d 100644
 --- a/tests/test-server-component.cpp
 +++ b/tests/test-server-component.cpp
 @@ -10,6 +10,8 @@
@@ -106,12 +106,12 @@ index bb531860c..200c65d7d 100644
      t.test("decision_escape", test_decision_escape);
      t.test("rerank_template", test_rerank_template);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index d3dafbf4f..f76e0b6c2 100644
+index e05e95b..8b12971 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -2190,7 +2190,8 @@ private:
-         // the system/tools prefix cache, independent of the prompt cache: it survives restarts
-         if (!params_base.sys_cache_dir.empty() && params_base.sys_cache_mib >= 0) {
+@@ -2253,7 +2253,8 @@ private:
+             SRV_WRN("%s", "cannot read a model file to tell its weights from another model's, the system prompt cache is off\n");
+         } else if (!params_base.sys_cache_dir.empty() && params_base.sys_cache_mib >= 0) {
              sys_cache = std::make_unique<server_sys_cache>(
 -                    params_base.sys_cache_dir, sys_cache_fingerprint(), params_base.sys_cache_mib);
 +                    params_base.sys_cache_dir, sys_cache_fingerprint(), params_base.sys_cache_mib,
@@ -119,7 +119,7 @@ index d3dafbf4f..f76e0b6c2 100644
          }
          SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
  
-@@ -5046,6 +5047,10 @@ private:
+@@ -5135,6 +5136,10 @@ private:
                              // stored system/tools prefix is longer than what the slot can reuse,
                              // restore it and start from there
                              if (sys_cache && slot.task->params.cache_prompt) {
@@ -131,10 +131,10 @@ index d3dafbf4f..f76e0b6c2 100644
                                      if ((int32_t) e->tokens.size() > n_past) {
                                          bool sys_ok = false;
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index c3777b556..0a3add07a 100644
+index 9c62d8b..3bd60b9 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
-@@ -5664,13 +5664,14 @@ std::string sys_hex64(uint64_t v) {
+@@ -5673,13 +5673,14 @@ std::string sys_hex64(uint64_t v) {
  
  } // namespace
  
@@ -150,7 +150,7 @@ index c3777b556..0a3add07a 100644
  
      std::error_code ec;
      std::filesystem::create_directories(dir, ec);
-@@ -5680,6 +5681,7 @@ server_sys_cache::server_sys_cache(std::string dir_, uint64_t fp_, int32_t limit
+@@ -5689,6 +5690,7 @@ server_sys_cache::server_sys_cache(std::string dir_, uint64_t fp_, int32_t limit
          return;
      }
      scan();
@@ -158,7 +158,7 @@ index c3777b556..0a3add07a 100644
      SRV_INF("system cache: %zu prefix state(s) in %s for fp %s\n", entries.size(), dir.c_str(), sys_hex64(fp).c_str());
  }
  
-@@ -5728,14 +5730,26 @@ void server_sys_cache::scan() {
+@@ -5737,14 +5739,26 @@ void server_sys_cache::scan() {
          e.size_dft = (size_t) hdr.size_dft;
          e.hash_seq = hdr.hash_tgt;
          e.hash_dft = hdr.hash_dft;
@@ -188,7 +188,7 @@ index c3777b556..0a3add07a 100644
  }
  
  bool server_sys_cache::has(const llama_tokens & tokens) const {
-@@ -5771,11 +5785,69 @@ const server_sys_cache_entry * server_sys_cache::find(const server_tokens & toke
+@@ -5780,11 +5794,69 @@ const server_sys_cache_entry * server_sys_cache::find(const server_tokens & toke
      return best;
  }
  
@@ -258,7 +258,7 @@ index c3777b556..0a3add07a 100644
          return true;
      }
  
-@@ -5880,6 +5952,7 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
+@@ -5889,6 +5961,7 @@ bool server_sys_cache::save(const llama_tokens & tokens, llama_context * ctx_tgt
      e.size_dft = size_dft;
      e.hash_seq = hash_tgt;
      e.hash_dft = hash_dft;
@@ -266,7 +266,7 @@ index c3777b556..0a3add07a 100644
      entries.push_back(std::move(e));
      enforce_limits();
  
-@@ -5939,33 +6012,43 @@ bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context
+@@ -5948,33 +6021,43 @@ bool server_sys_cache::load(const server_sys_cache_entry & entry, llama_context
  }
  
  void server_sys_cache::enforce_limits() {
@@ -331,7 +331,7 @@ index c3777b556..0a3add07a 100644
      }
  }
 diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
-index 9da9cecc4..6e0eb7bfe 100644
+index 9da9cec..6e0eb7b 100644
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
 @@ -7,6 +7,7 @@

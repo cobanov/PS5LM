@@ -1,5 +1,5 @@
 diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
-index 9f9393f98..107997447 100644
+index 9f9393f..1079974 100644
 --- a/tools/server/CMakeLists.txt
 +++ b/tools/server/CMakeLists.txt
 @@ -29,6 +29,8 @@ add_library(${TARGET} STATIC
@@ -12,7 +12,7 @@ index 9f9393f98..107997447 100644
  
  if (BUILD_SHARED_LIBS)
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index bfade25d7..7d1ed3ae9 100644
+index 89f884e..f9057be 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -335,6 +335,13 @@ struct server_slot {
@@ -43,7 +43,17 @@ index bfade25d7..7d1ed3ae9 100644
          task_prev = std::move(task);
          task.reset();
  
-@@ -1060,6 +1074,9 @@ public:
+@@ -680,7 +694,8 @@ struct server_slot {
+ 
+             // do not keep context of the child slots - the parent's context is enough
+             // nor of the stateless slots - no task ever reuses it
+-            if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
++            // PS5LM: nor one an intervention changed - it answers for another model
++            if (task->is_child() || task->params.introspect.want_interventions() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
+                 prompt_clear();
+             }
+ 
+@@ -1060,6 +1075,9 @@ public:
  
      server_decision_context decision;
  
@@ -53,7 +63,7 @@ index bfade25d7..7d1ed3ae9 100644
      server_queue    queue_tasks;
      server_response queue_results;
  
-@@ -1129,6 +1146,14 @@ private:
+@@ -1129,6 +1147,14 @@ private:
      int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
      int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
  
@@ -68,7 +78,7 @@ index bfade25d7..7d1ed3ae9 100644
      int n_empty_consecutive = 0;
  
      std::unique_ptr<server_prompt_cache> prompt_cache;
-@@ -1323,11 +1348,33 @@ private:
+@@ -1323,11 +1349,33 @@ private:
              params_base.load_progress_callback_user_data = &load_progress_text;
          }
  
@@ -103,7 +113,7 @@ index bfade25d7..7d1ed3ae9 100644
          if (model_tgt == nullptr) {
              SRV_ERR("failed to load model, '%s'\n", params_base.model.path.c_str());
              return false;
-@@ -1340,6 +1387,13 @@ private:
+@@ -1340,6 +1388,13 @@ private:
  
          vocab = llama_model_get_vocab(model_tgt);
  
@@ -117,7 +127,7 @@ index bfade25d7..7d1ed3ae9 100644
          try {
              decision.init(model_tgt);
          } catch (const std::exception & e) {
-@@ -2416,6 +2470,27 @@ private:
+@@ -2407,6 +2462,27 @@ private:
  
          res->generation_params = slot.task->params; // copy the parameters
  
@@ -145,7 +155,7 @@ index bfade25d7..7d1ed3ae9 100644
          queue_results.send(std::move(res));
      }
  
-@@ -3599,13 +3674,35 @@ private:
+@@ -3590,13 +3666,35 @@ private:
          int32_t off_next = 0;
          int32_t n_batch = llama_n_batch(ctx_tgt);
          for (int32_t off = 0; off < batch.size(); off = off_next) {
@@ -183,7 +193,7 @@ index bfade25d7..7d1ed3ae9 100644
  #ifdef DEBUG_TIMINGS
                  llama_synchronize(ctx_tgt);
  #endif
-@@ -4431,13 +4528,21 @@ private:
+@@ -4424,13 +4522,21 @@ private:
                              break;
                          }
  
@@ -206,7 +216,7 @@ index bfade25d7..7d1ed3ae9 100644
                              /* is_prompt = */ true);
                          if (!slot.task->decision.order.empty()) {
                              batch.set_decision_order(batch.size() - 1, slot.task->decision.order[slot.prompt.n_tokens()]);
-@@ -4750,6 +4855,159 @@ private:
+@@ -4743,6 +4849,159 @@ private:
          return true;
      }
  
@@ -366,7 +376,7 @@ index bfade25d7..7d1ed3ae9 100644
      void post_decode(int32_t n_batch_tokens, int32_t off) {
          // for checking if a given batch index is inside the current sub-batch
          auto is_inside_view = [&](int32_t idx) {
-@@ -5339,6 +5597,34 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5332,6 +5591,34 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
  
              task.apply_chat_session(chat_session);
  
@@ -401,7 +411,7 @@ index bfade25d7..7d1ed3ae9 100644
              task.id_slot = json_value(data, "id_slot", -1);
              sse_ping_interval = task.params.sse_ping_interval;
  
-@@ -6464,6 +6750,49 @@ void server_routes::init_routes() {
+@@ -6457,6 +6744,49 @@ void server_routes::init_routes() {
          return handle_embeddings_impl(req, TASK_RESPONSE_TYPE_OAI_EMBD);
      };
  
@@ -452,7 +462,7 @@ index bfade25d7..7d1ed3ae9 100644
          return handle_rerank_impl(req);
      };
 diff --git a/tools/server/server-context.h b/tools/server/server-context.h
-index 2c91d53a4..cf2b97f96 100644
+index 2c91d53..cf2b97f 100644
 --- a/tools/server/server-context.h
 +++ b/tools/server/server-context.h
 @@ -141,6 +141,8 @@ struct server_routes {
@@ -466,7 +476,7 @@ index 2c91d53a4..cf2b97f96 100644
  
 diff --git a/tools/server/server-introspect.cpp b/tools/server/server-introspect.cpp
 new file mode 100644
-index 000000000..af9c2ee80
+index 0000000..af9c2ee
 --- /dev/null
 +++ b/tools/server/server-introspect.cpp
 @@ -0,0 +1,624 @@
@@ -1096,7 +1106,7 @@ index 000000000..af9c2ee80
 +}
 diff --git a/tools/server/server-introspect.h b/tools/server/server-introspect.h
 new file mode 100644
-index 000000000..a80f7e1d7
+index 0000000..a80f7e1
 --- /dev/null
 +++ b/tools/server/server-introspect.h
 @@ -0,0 +1,205 @@
@@ -1306,7 +1316,7 @@ index 000000000..a80f7e1d7
 +    }
 +};
 diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
-index ccae2458b..8adec7a80 100644
+index ccae245..8adec7a 100644
 --- a/tools/server/server-schema.cpp
 +++ b/tools/server/server-schema.cpp
 @@ -189,6 +189,17 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
@@ -1328,7 +1338,7 @@ index ccae2458b..8adec7a80 100644
          ->set_desc("Return probabilities of top n_probs tokens after applying the sampling chain"));
  
 diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
-index 595e57ffb..799970ede 100644
+index 595e57f..799970e 100644
 --- a/tools/server/server-task.cpp
 +++ b/tools/server/server-task.cpp
 @@ -351,6 +351,10 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
@@ -1343,7 +1353,7 @@ index 595e57ffb..799970ede 100644
  }
  
 diff --git a/tools/server/server-task.h b/tools/server/server-task.h
-index 234cd36e1..f6517df30 100644
+index 234cd36..f6517df 100644
 --- a/tools/server/server-task.h
 +++ b/tools/server/server-task.h
 @@ -11,6 +11,7 @@
@@ -1378,10 +1388,10 @@ index 234cd36e1..f6517df30 100644
      bool               verbose  = false;
      task_response_type res_type = TASK_RESPONSE_TYPE_NONE;
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index fabf0a041..9fe2e83fb 100644
+index e022355..adfb30c 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -204,6 +204,9 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
+@@ -205,6 +205,9 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
      ctx_http.post("/v1/systemone",             ex_wrapper(routes.post_systemone));
      ctx_http.post("/tokenize",                 ex_wrapper(routes.post_tokenize));
      ctx_http.post("/detokenize",               ex_wrapper(routes.post_detokenize));
@@ -1391,7 +1401,7 @@ index fabf0a041..9fe2e83fb 100644
      ctx_http.post("/apply-template",           ex_wrapper(routes.post_apply_template));
      // token counting
      ctx_http.post("/chat/completions/input_tokens",    ex_wrapper(routes.post_chat_completions_tok));
-@@ -542,6 +545,8 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
+@@ -537,6 +540,8 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
      routes.post_systemone              = models_routes->proxy_post;
      routes.post_tokenize               = models_routes->proxy_post;
      routes.post_detokenize             = models_routes->proxy_post;

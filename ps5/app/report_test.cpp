@@ -37,6 +37,15 @@ int main() {
            "22:56:01 ps5lm-app: arg --api-key\n22:56:01 ps5lm-app: arg [removed]\n22:56:01 ps5lm-app: arg --port");
     expect("--hf-token\nhf_abcdefghijklmnopqrstuvwxyz0123456789\n-m\nx.gguf", "--hf-token\n[removed]\n-m\nx.gguf");
     expect("--api-key-file /data/PS5LM/key.txt", "--api-key-file [removed]");
+    // Several keys, and punctuation inside one.
+    expect("--api-key first,second;third --port 8081", "--api-key [removed] --port 8081");
+    expect("password=ab,cd;ef)g next", "password=[removed] next");
+    expect("(token=abc)", "(token=[removed])");
+    expect(R"("api_key": ["one", "two]x"], "port": 8081)", R"("api_key": [removed], "port": 8081)");
+    expect(R"("password": "a\"b", "port": 1)", R"("password": "[removed]", "port": 1)");
+    // A name and password in an address.
+    expect("proxy https://me:hunter2@host.lan:81/x?y=1", "proxy https://[removed]@host.lan:81/x?y=1");
+    expect_kept("see https://huggingface.co/a/b and mail a@b.c");
 
     // Headers and key-value pairs.
     expect("Authorization: Bearer abc.def.ghi", "Authorization: [removed]");

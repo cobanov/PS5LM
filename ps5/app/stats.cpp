@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #ifdef __PROSPERO__
@@ -119,6 +120,10 @@ int usable_cpus() {
     return n ? (int) n : 1;
 }
 
+std::mutex  g_key_mutex;
+int         g_key_port = 0;
+std::string g_key;
+
 // A JSON integer after "key": in the first slot of /slots (one slot runs).
 long json_int(const std::string & text, const char * key) {
     const std::string k = std::string("\"") + key + "\":";
@@ -127,6 +132,12 @@ long json_int(const std::string & text, const char * key) {
 }
 
 }  // namespace
+
+void set_server_key(int port, const std::string & key) {
+    std::lock_guard<std::mutex> lock(g_key_mutex);
+    g_key_port = port;
+    g_key      = key;
+}
 
 std::string http_get(int port, const char * path, int timeout_s) { return http_post(port, path, {}, timeout_s); }
 
@@ -152,6 +163,12 @@ std::string http_post(int port, const char * path, const std::string & body, int
     std::string out;
     if (connect(fd, (sockaddr *) &addr, sizeof(addr)) == 0) {
         std::string req = std::string(body.empty() ? "GET " : "POST ") + path + " HTTP/1.0\r\nHost: localhost\r\n";
+        {
+            std::lock_guard<std::mutex> lock(g_key_mutex);
+            if (port == g_key_port && !g_key.empty()) {
+                req += "Authorization: Bearer " + g_key + "\r\n";
+            }
+        }
         if (!body.empty()) {
             req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
         }

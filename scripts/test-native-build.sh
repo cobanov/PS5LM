@@ -246,8 +246,23 @@ export PS5_OPENGL_SDK="$glsdk"
     echo 'title-check: remove custom source-tree browser assets or use a clean checkout' >&2; exit 2;
 }
 rm -rf -- "$root/build/app-ps5/llama/ui/apps/chat/dist" "$root/build/app-ps5/llama/tools/ui/dist"
+# Release builds use the UI at the pinned llama.cpp commit and its lockfile.
+# No floating prebuilt assets or fallback downloads are allowed.
+export PS5LM_RELEASE_UI="${PS5LM_RELEASE_UI:-OFF}"
+if [[ "$PS5LM_RELEASE_UI" == ON ]]; then
+    chat="$llama/ui/apps/chat"
+    (
+        cd "$chat"
+        npm ci --no-fund --no-audit
+        LLAMA_UI_OUT_DIR="$chat/dist" npm run build
+    )
+    test -s "$chat/dist/index.html"
+fi
 export PS5LM_PREBUILT_UI=OFF
 run_with_timeout 1800 bash scripts/build-app.sh
+if [[ "$PS5LM_RELEASE_UI" == ON ]]; then
+    grep -q 'LLAMA_UI_HAS_ASSETS 1' "$root/build/app-ps5/llama/ui/apps/chat/ui.h"
+fi
 if [[ -f tests/disk_cache_v2_test.cpp && -f "$llama/tools/server/server-disk-io.h" ]]; then
     clang++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -I"$llama/tools/server" \
         tests/disk_cache_v2_test.cpp -o "$output/tools/disk_cache_v2_test"
@@ -260,6 +275,7 @@ bash "$vk/tools/inspect.sh" "$app/eboot.bin"
 "$vk/build/host/ps5-native-tool" self --inspect --file "$app/eboot.bin"
 python3 - "$output" "$app" "$mesa_base" "$mesa_patched" "$ui_revision" "$llama_revision" "$vk_revision" "$sdk_revision" "$root" <<'PY'
 import hashlib
+import os
 import json
 from pathlib import Path
 import sys
@@ -278,7 +294,8 @@ result = {
     'ps5_payload_sdk_revision': sys.argv[8],
     # The title heap is the pinned SDK's with these applied (patches/sdk).
     'ps5_payload_sdk_heap_patches_sha256': {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sdk_patches},
-    'optional_browser_ui': 'omitted; native console dashboard is built',
+    'optional_browser_ui': ('built from pinned llama.cpp' if os.environ.get('PS5LM_RELEASE_UI') == 'ON'
+                            else 'omitted; native console dashboard is built'),
     'files_sha256': {name: hashlib.sha256((app / name).read_bytes()).hexdigest() for name in files},
 }
 (output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')

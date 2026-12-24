@@ -4,8 +4,11 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdio>
 #include <fstream>
 #include <limits>
+#include <random>
+#include <unistd.h>
 
 namespace ps5lm {
 
@@ -45,6 +48,34 @@ void read_string(const nlohmann::json & j, const char * key, std::string & out) 
 
 }  // namespace
 
+std::string make_api_key() {
+    static const char letters[] = "abcdefghijkmnpqrstuvwxyz23456789";  // 32: no l, o, 0 or 1
+    std::string key;
+    try {
+        std::random_device random;
+        while (key.size() < 24) {
+            key += letters[random() % 32];
+        }
+    } catch (const std::exception &) {
+        return {};
+    }
+    // The same number each time is not a key.
+    return key.find_first_not_of(key[0]) == std::string::npos ? std::string() : key;
+}
+
+std::string own_api_key(const Settings & s, const std::vector<std::string> & args, const std::string & env) {
+    std::string keys = s.api_key;
+    for (size_t i = 0; keys.empty() && i + 1 < args.size(); ++i) {
+        if (args[i] == "--api-key") {
+            keys = args[i + 1];
+        }
+    }
+    if (keys.empty()) {
+        keys = env;
+    }
+    return keys.substr(0, keys.find(','));
+}
+
 Settings load_settings(const char * path) {
     Settings      s;
     std::ifstream in(path);
@@ -63,6 +94,7 @@ Settings load_settings(const char * path) {
     read_u32(j, "disk_cache_mib", s.disk_cache_mib);
     read_bool(j, "sounds", s.sounds);
     read_bool(j, "tools", s.tools);
+    read_string(j, "api_key", s.api_key);
     read_bool(j, "introspect", s.introspect);
     read_u32(j, "scratch_limit_gib", s.scratch_limit_gib);
     read_string(j, "download_dir", s.download_dir);
@@ -84,6 +116,8 @@ Settings load_settings(const char * path) {
     if (s.disk_cache != "off" && s.disk_cache != "auto" && s.disk_cache != "on") {
         s.disk_cache = defaults.disk_cache;
     }
+    // One typed into the file: only what a header and the server's list of keys can hold.
+    std::erase_if(s.api_key, [](char c) { return c <= ' ' || c > '~' || c == ',' || c == '"'; });
     if (s.download_dir.empty()) {
         s.download_dir = defaults.download_dir;
     }
@@ -95,12 +129,33 @@ bool save_settings(const char * path, const Settings & s) {
         { "auto_load", s.auto_load }, { "default_model", s.default_model }, { "ctx_cap", s.ctx_cap },
         { "kv_type", s.kv_type },     { "disk_cache", s.disk_cache }, { "disk_cache_mib", s.disk_cache_mib },
         { "sounds", s.sounds },       { "tools", s.tools },
-        { "introspect", s.introspect },
+        { "api_key", s.api_key },     { "introspect", s.introspect },
         { "scratch_limit_gib", s.scratch_limit_gib }, { "download_dir", s.download_dir },
         { "report_kernel_log", s.report_kernel_log }, { "report_explained", s.report_explained },
     };
-    std::ofstream out(path);
-    out << j.dump(2) << "\n";
+    // A file name that is not UTF-8 gets replacement characters: dump() would throw.
+    return write_whole(path, j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n");
+}
+
+bool write_whole(const std::string & path, const std::string & text) {
+    const std::string part = path + ".tmp";
+    std::FILE * f = std::fopen(part.c_str(), "wb");
+    bool ok = f && std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    // On the drive before the rename, or a power loss could leave the new name empty.
+    ok = f && std::fflush(f) == 0 && fsync(fileno(f)) == 0 && ok;
+    ok = f && std::fclose(f) == 0 && ok;
+    if (!ok) {
+        std::remove(part.c_str());
+        return false;
+    }
+    if (std::rename(part.c_str(), path.c_str()) == 0) {
+        return true;
+    }
+    // A drive that does not rename over a file: written in place, as before.
+    std::remove(part.c_str());
+    std::ofstream out(path, std::ios::binary);
+    out << text;
+    out.close();
     return (bool) out;
 }
 

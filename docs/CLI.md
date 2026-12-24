@@ -119,7 +119,12 @@ aider --openai-api-base http://192.168.1.19:8081/v1 --openai-api-key ps5lm --mod
 ## Anything else
 
 Point an OpenAI-compatible client at `http://192.168.1.19:8081/v1` with any
-API key and any model name.
+API key and any model name. If you made a key in **Settings > Chat > API key**, use that
+one, here and in the examples above (`ANTHROPIC_AUTH_TOKEN` for Claude Code).
+
+Use the console's IP address or a local name such as `ps5.local`. Without a key it refuses a
+public domain name, and pages of other websites in any case; `LLAMA_ARG_CORS_ORIGINS` in
+[BUILDING.md](BUILDING.md) allows them.
 
 ## Checked on the console
 

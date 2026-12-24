@@ -30,6 +30,7 @@ import contextlib
 import hmac
 import http.client
 import http.server
+import ipaddress
 import json
 import re
 import socket
@@ -58,6 +59,23 @@ class NoRoute(Exception):
 
 class _Unreachable(Exception):
     pass
+
+
+_LOCAL_SUFFIXES = ('.localhost', '.local', '.lan', '.internal', '.home.arpa')
+
+
+def _local_name(host):
+    """Whether a Host header is empty, an IP address, or a name that nobody can point
+    at this machine from the public DNS (host.docker.internal is how a container
+    reaches it): no other site's page can be served under those."""
+    try:
+        name = (urllib.parse.urlsplit('//' + host).hostname or '').rstrip('.')
+        if '.' not in name and ':' not in name or name.endswith(_LOCAL_SUFFIXES):
+            return True
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
 
 
 def handler_for(fleet):
@@ -99,8 +117,17 @@ def handler_for(fleet):
             """Without a key, refuse what a web page on another site sends: browsers
             put the page's origin on such requests. The API's own pages (llama-server's
             chat page, opened on loopback) and clients that are not browsers pass."""
+            if fleet.api_key():
+                return True
+            # Nor a page whose own name was pointed at this machine (DNS rebinding): to the
+            # browser that is the same site, so a GET carries no origin, only the name.
+            if not _local_name(self.headers.get('Host', '')):
+                self._error(403, 'This API has no key, so it answers to a local name or address only; '
+                                 'set an API key to use it under this one', 'permission_error')
+                self.close_connection = True
+                return False
             origin = self.headers.get('Origin')
-            if origin is None or fleet.api_key():
+            if origin is None:
                 return True
             parts = urllib.parse.urlsplit(origin)
             if (parts.scheme in ('http', 'https') and parts.hostname in _LOOPBACK

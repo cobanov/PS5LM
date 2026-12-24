@@ -32,6 +32,9 @@ import urllib.request
 HOST = os.environ.get("PS5_HOST") or sys.exit("bench-ubatch: set PS5_HOST to the console's address")
 FTP_PORT = int(os.environ.get("PS5_FTP_PORT", "2121"))
 API = "http://%s:8081" % HOST
+HEADERS = {"Content-Type": "application/json"}
+if os.environ.get("PS5LM_API_KEY"):  # the key in the app's Settings, when one is set
+    HEADERS["Authorization"] = "Bearer " + os.environ["PS5LM_API_KEY"]
 DATA = "/data/PS5LM"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROMPT_TOKENS, GENERATE = 2048, 128
@@ -68,7 +71,7 @@ def remove(name):
 
 
 def post(path, body, timeout=3600):
-    req = urllib.request.Request(API + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    req = urllib.request.Request(API + path, json.dumps(body).encode(), HEADERS)
     return json.load(urllib.request.urlopen(req, timeout=timeout))
 
 

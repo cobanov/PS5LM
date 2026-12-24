@@ -57,6 +57,7 @@ DATA = '/data/PS5LM'
 WORKER_FILE = f'{DATA}/fleet-worker.txt'
 ARGS_FILE = f'{DATA}/app-args.txt'
 ENV_FILE = f'{DATA}/env.txt'       # switches PS5LM sets at start, one NAME=value a line
+SETTINGS_FILE = f'{DATA}/settings.json'
 LOG_FILE = f'{DATA}/app.log'       # PS5LM's log, started anew each time it starts
 CACHE_DIR = f'{DATA}/rpc-cache'    # the worker's weight cache (PS5LM_RPC_CACHE_GB)
 ACK = 'I_UNDERSTAND_RPC_IS_UNAUTHENTICATED'
@@ -170,7 +171,10 @@ def port_open(address, port, timeout=0.6):
     return port_probe(address, port, timeout) == 'open'
 
 
-def http_json(url, path, timeout=3):
+console_keys = {}            # address: the API key PS5LM there asks for (its Settings)
+
+
+def http_json(url, path, timeout=3, key=''):
     """GET a JSON document from a llama-server: (status, data); (0, None) when unreachable."""
     base = urllib.parse.urlsplit(url)
     if base.scheme not in ('http', 'https') or not base.hostname:
@@ -179,7 +183,8 @@ def http_json(url, path, timeout=3):
     connection = (http.client.HTTPSConnection if secure else http.client.HTTPConnection)(
         base.hostname, base.port or (443 if secure else 80), timeout=timeout)
     try:
-        connection.request('GET', base.path.rstrip('/') + path)
+        connection.request('GET', base.path.rstrip('/') + path,
+                           headers={'Authorization': f'Bearer {key}'} if key else {})
         response = connection.getresponse()
         body = response.read(1 << 20)
         try:
@@ -192,14 +197,17 @@ def http_json(url, path, timeout=3):
         connection.close()
 
 
-def server_info(url):
-    """A llama-server's state: ready, loading or down, its model file and slot count."""
+def server_info(url, key=''):
+    """A llama-server's state: ready, locked (it wants another key), loading or down,
+    its model file and slot count."""
     status, _ = http_json(url, '/health')
     if status == 503:
         return dict(state='loading')
     if status != 200:
         return dict(state='down')
-    _, props = http_json(url, '/props')
+    status, props = http_json(url, '/props', key=key)
+    if status == 401:
+        return dict(state='locked')
     props = props if isinstance(props, dict) else {}
     return dict(state='ready', model=props.get('model_path', ''), slots=props.get('total_slots'))
 
@@ -218,7 +226,13 @@ def ps5_mode(address, worker_port=WORKER_PORT):
         return dict(mode='worker', busy=True)
     if not ftp and not port_open(address, APP_PORT):
         return dict(mode='offline')
-    info = server_info(f'http://{address}:{APP_PORT}')
+    url = f'http://{address}:{APP_PORT}'
+    info = server_info(url, console_keys.get(address, ''))
+    if info['state'] == 'locked':
+        console_keys[address] = console_key(address)
+        info = server_info(url, console_keys[address])
+    if info['state'] == 'locked':
+        return dict(mode='serving', model='', slots=None)
     if info['state'] == 'ready':
         return dict(mode='serving', model=info.get('model', ''), slots=info.get('slots'))
     if info['state'] == 'loading':
@@ -259,6 +273,15 @@ def read_text(address, path, limit=1 << 20):
     """A small text file from the console, or '' when it is not there."""
     with console_ftp(address) as ftp:
         return get_text(ftp, path, limit)
+
+
+def console_key(address):
+    """The API key set in PS5LM's Settings, or ''."""
+    try:
+        key = json.loads(read_text(address, SETTINGS_FILE)).get('api_key', '')
+    except (OSError, EOFError, ftplib.Error, ValueError, AttributeError):
+        return ''
+    return key if isinstance(key, str) and key.isascii() and key.isprintable() else ''
 
 
 def get_head(ftp, path, size=4096):
