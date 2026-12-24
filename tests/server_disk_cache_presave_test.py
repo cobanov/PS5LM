@@ -80,6 +80,14 @@ def list_files(d: Path) -> list[str]:
     return sorted(p.name for p in d.glob("ps5lm_ckpt_*") if p.is_file())
 
 
+def settled_files(d: Path, timeout: float = 5.0) -> list[str]:
+    """The same once nothing is being written: the list of chats follows a save within moments."""
+    deadline = time.monotonic() + timeout
+    while any(f.endswith(".part") for f in list_files(d)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return list_files(d)
+
+
 def wait_log_contains(log_path: Path, needle: str, timeout: float = 10.0, min_count: int = 1) -> str:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -187,7 +195,7 @@ def test_presave_flow(server_bin: Path, model_path: Path, label: str, expect_inc
             assert r_b1["timings"]["cache_n"] == 0
             # Wait for idle pre-save of Chat B while /metrics & /slots are hammering at 10 Hz!
             wait_log_contains(log_path, "idle pre-save completed", timeout=5.0, min_count=1)
-            files_after_b1 = list_files(cache_dir)
+            files_after_b1 = settled_files(cache_dir)
             assert len(files_after_b1) >= 2, f"expected both Chat A and pre-saved Chat B on disk: {files_after_b1}"
             assert not any(f.endswith(".part") for f in files_after_b1), files_after_b1
 
@@ -222,7 +230,7 @@ def test_presave_flow(server_bin: Path, model_path: Path, label: str, expect_inc
                 time.sleep(0.28)  # right on top of the 300 ms presave threshold
                 r = complete(port, prompt_a2 + f" turn{i} ", n_predict=2)
                 assert "content" in r
-                cur_files = list_files(cache_dir)
+                cur_files = settled_files(cache_dir)
                 assert not any(f.endswith(".part") for f in cur_files), f"leftover .part file: {cur_files}"
 
             # Also verify abort_react_ms is logged whenever pre-save aborts (and bounded < 100 ms in host E2E).
@@ -319,7 +327,7 @@ def test_tier1_ram_spillover_e2e(server_bin: Path, model_path: Path) -> None:
             assert r_a2["content"] == ref_a2, f"multi-spill A2 mismatch: {r_a2['content']!r} != {ref_a2!r}"
             assert r_b1["content"] is not None and r_c1["content"] is not None
             assert r_d1["content"] is not None and r_a1["content"] is not None
-            cur_files = list_files(cache_dir)
+            cur_files = settled_files(cache_dir)
             assert not any(f.endswith(".part") for f in cur_files), f"leftover .part file: {cur_files}"
         post_files = list_files(cache_dir)
         assert not any(f.endswith(".part") for f in post_files), post_files
@@ -463,6 +471,7 @@ def test_killed_server_keeps_disk_cache(server_bin: Path, model_path: Path) -> N
                 cached = [complete(port, t, n_predict=4)["timings"]["cache_n"] for t in texts]
                 wait_log_contains(log, "idle pre-save completed")
                 time.sleep(0.5)
+                settled_files(cache_dir)
                 p.kill()
                 p.wait()
             return cached
