@@ -69,7 +69,7 @@ index 9c64a5c..b721ea4 100644
          t_start = ggml_time_us();
      }
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 591c25d..0b27a03 100644
+index 591c25d..3d08d4e 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -633,6 +633,9 @@ struct server_slot {
@@ -314,7 +314,7 @@ index 591c25d..0b27a03 100644
          metrics.init();
  
          if (params_base.cache_idle_slots) {
-@@ -2201,6 +2379,96 @@ private:
+@@ -2201,6 +2379,100 @@ private:
          return res;
      }
  
@@ -405,13 +405,17 @@ index 591c25d..0b27a03 100644
 +                min_rem_ms = (min_rem_ms < 0) ? backoff_ms : std::min(min_rem_ms, backoff_ms);
 +            }
 +        }
++        if (prompt_cache->is_shadow_spill_active()) {
++            return (min_rem_ms < 0) ? 100 : std::min<int64_t>(min_rem_ms, 100);
++        }
++        prompt_cache->save_manifest_if_changed();
 +        return min_rem_ms;
 +    }
 +
      // call only when the task is sure to launch on the slot
      void update_prompt_cache(server_slot & slot, const server_task & task) {
          SRV_TRC("%s", "updating prompt cache\n");
-@@ -3599,7 +3867,7 @@ private:
+@@ -3599,7 +3871,7 @@ private:
                      res->id                  = task.id;
                      res->n_processing_slots  = n_processing_slots;
                      res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
@@ -1205,7 +1209,7 @@ index f9d66be..a03b993 100644
      // for example: register order cb0, cb1, cb2
      // entering sleep: queue.sleeping = true --> cb0(true) --> cb1(true) --> cb2(true)
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index aae2361..e7ab613 100644
+index aae2361..ed4bae0 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -8,15 +8,18 @@
@@ -2627,15 +2631,15 @@ index aae2361..e7ab613 100644
 +                    kind, pmin, pmax, meta_sz, tens_sz,
 +                    meta_out, hash_out, bytes_out, /*async_finish=*/false,
 +                    should_abort, &part_aborted, kAbortSlabCap);
-+        }
-+        if (part_aborted) {
-+            any_aborted.store(true, std::memory_order_release);
          }
 -        async_disk_stream_writer aw(slot_sz, /*max_slots=*/2, channel);
 -        return write_park_part_file(
 -                aw, path, ctx_tgt, id_slot, part, base,
 -                kind, pmin, pmax, meta_sz, tens_sz,
 -                meta_out, hash_out, bytes_out, /*async_finish=*/false);
++        if (part_aborted) {
++            any_aborted.store(true, std::memory_order_release);
++        }
 +        return ok;
      };
  
@@ -2783,10 +2787,10 @@ index aae2361..e7ab613 100644
 -                    &dft_raw_size, &dft_hash, &dft_bytes, /*async_finish=*/false);
 +                    &dft_raw_size, &dft_hash, &dft_bytes, /*async_finish=*/false,
 +                    should_abort, &dft_aborted, kAbortSlabCap);
-+        }
+         }
 +        if (dft_aborted) {
 +            any_aborted.store(true, std::memory_order_release);
-         }
++        }
 +    } else if (need_dft && should_abort && should_abort()) {
 +        any_aborted.store(true, std::memory_order_release);
 +        dft_ok = false;
@@ -3557,7 +3561,7 @@ index aae2361..e7ab613 100644
  
      SRV_TRC(" - cache state: %zu prompts, RAM %.3f MiB + disk %.3f MiB (limits: RAM %.3f MiB, disk %.3f MiB, %zu tokens, %zu est)\n",
              states.size(), ram_size() / (1024.0 * 1024.0), disk_size() / (1024.0 * 1024.0),
-@@ -3696,6 +4748,738 @@ void server_prompt_cache::update() {
+@@ -3696,6 +4748,756 @@ void server_prompt_cache::update() {
      }
  }
  
@@ -3925,6 +3929,24 @@ index aae2361..e7ab613 100644
 +    }
 +    metrics_.bytes_written.fetch_add(image.size(), std::memory_order_relaxed);
 +    return true;
++}
++
++void server_prompt_cache::save_manifest_if_changed() {
++    if (!manifest_enabled_ || disk_disabled) {
++        return;
++    }
++    std::vector<uint64_t> ids = { next_disk_id };
++    for (const auto & st : states) {
++        if (st.on_disk()) {
++            ids.push_back(st.id);
++        }
++    }
++    if (ids != manifest_ids_) {
++        manifest_ids_ = std::move(ids);
++        if (!save_manifest()) {
++            SRV_WRN("%s", "prompt-cache: the list of saved prompts could not be written\n");
++        }
++    }
 +}
 +
 +bool server_prompt_cache::load_manifest(std::unordered_set<std::string> & keep_files) {
@@ -4297,7 +4319,7 @@ index aae2361..e7ab613 100644
  // server_slot_sched
  //
 diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
-index 67a4481..538feac 100644
+index 67a4481..50cc977 100644
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
 @@ -6,9 +6,14 @@
@@ -4539,7 +4561,7 @@ index 67a4481..538feac 100644
      ~server_prompt_cache();
  
      server_prompt_cache(const server_prompt_cache &) = delete;
-@@ -390,8 +487,20 @@ struct server_prompt_cache {
+@@ -390,8 +487,23 @@ struct server_prompt_cache {
  
      server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
  
@@ -4552,6 +4574,9 @@ index 67a4481..538feac 100644
 +    server_disk_cache_metrics_snapshot snapshot_metrics() const;
 +    void record_presave_result(bool saved, bool aborted, double react_ms);
 +    bool save_manifest(std::unordered_set<uint64_t> * persisted_ids = nullptr);
++    // writes the manifest when the entries on disk are not the ones it lists, so that a process that ends
++    // without the destructor keeps them
++    void save_manifest_if_changed();
 +
      bool save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
 -              const std::vector<uint8_t> * tail_spec = nullptr);
@@ -4561,7 +4586,7 @@ index 67a4481..538feac 100644
  
      // lora_new: the lora config of the new prompt, the states made with another config are skipped
      bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
-@@ -399,6 +508,41 @@ struct server_prompt_cache {
+@@ -399,6 +511,41 @@ struct server_prompt_cache {
  
      void update();
      void drain_deferred_removals();
@@ -4603,7 +4628,7 @@ index 67a4481..538feac 100644
      void release_slot_lineage(int32_t id_slot, bool defer = false);
      bool rewind_active_slot_from_disk(
              server_prompt & prompt,
-@@ -428,23 +572,50 @@ struct server_prompt_cache {
+@@ -428,23 +575,50 @@ struct server_prompt_cache {
      std::string active_slot_first_file_for_test(int32_t id_slot) const;
  
    private:
@@ -4660,7 +4685,7 @@ index 67a4481..538feac 100644
      static bool read_checkpoints_file(const std::string & path,
                                        uint64_t expected_hash,
                                        std::vector<common_prompt_checkpoint> & out,
-@@ -458,7 +629,10 @@ struct server_prompt_cache {
+@@ -458,7 +632,10 @@ struct server_prompt_cache {
                            llama_context * ctx_tgt,
                            llama_context * ctx_dft,
                            int32_t id_slot,
@@ -4672,7 +4697,7 @@ index 67a4481..538feac 100644
      bool load_incremental(server_prompt & prompt,
                            std::list<server_prompt_cache_state>::iterator it_best,
                            int lcp_best,
-@@ -470,8 +644,11 @@ struct server_prompt_cache {
+@@ -470,8 +647,11 @@ struct server_prompt_cache {
                            bool * out_corrupt = nullptr);
      void remove_disk_file(server_prompt_cache_state & state);
      void defer_remove_disk_file(server_prompt_cache_state & state);
@@ -4685,7 +4710,7 @@ index 67a4481..538feac 100644
  
      void touch_slot_lineage(int32_t id_slot);
      bool evict_lru_active_slot(int32_t protected_slot, bool immediate);
-@@ -479,7 +656,17 @@ struct server_prompt_cache {
+@@ -479,7 +659,18 @@ struct server_prompt_cache {
  
      std::unordered_map<int32_t, slot_disk_lineage> active_slots;
      uint64_t next_slot_use_seq_ = 1;
@@ -4699,6 +4724,7 @@ index 67a4481..538feac 100644
 +    std::atomic<size_t>             shadow_spill_launches_{ 0 };
 +    bool                            manifest_enabled_ = false;
 +    pmf1_fingerprint                manifest_fp_;
++    std::vector<uint64_t>           manifest_ids_;  // next_disk_id and the entries of the last manifest
 +    server_prompt_cache_metrics     metrics_;
  };
  

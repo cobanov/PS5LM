@@ -10,7 +10,8 @@ Verifies on real llama-server (both qwen35 hybrid incremental & gemma2 iSWA .seq
      - Switching B -> A hits pre-saved B (0 ms save skip, zero new save for B!) and restores A bit-exact.
   3. Mid-presave request arrival / abort cleanup: zero .part leftovers, bit-exact response, clean shutdown sweep.
   4. Tier-1 RAM (-cram 1) -> SSD spillover across 3 chats (hot RAM hit + cold SSD spill & bit-exact reload).
-  5. CLI guard: --cache-disk-presave-ms -1 rejected; --cache-disk-presave-ms >0 without --cache-disk disables cleanly.
+  5. A killed server (no destructor, as on a PS5) keeps what it saved.
+  6. CLI guard: --cache-disk-presave-ms -1 rejected; --cache-disk-presave-ms >0 without --cache-disk disables cleanly.
 """
 import argparse
 import http.client
@@ -434,6 +435,45 @@ def test_pmf1_restart_persistence_and_invalidation(server_bin: Path, model_path:
 
     print("[PASS] E2E PMF1 cross-restart manifest persistence & invalidation")
 
+def test_killed_server_keeps_disk_cache(server_bin: Path, model_path: Path) -> None:
+    """The app on a PS5 ends without the server's destructor (docs/CONSOLE.md, "Never exit")."""
+    print("=== E2E disk cache after a process that was killed ===")
+    prompts = [f"killed {name} " + word * 14 for name, word in
+               (("alpha", "abcdefghij "), ("beta", "klmnopqrst "), ("gamma", "mnopqrstuv "))]
+
+    with tempfile.TemporaryDirectory(prefix="ps5lm_e2e_killed_") as tmp:
+        tmp_dir = Path(tmp)
+        cache_dir = tmp_dir / "cache"
+        cache_dir.mkdir()
+
+        def session(name: str, texts: list[str]) -> list[int]:
+            port = free_port()
+            log = tmp_dir / f"{name}.log"
+            with ExitStack() as stack:
+                p = spawn_server(stack, [
+                    str(server_bin), "--model", str(model_path),
+                    "--host", "127.0.0.1", "--port", str(port),
+                    "--ctx-size", "512", "--parallel", "1", "--threads", "2",
+                    "--device", "none", "--gpu-layers", "0", "--fit", "off", "--no-warmup",
+                    "--ctx-checkpoints", "1", "--cache-ram", "0",
+                    "--cache-disk", str(cache_dir), "--cache-disk-mib", "128",
+                    "--cache-disk-presave-ms", "300", "--metrics", "--verbose",
+                ], log)
+                wait_ready(p, port, log)
+                cached = [complete(port, t, n_predict=4)["timings"]["cache_n"] for t in texts]
+                wait_log_contains(log, "idle pre-save completed")
+                time.sleep(0.5)
+                p.kill()
+                p.wait()
+            return cached
+
+        assert session("s1", prompts) == [0, 0, 0]
+        cached = session("s2", prompts)
+        assert all(n > 0 for n in cached), cached
+        assert not any(f.endswith(".part") for f in list_files(cache_dir)), list_files(cache_dir)
+    print("  killed server: every saved prompt restored", cached)
+
+
 def test_cli_validation(server_bin: Path, model_path: Path) -> None:
     print("=== E2E CLI validation ===")
     # Negative --cache-disk-presave-ms must fail cleanly with non-zero exit.
@@ -480,6 +520,7 @@ def main() -> int:
         test_presave_flow(server_bin, gemma, "gemma2-iswa", expect_incremental=False)
         test_tier1_ram_spillover_e2e(server_bin, qwen)
         test_pmf1_restart_persistence_and_invalidation(server_bin, qwen)
+        test_killed_server_keeps_disk_cache(server_bin, qwen)
 
     print("ALL LIVE PRESAVE/TIER1 E2E TESTS PASSED")
     return 0
