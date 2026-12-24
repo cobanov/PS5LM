@@ -63,9 +63,11 @@ launch() {
     echo "ps5lm-app: launch sent"
 }
 
-# Requests the running app takes once a second.
+# Requests the running app takes once a second. The file gets its name when it is whole: the
+# app could take one that was still empty, and a load then restarted it with no model.
 request() {
-    printf '%s\n' "${2:--}" | curl -sS -T - "$ftp/data/PS5LM/$1"
+    printf '%s\n' "${2:--}" | curl -sS -T - "$ftp/data/PS5LM/$1.part" \
+        -Q "-RNFR /data/PS5LM/$1.part" -Q "-RNTO /data/PS5LM/$1"
 }
 
 screenshot() {
