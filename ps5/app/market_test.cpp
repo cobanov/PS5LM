@@ -10,7 +10,10 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <fstream>
+#include <functional>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -30,6 +33,11 @@ struct Gguf {
 std::atomic<int> g_http_calls{ 0 };
 std::string      g_tree_json;
 std::string      g_head_bytes;
+std::string      g_search_json = R"([{"id":"test/split-moe","downloads":100}])";
+std::string      g_last_url;       // of a file, read once the threads are done
+std::string      g_payload;        // what a "payload" file holds
+std::function<void()> g_on_payload;  // run once its bytes were handed over
+std::atomic<bool> g_hold_search{ false };
 
 }  // namespace
 
@@ -48,9 +56,21 @@ FetchResult https_get(const std::string & url, const std::string & /*range*/,
     FetchResult r;
     std::string body;
     if (url.find("/api/models?filter=gguf") != std::string::npos) {
-        body = R"([{"id":"test/split-moe","downloads":100}])";
+        while (g_hold_search) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        body = g_search_json;
     } else if (url.find("/tree/main") != std::string::npos) {
         body = g_tree_json;
+    } else if (url.find("payload") != std::string::npos) {
+        g_last_url = url;
+        r.status = 206;
+        r.bytes  = g_payload.size();
+        sink(g_payload.data(), g_payload.size());
+        if (g_on_payload) {
+            g_on_payload();
+        }
+        return r;
     } else if (url.find("/resolve/main/") != std::string::npos) {
         body = g_head_bytes;
     } else {
@@ -217,14 +237,6 @@ int main() {
         assert(mkt.snapshot().downloads.empty());
         assert(mkt.snapshot().note.find("split parts") != std::string::npos);
 
-        // With 12 GiB free, all 3 shards enqueue atomically and ~Market() cleanly stops + joins worker without sleep.
-        assert(mkt.enqueue(all_jobs, 12.0));
-        const auto vq = mkt.snapshot();
-        assert(vq.downloads.size() == 3);
-        assert(vq.downloads[0].file == "Q4_K_M/Split-Q4_K_M-00001-of-00003.gguf");
-        assert(vq.downloads[1].file == "Q4_K_M/Split-Q4_K_M-00002-of-00003.gguf");
-        assert(vq.downloads[2].file == "Q4_K_M/Split-Q4_K_M-00003-of-00003.gguf");
-
         const int calls_before_replan = g_http_calls.load();
         ps5lm::Settings s2 = s;
         s2.ctx_cap = 16384;
@@ -235,7 +247,84 @@ int main() {
         assert(v2.repos[0].files[0].fits == 1);
         assert(v2.repos[0].files[0].plan.find("16k context") != std::string::npos);
         assert(v2.repos[0].files[0].plan.find("f16 cache") != std::string::npos);
+
+        // With 12 GiB free, all 3 shards enqueue atomically and ~Market() cleanly stops + joins worker without sleep.
+        assert(mkt.enqueue(all_jobs, 12.0));
+        const auto vq = mkt.snapshot();
+        assert(vq.downloads.size() == 3);
+        assert(vq.downloads[0].file == "Q4_K_M/Split-Q4_K_M-00001-of-00003.gguf");
+        assert(vq.downloads[1].file == "Q4_K_M/Split-Q4_K_M-00002-of-00003.gguf");
+        assert(vq.downloads[2].file == "Q4_K_M/Split-Q4_K_M-00003-of-00003.gguf");
     }  // ~Market() joins browse/plan/worker threads deterministically (no sleep_for needed).
+
+    const std::string queue = std::string(tmpdir) + "/downloads.json";
+    const auto settle = [](ps5lm::Market & m, const std::function<bool(const ps5lm::MarketView &)> & done) {
+        for (int i = 0; i < 500 && !done(m.snapshot()); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return m.snapshot();
+    };
+    // A queue file with fields of the wrong type: those entries are read as far
+    // as they go, and the app starts.
+    {
+        std::ofstream(queue) << R"([7, null, {"repo":null,"file":3}, {"repo":"a/b","file":"x.gguf","bytes":"9","state":5,)"
+                                R"("note":null,"resume":-1,"state":"paused"}])";
+        ps5lm::Market mkt;
+        mkt.start(11.38, s, tmpdir);
+        mkt.load_queue();
+        const auto v = mkt.snapshot();
+        assert(v.downloads.size() == 1 && v.downloads[0].repo == "a/b" && v.downloads[0].bytes == 0);
+    }
+    // Search results with fields of the wrong type; and a second search while
+    // the first still runs is not lost.
+    {
+        ps5lm::Market mkt;
+        mkt.start(11.38, s, tmpdir);
+        g_search_json = R"([3, {"id":null}, {"id":"a/b","downloads":null}])";
+        g_hold_search = true;
+        mkt.search("first");
+        mkt.search("second");
+        g_hold_search = false;
+        const auto v = settle(mkt, [](const ps5lm::MarketView & x) { return !x.busy && !x.repos.empty(); });
+        assert(v.query == "second" && v.repos.size() == 1 && v.repos[0].id == "a/b");
+        assert(v.status.empty() && !v.busy);
+    }
+    // A file that cannot be read back for its check is kept, not called wrong and
+    // deleted: here a folder takes its place. Its name reaches the server whole.
+    {
+        const std::string part = std::string(tmpdir) + "/payload #1.gguf.part";
+        g_payload    = "0123456789";
+        g_on_payload = [part] {
+            unlink(part.c_str());
+            assert(mkdir(part.c_str(), 0755) == 0);
+        };
+        std::ofstream(queue) << R"([{"repo":"a/b","file":"q/payload #1.gguf","bytes":10,"state":"queued","sha256":"00","dir":")" << tmpdir << R"("}])";
+        ps5lm::Market mkt;
+        mkt.start(11.38, s, tmpdir);
+        mkt.load_queue();
+        const auto v = settle(mkt, [](const ps5lm::MarketView & x) {
+            return !x.downloads.empty() && x.downloads[0].state == ps5lm::DownloadState::failed;
+        });
+        assert(v.downloads.size() == 1 && v.downloads[0].note.find("could not be read") != std::string::npos);
+        assert(v.downloads[0].resume == 10);
+        assert(g_last_url.find("/a/b/resolve/main/q/payload%20%231.gguf") != std::string::npos);
+        assert(access(part.c_str(), F_OK) == 0);
+        rmdir(part.c_str());
+        // Cut short on the drive: what is there stays, the rest is asked for again.
+        g_on_payload = [part] { assert(truncate(part.c_str(), 4) == 0); };
+    }
+    {
+        const std::string part = std::string(tmpdir) + "/payload #1.gguf.part";
+        ps5lm::Market mkt;
+        mkt.start(11.38, s, tmpdir);
+        std::ofstream(queue) << R"([{"repo":"a/b","file":"payload #1.gguf","bytes":10,"state":"queued","sha256":"00","dir":")" << tmpdir << R"("}])";
+        mkt.load_queue();
+        const auto v = settle(mkt, [](const ps5lm::MarketView & x) {
+            return !x.downloads.empty() && x.downloads[0].state == ps5lm::DownloadState::failed;
+        });
+        assert(v.downloads.size() == 1 && v.downloads[0].resume == 4 && access(part.c_str(), F_OK) == 0);
+        unlink(part.c_str());
+    }
 
     // Clean up any temp files created by Market::save_queue / worker fetch.
     unlink((std::string(tmpdir) + "/downloads.json").c_str());

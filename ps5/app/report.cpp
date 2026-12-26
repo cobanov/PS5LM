@@ -62,18 +62,33 @@ bool secret_key(std::string key) {
     return false;
 }
 
-// Where a value that starts at `at` ends: a quote closes a quoted one, else
-// space or punctuation does.
+// Where a value that starts at `at` ends: a quote closes a quoted one and a
+// bracket a list, else space does, or "&" in a URL. Other punctuation can be
+// part of a password, so it goes too, but for what closes the text around it.
 size_t value_end(const std::string & s, size_t at) {
     if (at < s.size() && (s[at] == '"' || s[at] == '\'')) {
-        const char q = s[at];
-        const size_t close = s.find(q, at + 1);
-        return close == std::string::npos ? s.size() : close + 1;
+        for (size_t e = at + 1; e < s.size(); ++e) {
+            if (s[e] == '\\') {
+                ++e;  // \" is inside the value
+            } else if (s[e] == s[at]) {
+                return e + 1;
+            }
+        }
+        return s.size();
+    }
+    if (at < s.size() && s[at] == '[') {
+        size_t e = at + 1;
+        while (e < s.size() && s[e] != ']') {
+            e = s[e] == '"' ? value_end(s, e) : e + 1;
+        }
+        return std::min(e + 1, s.size());
     }
     size_t e = at;
-    while (e < s.size() && !std::isspace((unsigned char) s[e]) && s[e] != ',' && s[e] != ';' && s[e] != '&' && s[e] != '}' &&
-           s[e] != ')') {
+    while (e < s.size() && !std::isspace((unsigned char) s[e]) && s[e] != '&') {
         ++e;
+    }
+    while (e > at && (s[e - 1] == ',' || s[e - 1] == ';' || s[e - 1] == '}' || s[e - 1] == ')')) {
+        --e;
     }
     return e;
 }
@@ -111,6 +126,18 @@ void redact_shapes(std::string & s) {
             if (e - at - plen >= sh.min_tail) {
                 s.replace(at, e - at, kRemoved);
             }
+        }
+    }
+}
+
+// The name and password in an address: "https://user:pass@host".
+void redact_userinfo(std::string & s) {
+    for (size_t at = s.find("://"); at != std::string::npos; at = s.find("://", at + 3)) {
+        const size_t from = at + 3;
+        const size_t end  = std::min(s.find_first_of("/?# \t\"'", from), s.size());
+        const size_t host = s.rfind('@', end);
+        if (host != std::string::npos && host > from && host < end) {
+            s.replace(from, host - from, kRemoved);
         }
     }
 }
@@ -198,6 +225,7 @@ std::string redact_line(std::string s, bool & next_is_secret) {
         }
         at = p;
     }
+    redact_userinfo(s);
     redact_shapes(s);
     return s;
 }

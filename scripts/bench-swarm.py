@@ -24,6 +24,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
 import json
+import os
 import random
 import statistics
 import threading
@@ -35,8 +36,13 @@ WORDS = ("error warning file path line test pass fail build commit branch merge 
          "array index offset length buffer stream thread lock queue worker task step retry timeout limit budget").split()
 
 
+HEADERS = {"Content-Type": "application/json"}
+if os.environ.get("PS5LM_API_KEY"):  # the key in the app's Settings, when one is set
+    HEADERS["Authorization"] = "Bearer " + os.environ["PS5LM_API_KEY"]
+
+
 def post(url, body, timeout=3600):
-    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    req = urllib.request.Request(url, json.dumps(body).encode(), HEADERS)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
 

@@ -33,10 +33,49 @@ index fe603ce..d3418c2 100644
  
  json server_chat_convert_responses_tools(const json & tools) {
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index b908057..7576d87 100644
+index 04584d6..1f387b0 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -4882,12 +4882,26 @@ private:
+@@ -3472,6 +3472,19 @@ private:
+         return data;
+     }
+ 
++    // PS5LM: the system cache serves every later request, so it holds and restores only what
++    // the plain model computes for a prefix: no adapter on, nothing changed by an intervention.
++    // An aLoRA is off up to its invocation.
++    static bool sys_cache_plain(const server_slot & slot, int64_t n_tokens) {
++        if (slot.task && slot.task->params.introspect.want_interventions()) {
++            return false;
++        }
++        if (slot.alora_invocation_start > 0 && n_tokens < slot.alora_invocation_start) {
++            return true;
++        }
++        return std::none_of(slot.lora.begin(), slot.lora.end(), [](const auto & la) { return la.scale != 0.0f; });
++    }
++
+     // PS5LM: a learned anchor is a prefix shared by prompts that diverge later. It only
+     // lives on disk; keeping it in RAM would cost a pinned checkpoint per prompt.
+     void save_sys_anchor(server_slot & slot, const int64_t n_tokens_cur) {
+@@ -3483,6 +3496,9 @@ private:
+             return;
+         }
+         const size_t n = (size_t) n_signed;
++        if (!sys_cache_plain(slot, n_signed)) {
++            return;
++        }
+         if (slot.prompt.tokens.has_media_before(n)) {
+             SLT_DBG(slot, "system cache: anchor [0,%zu) contains media, not saved\n", n);
+             return;
+@@ -3573,7 +3589,7 @@ private:
+         const auto first_user_pos = slot.task ? slot.task->params.message_spans.first_user_message_pos() : -1;
+         const bool near_boundary = first_user_pos >= 0 && cur.n_tokens < first_user_pos &&
+                                    first_user_pos - cur.n_tokens < 64;
+-        if (sys_boundary && sys_cache && !near_boundary && cur.n_tokens > 0) {
++        if (sys_boundary && sys_cache && !near_boundary && cur.n_tokens > 0 && sys_cache_plain(slot, cur.n_tokens)) {
+             const size_t n = (size_t) cur.n_tokens;
+             if (slot.prompt.tokens.has_media_before(n)) {
+                 SLT_DBG(slot, "system cache: prefix [0,%zu) contains media, not saved\n", n);
+@@ -5216,12 +5232,29 @@ private:
                              // when a stored prefix is longer than what the slot could reuse, restore
                              // it now and start from there. This must run after get_reuse(), which
                              // would otherwise reset n_past to 0 and throw the restored state away.
@@ -61,11 +100,14 @@ index b908057..7576d87 100644
                                  // the whole chain as used so eviction keeps it
                                  sys_cache->touch(slot.task->tokens);
 -                                if (const auto * e = sys_cache->find(slot.task->tokens)) {
++                                if (!sys_cache_plain(slot, n_past_max)) {
++                                    n_past_max = 0;
++                                }
 +                                if (const auto * e = sys_cache->find(slot.task->tokens, (size_t) std::max<int32_t>(0, n_past_max))) {
                                      if ((int32_t) e->tokens.size() > n_past) {
                                          bool sys_ok = false;
                                          try {
-@@ -4928,6 +4942,11 @@ private:
+@@ -5262,6 +5295,11 @@ private:
                                                      llama_memory_seq_rm(mem, slot.id, -1, -1);
                                                  }
                                              }
@@ -78,10 +120,10 @@ index b908057..7576d87 100644
                                              slot.prompt.checkpoints.clear();
                                              n_past   = 0;
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index f11ae0e..be7ad6a 100644
+index 87ae8fa..025e58d 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
-@@ -1813,10 +1813,10 @@ bool server_sys_cache::has(const llama_tokens & tokens) const {
+@@ -5852,10 +5852,10 @@ bool server_sys_cache::has(const llama_tokens & tokens) const {
      return false;
  }
  
@@ -95,10 +137,10 @@ index f11ae0e..be7ad6a 100644
          }
          if (best != nullptr && e.tokens.size() <= best->tokens.size()) {
 diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
-index d8c80f5..af1fe8e 100644
+index ed664be..d608503 100644
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
-@@ -192,7 +192,8 @@ struct server_sys_cache {
+@@ -700,7 +700,8 @@ struct server_sys_cache {
      bool has(const llama_tokens & tokens) const;
  
      // the longest stored prefix that is a prefix of tokens, or nullptr

@@ -218,6 +218,7 @@ struct SplitGgufInfo {
     uint64_t total_bytes = 0;
     uint32_t parts_found = 0;
     uint32_t parts_total = 0;
+    std::string last_path{};
 };
 
 SplitGgufInfo sum_split_gguf_bytes(const std::string & path, uint64_t shard_bytes) {
@@ -229,6 +230,7 @@ SplitGgufInfo sum_split_gguf_bytes(const std::string & path, uint64_t shard_byte
     if (!parse_split_gguf_name(fname, &prefix, &part, &total) || total <= 1) {
         return { shard_bytes, 0, 0 };
     }
+    std::string last_path;
     std::set<uint64_t> seen_parts;
     uint64_t           sum = 0;
     if (shard_bytes > 0) {
@@ -250,15 +252,41 @@ SplitGgufInfo sum_split_gguf_bytes(const std::string & path, uint64_t shard_byte
         }
         struct stat st = {};
         if (stat((dir + "/" + e->d_name).c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            if (epart == total) {
+                last_path = dir + "/" + e->d_name;
+            }
             seen_parts.insert(epart);
             sum += (uint64_t) st.st_size;
         }
     }
     closedir(d);
-    return { std::max(shard_bytes, sum), (uint32_t) seen_parts.size(), (uint32_t) total };
+    return { std::max(shard_bytes, sum), (uint32_t) seen_parts.size(), (uint32_t) total, last_path };
 }
 
-ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_bytes);
+bool mtp_supported_arch(const std::string & arch) {
+    return arch == "qwen35" || arch == "qwen35moe" || arch == "qwen3next" || arch == "qwen4exp" ||
+           arch == "deepseek32" || arch == "deepseek4" || arch == "deepseek41" || arch == "glm_dsa" ||
+           arch == "bailingmoe3" || arch == "nemotron_h_moe";
+}
+
+// The directory can be truncated in a downloaded header. A partial scan
+// never authorizes draft decoding, even when an early entry matches.
+bool has_nextn_tensor(Reader & r, uint64_t count) {
+    bool found = false;
+    for (uint64_t i = 0; i < count && !r.bad; ++i) {
+        const std::string name = r.str();
+        const uint32_t dims = r.get<uint32_t>();
+        if (dims == 0 || dims > 4) {
+            r.bad = true;
+            return false;
+        }
+        r.skip(dims * sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t));
+        found |= name.find(".nextn.") != std::string::npos || name.find("nextn_") != std::string::npos;
+    }
+    return found && !r.bad;
+}
+
+ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_bytes, bool last_shard = false);
 
 }  // namespace
 
@@ -326,7 +354,7 @@ namespace {
 
 // Reads a GGUF header from `f` (and closes it). `file_bytes` is the whole
 // file's size when `f` holds only its start; 0 to measure `f`.
-ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_bytes) {
+ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_bytes, bool last_shard) {
     FILE * f = r.f;
     ModelInfo m;
     m.path      = path;
@@ -345,7 +373,7 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
         return m;
     }
     r.get<uint32_t>();  // version
-    r.get<uint64_t>();  // tensor count
+    const uint64_t n_tensors = r.get<uint64_t>();
     const uint64_t n_kv = r.get<uint64_t>();
 
     std::map<std::string, uint64_t> ints;  // every scalar, and the largest element of numeric arrays
@@ -399,6 +427,18 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
         } else {
             ints[key] = read_int(r, t);
         }
+    }
+    const auto nextn_layers = ints.find(strs["general.architecture"] + ".nextn_predict_layers");
+    if (!r.bad && (last_shard || (nextn_layers != ints.end() && nextn_layers->second > 0))) {
+        Reader directory = r;
+        m.has_mtp = has_nextn_tensor(directory, n_tensors);
+        m.tensor_directory_complete = !directory.bad;
+    }
+    if (last_shard) {
+        if (f) {
+            std::fclose(f);
+        }
+        return m;
     }
     uint64_t measured_bytes = file_bytes;
     if (!measured_bytes) {
@@ -460,6 +500,7 @@ ModelInfo parse_model_info(Reader r, const std::string & path, uint64_t file_byt
         return m;
     }
     const uint32_t base_layers = (uint32_t) (raw_blocks - nextn);
+    m.n_nextn                  = nextn <= 65536 ? (uint32_t) nextn : 0;
     m.n_layer                  = base_layers;
     m.n_ff                     = (uint32_t) num("feed_forward_length");
     m.n_expert                 = (uint32_t) num("expert_count");
@@ -794,6 +835,13 @@ ModelInfo read_model_info(const std::string & path) {
         m.file_bytes        = split.total_bytes;
         m.split_parts_found = split.parts_found;
         m.split_parts_total = split.parts_total;
+        if (m.n_nextn && m.tensor_directory_complete && !m.is_split_incomplete() && !split.last_path.empty()) {
+            Reader last;
+            last.f = std::fopen(split.last_path.c_str(), "rb");
+            const auto tail = parse_model_info(last, split.last_path, 0, true);
+            m.tensor_directory_complete = tail.tensor_directory_complete;
+            m.has_mtp = m.tensor_directory_complete && (m.has_mtp || tail.has_mtp);
+        }
     }
     m.mmproj = find_mmproj(path, m.n_embd);
     if (!m.mmproj.empty()) {
@@ -938,6 +986,8 @@ const std::vector<Preset> & presets() {
         // Thinking Machines' model card; the GGUF carries the same in general.sampling.*.
         { "inkling", "Inkling 2", "26B MoE, 3.4B active, looped; UD-Q2_K_XL leaves room for a long context",
           { "--temp", "1.0", "--top-p", "1.0", "--top-k", "0", "--min-p", "0" } },
+        { "qwen4", "Qwen 4", "Hybrid MoE with streamed expert and embedding weights",
+          { "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0" } },
         { "qwen3.8", "Qwen 3.8", "27B hybrid Gated DeltaNet; UD-Q2_K_XL holds 64k context on the GPU",
           { "--temp", "0.6", "--top-p", "0.95", "--top-k", "20", "--min-p", "0" } },
         { "qwen3.6", "Qwen 3.6", "MoE 35B-A3B or dense 27B; the MoE decodes fastest",
@@ -973,20 +1023,6 @@ const Preset * find_preset(const ModelInfo & m) {
         }
     }
     return nullptr;
-}
-
-template <typename P, typename = void>
-struct has_moe_stream_member : std::false_type {};
-
-template <typename P>
-struct has_moe_stream_member<P, std::void_t<decltype(std::declval<const P &>().moe_stream)>> : std::true_type {};
-
-template <typename P>
-static bool plan_is_moe_stream(const P & plan) {
-    if constexpr (has_moe_stream_member<P>::value) {
-        return plan.moe_stream;
-    }
-    return false;
 }
 
 Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const char * kv_force, uint32_t ubatch,
@@ -1287,6 +1323,24 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     // #102-E: capture base_headroom_gib BEFORE #132 adaptive -ub step-up so step-up never silently
     // flips near_full_vram. #136 Tier-1 RAM (-cram) sizes from post--ub headroom_gib below, so -ub
     // always steps monotonically up to budget_gib without any preserve_tier1 cliff.
+    // Budget a separate draft cache before spending spare memory on a wider
+    // batch. Use at least q8_0 for both draft caches, even with mixed trunk KV.
+    double draft_kv = 0.0;
+    const char * draft_type = p.kv_type == "f16" ? "f16" : "q8_0";
+    constexpr double draft_reserve = 0.15;
+    if (p.fits && m.decision.empty() && m.n_nextn && m.has_mtp && mtp_supported_arch(m.arch)) {
+        const double width = std::max<double>(m.max_full_layer_kv_elems,
+            (double) m.n_head_kv * ((double) m.key_length + m.value_length));
+        const double extra = width * kv_elem_bytes(draft_type) * p.ctx * m.n_nextn / kGiB;
+        if (width > 0 && p.total_gib + extra + draft_reserve <= budget_gib) {
+            p.mtp = true;
+            draft_kv = extra;
+            p.kv_gib += draft_kv;
+            p.reserve_gib += draft_reserve;
+            p.total_gib += draft_kv + draft_reserve;
+        }
+    }
+
     const double base_headroom_gib = p.fits ? std::max(0.0, budget_gib - p.total_gib) : 0.0;
     const bool   near_full_vram    = p.fits && (base_headroom_gib < 0.75 || compact_compute);
 
@@ -1294,8 +1348,8 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     if (p.fits && auto_ubatch && !compact_compute && !overflow_kv_step) {
         static const uint32_t candidates[] = { 512, 256, 128 };
         for (uint32_t ub : candidates) {
-            const double   res     = reserve_for(ub, true);
-            const double   kv      = kv_for(p.ctx, p.kv_type.c_str(), ub);
+            const double   res     = reserve_for(ub, true) + (p.mtp ? draft_reserve : 0.0);
+            const double   kv      = kv_for(p.ctx, p.kv_type.c_str(), ub) + draft_kv;
             const double   bias    = m.bias_bytes * p.ctx * ub / kGiB;
             const uint64_t scratch = scratch_for(p.ctx, p.kv_type, ub);
             const double   total   = p.weights_gib + kv + bias + scratch / kGiB + p.state_gib + res;
@@ -1307,6 +1361,31 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
                 p.total_gib     = total;
                 break;
             }
+        }
+    }
+
+    // Reuse the ordinary planner so streamed plans still account for flash scratch,
+    // mixed KV types, recurrent state and the caller's context and cache choices.
+    if (!p.fits && m.ok && m.decision.empty() && m.n_expert >= 8 && m.file_bytes / kGiB > budget_gib) {
+        const bool rows = m.arch == "qwen4exp";
+        // Estimates from the streamed builds. Keep the projector resident and
+        // leave 512 MiB outside the expert cache for transient allocations.
+        const double full = p.weights_gib;
+        p.weights_gib = (rows ? 1.6 : std::min(m.file_bytes / kGiB * 0.25, 2.5)) + m.mmproj_bytes / kGiB;
+        for (double min_cache : {4.0, 1.5}) {
+            try_fit(kv_force, p.ubatch, base_reserve, budget_gib - min_cache - 0.5, p);
+            if (p.fits) {
+                const double free_gib = budget_gib - p.total_gib - 0.5;
+                p.moe_cache_mib = static_cast<uint32_t>(free_gib * 4) * 256;
+                p.moe_stream = true;
+                p.stream_rows = rows;
+                p.weights_gib += p.moe_cache_mib / 1024.0;
+                p.total_gib   += p.moe_cache_mib / 1024.0;
+                break;
+            }
+        }
+        if (!p.fits) {
+            p.weights_gib = full;
         }
     }
 
@@ -1326,11 +1405,17 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     const double headroom_gib = std::max(0.0, budget_gib - p.total_gib);
     const bool   disk_enabled = disk_supported && (dmode == "on" || (dmode == "auto" && near_full_vram));
     std::string why_extra;
+    if (p.moe_stream) {
+        why_extra += ", " + std::to_string(p.moe_cache_mib) + " MiB MoE stream";
+    }
     if (compact_compute) {
         why_extra += ", ub " + std::to_string(p.ubatch);
     }
     if (overflow_kv_step || kv_forced_incompatible) {
         why_extra += ", adjusted KV";
+    }
+    if (p.mtp) {
+        why_extra += ", MTP";
     }
     if (disk_enabled) {
         why_extra += " + disk";
@@ -1356,7 +1441,7 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     bool       presave_enabled    = false;
     const bool compact_kpool_arch = lower(m.arch) == "qwen4exp";
     if (disk_enabled) {
-        if (m.mmproj.empty() && !plan_is_moe_stream(p) && !compact_kpool_arch && headroom_gib + 1e-6 >= 1.75) {
+        if (m.mmproj.empty() && !p.moe_stream && !compact_kpool_arch && headroom_gib + 1e-6 >= 1.75) {
             const uint32_t bounded = std::min<uint32_t>(
                 512u, (static_cast<uint32_t>((headroom_gib - 1.25) * 512.0 + 1e-3) / 64u) * 64u);
             if (bounded >= 256u) {
@@ -1377,10 +1462,25 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
                "-ub", std::to_string(p.ubatch), "-np", "1",
                "-ctxcp", "1", "-cram", std::to_string(cram_mib),
                "--host", "0.0.0.0", "--port", "8081" };
+    // Sample on the GPU for chat models: avoids full-vocab host logit copies and
+    // saves 100-250 MiB of host output buffers (0035/0036). Patch 0018 keeps
+    // grammars and reasoning budgets on-device with exact host fallback, and
+    // 0009 disables it per-task for /v1/introspect. Decision models read raw
+    // logits directly off one forward pass and do not sample.
+    if (m.decision.empty()) {
+        p.args.push_back("--backend-sampling");
+    }
     if (disk_enabled) {
         p.args.insert(p.args.end(), { "--cache-disk", disk_cache_dir, "--cache-disk-mib", std::to_string(disk_cache_mib) });
         if (presave_enabled) {
             p.args.insert(p.args.end(), { "--cache-disk-presave-ms", "3000" });
+        }
+    }
+    if (p.moe_stream) {
+        p.args.insert(p.args.end(), { "--moe-stream", "--moe-cache-mib", std::to_string(p.moe_cache_mib) });
+        if (p.stream_rows) {
+            const char * draft = p.kv_type == "f16" ? "f16" : "q8_0";
+            p.args.insert(p.args.end(), { "-ctkd", draft, "-ctvd", draft });
         }
     }
     if (!m.mmproj.empty()) {
@@ -1388,6 +1488,10 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
     }
     if (causal_vision) {
         p.args.insert(p.args.end(), { "--image-max-tokens", std::to_string(kVisionImageCap) });
+    }
+    if (p.mtp) {
+        p.args.insert(p.args.end(), { "--spec-type", "draft-mtp", "--spec-draft-n-max", "2",
+                                      "--spec-draft-backend-sampling", "-ctkd", draft_type, "-ctvd", draft_type });
     }
     if (preset) {
         p.args.insert(p.args.end(), preset->args.begin(), preset->args.end());

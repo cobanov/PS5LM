@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <fstream>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int main() {
@@ -29,6 +30,7 @@ int main() {
     custom.disk_cache_mib    = 8192;
     custom.sounds            = false;
     custom.tools             = false;
+    custom.api_key           = "abcdefghijkmnpqrstuvwxyz";
     custom.introspect        = true;
     custom.scratch_limit_gib = 10;
     custom.download_dir      = "/mnt/usb0/models";
@@ -64,6 +66,7 @@ int main() {
             "sounds": 1,
             "tools": [true],
             "introspect": "true",
+            "api_key": 12345678,
             "scratch_limit_gib": 3.5,
             "download_dir": {"path": "/data"},
             "report_kernel_log": null,
@@ -142,6 +145,43 @@ int main() {
     assert(clamped_hi.disk_cache_mib == 16384);
     assert(clamped_hi.kv_type == "q4_0");
     assert(clamped_hi.disk_cache == "on");
+
+    // A key somebody typed keeps only what a header can carry; the screen shows the same.
+    {
+        std::ofstream out(path);
+        out << R"({ "api_key": " my,ke\"y\r\nX-Evil: 1\u00e9 " })";
+    }
+    assert(ps5lm::load_settings(path.c_str()).api_key == "mykeyX-Evil:1");
+
+    // A new key: 24 characters, another one each time.
+    const std::string key = ps5lm::make_api_key();
+    assert(key.size() == 24 && key != ps5lm::make_api_key());
+    assert(key.find_first_not_of("abcdefghijkmnpqrstuvwxyz23456789") == std::string::npos);
+
+    // Which key the dashboard's own requests send.
+    const std::vector<std::string> args = { "-c", "4096", "--api-key", "from-args,second" };
+    assert(ps5lm::own_api_key(custom, args, "from-env") == custom.api_key);
+    assert(ps5lm::own_api_key(defaults, args, "from-env") == "from-args");
+    assert(ps5lm::own_api_key(defaults, { "--api-key" }, "from-env,second") == "from-env");
+    assert(ps5lm::own_api_key(defaults, {}, "").empty());
+
+    // A model file name that is not UTF-8 is saved with replacement characters; the
+    // other settings stay. It threw after emptying the file.
+    ps5lm::Settings odd = custom;
+    odd.default_model   = "/mnt/usb0/mod\xE8le.gguf";
+    assert(ps5lm::save_settings(path.c_str(), odd));
+    const ps5lm::Settings back = ps5lm::load_settings(path.c_str());
+    assert(back.ctx_cap == custom.ctx_cap && back.kv_type == custom.kv_type && !back.sounds);
+    assert(back.default_model.find("/mnt/usb0/mod") == 0);
+
+    // A save that cannot be written keeps the settings there were: the new file's
+    // place is taken by a folder.
+    const std::string part = path + ".tmp";
+    assert(access(part.c_str(), F_OK) != 0);
+    assert(mkdir(part.c_str(), 0755) == 0);
+    assert(!ps5lm::save_settings(path.c_str(), defaults));
+    assert(ps5lm::load_settings(path.c_str()).ctx_cap == custom.ctx_cap);
+    rmdir(part.c_str());
 
     unlink(path.c_str());
     rmdir(dir);

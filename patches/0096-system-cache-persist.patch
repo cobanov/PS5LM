@@ -1,5 +1,5 @@
 diff --git a/common/arg.cpp b/common/arg.cpp
-index d1cd5cfdd..c006861f7 100644
+index d1cd5cf..c006861 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1738,6 +1738,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -24,7 +24,7 @@ index d1cd5cfdd..c006861f7 100644
          {"-kvu", "--kv-unified"},
          {"-no-kvu", "--no-kv-unified"},
 diff --git a/common/common.h b/common/common.h
-index d90129ef8..9a5ecce7c 100644
+index d90129e..9a5ecce 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -676,6 +676,10 @@ struct common_params {
@@ -39,10 +39,77 @@ index d90129ef8..9a5ecce7c 100644
      bool        server_connect      = false;
      std::string server_connect_code = "";
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 9b64c2259..5c7130923 100644
+index 84896b5..423a552 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1511,6 +1511,9 @@ private:
+@@ -1385,6 +1385,66 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
+ // PS5LM device parking
+ #include "server-park.h"
+ 
++// Which weights a model has: the size and time of each of its files and 64 samples of 4 KiB
++// spread over it. A fine-tune has the metadata of its base, and reading all of it takes minutes.
++struct weights_hash {
++    uint64_t h  = 14695981039346656037ull;
++    bool     ok = true; // every file could be read
++
++    void mix(const void * p, size_t n) {
++        for (size_t i = 0; i < n; ++i) {
++            h ^= static_cast<const uint8_t *>(p)[i];
++            h *= 1099511628211ull;
++        }
++    }
++
++    void file(const std::string & path) {
++        std::error_code ec_size, ec_time;
++        const uint64_t size = std::filesystem::file_size(path, ec_size);
++        const int64_t  time = std::filesystem::last_write_time(path, ec_time).time_since_epoch().count();
++        std::ifstream in(path, std::ios::binary);
++        if (ec_size || ec_time || !in) {
++            ok = false;
++            return;
++        }
++        mix(&size, sizeof(size));
++        mix(&time, sizeof(time));
++        char buf[4096];
++        for (uint64_t i = 0; i < 64; ++i) {
++            in.seekg((std::streamoff) (size > sizeof(buf) ? (size - sizeof(buf)) / 63 * i : 0));
++            in.read(buf, sizeof(buf));
++            ok = ok && in.gcount() > 0;
++            mix(buf, (size_t) in.gcount());
++            in.clear();
++        }
++    }
++
++    // all the files of a split model, where the loader finds them
++    void model(const std::string & path, const llama_model * model) {
++        char buf[1024];
++        char prefix[1024];
++        const int n_split = llama_model_meta_val_str(model, "split.count", buf, sizeof(buf)) > 0 ? std::atoi(buf) : 1;
++        if (n_split < 2 || llama_split_prefix(prefix, sizeof(prefix), path.c_str(), 0, n_split) <= 0) {
++            file(path);
++            return;
++        }
++        const char * other_dir = std::getenv("LLAMA_SPLIT_FALLBACK_DIR");
++        const char * last_file = std::getenv("LLAMA_SPLIT_LAST_FILE");
++        for (int i = 0; i < n_split; ++i) {
++            llama_split_path(buf, sizeof(buf), prefix, i, n_split);
++            std::error_code ec;
++            std::string part = buf;
++            if (!std::filesystem::exists(part, ec) && other_dir && *other_dir) {
++                part = (std::filesystem::path(other_dir) / std::filesystem::path(buf).filename()).string();
++            }
++            if (!std::filesystem::exists(part, ec) && last_file && *last_file && i == n_split - 1) {
++                part = last_file;
++            }
++            file(part);
++        }
++    }
++};
++
+ //
+ // server_context_impl (private implementation)
+ //
+@@ -1512,6 +1572,9 @@ private:
  
      std::unique_ptr<server_prompt_cache> prompt_cache;
  
@@ -52,25 +119,28 @@ index 9b64c2259..5c7130923 100644
      server_metrics metrics;
  
      // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
-@@ -2183,6 +2186,12 @@ private:
+@@ -2184,6 +2247,14 @@ private:
          } else {
              SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` or `--cache-disk DIR` to enable it\n");
          }
 +
 +        // the system/tools prefix cache, independent of the prompt cache: it survives restarts
-+        if (!params_base.sys_cache_dir.empty() && params_base.sys_cache_mib >= 0) {
++        if (!params_base.sys_cache_dir.empty() && params_base.sys_cache_mib >= 0 && sys_cache_fingerprint() == 0) {
++            SRV_WRN("%s", "cannot read a model file to tell its weights from another model's, the system prompt cache is off\n");
++        } else if (!params_base.sys_cache_dir.empty() && params_base.sys_cache_mib >= 0) {
 +            sys_cache = std::make_unique<server_sys_cache>(
 +                    params_base.sys_cache_dir, sys_cache_fingerprint(), params_base.sys_cache_mib);
 +        }
          SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
  
          if (params_base.n_ctx_checkpoints > 0) {
-@@ -2211,6 +2220,43 @@ private:
+@@ -2212,6 +2283,69 @@ private:
          return true;
      }
  
 +    // identity of the model and of the context layout: a prefix state made with another
-+    // model, quantization, context size or KV type must never be restored
++    // model, quantization, context size or KV type must never be restored; 0 if a file of
++    // the model cannot be read
 +    uint64_t sys_cache_fingerprint() const {
 +        uint64_t h = 14695981039346656037ull;
 +        auto mix = [&](const void * p, size_t n) {
@@ -82,7 +152,32 @@ index 9b64c2259..5c7130923 100644
 +        };
 +        auto mix_u64 = [&](uint64_t v) { mix(&v, sizeof(v)); };
 +
-+        mix("SYSK1", 5);
++        weights_hash weights;
++        weights.model(params_base.model.path, model_tgt);
++        if (model_dft && !params_base.speculative.draft.mparams.path.empty()) {
++            weights.model(params_base.speculative.draft.mparams.path, model_dft);
++        }
++        for (const auto & cv : params_base.control_vectors) {
++            weights.file(cv.fname);
++        }
++        if (!weights.ok) {
++            return 0;
++        }
++
++        mix("SYSK2", 5);
++        mix_u64(weights.h);
++        // what else changes a state without changing the model
++        for (const auto & cv : params_base.control_vectors) {
++            mix(&cv.strength, sizeof(cv.strength));
++        }
++        mix_u64((uint64_t) params_base.control_vector_layer_start);
++        mix_u64((uint64_t) params_base.control_vector_layer_end);
++        mix_u64((uint64_t) params_base.rope_scaling_type);
++        for (const float v : { params_base.rope_freq_base, params_base.rope_freq_scale, params_base.yarn_ext_factor,
++                               params_base.yarn_attn_factor, params_base.yarn_beta_fast, params_base.yarn_beta_slow }) {
++            mix(&v, sizeof(v));
++        }
++        mix_u64((uint64_t) params_base.yarn_orig_ctx);
 +        mix_u64(llama_model_n_params(model_tgt));
 +        mix_u64(llama_model_size(model_tgt));
 +        mix_u64(llama_model_n_embd(model_tgt));
@@ -109,7 +204,7 @@ index 9b64c2259..5c7130923 100644
      // unlike load_model(), this is only called once during initialization
      bool init() {
          GGML_ASSERT(ctx_tgt   != nullptr);
-@@ -3398,7 +3444,7 @@ private:
+@@ -3399,7 +3533,7 @@ private:
      }
  
      // n_tokens_cur: the number of tokens added to the batch for the current slot
@@ -118,7 +213,7 @@ index 9b64c2259..5c7130923 100644
          const int id_task = slot.task->id;
  
          // evict checkpoints within min-step of a previous checkpoint, unless they were
-@@ -3472,6 +3518,15 @@ private:
+@@ -3473,6 +3607,15 @@ private:
                  "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                  (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
                  cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
@@ -134,7 +229,7 @@ index 9b64c2259..5c7130923 100644
      }
  
      // checkpoints are appended to the slot save file, after the llama state payload
-@@ -4980,6 +5035,19 @@ private:
+@@ -4981,6 +5124,19 @@ private:
                                  n_past = 0;
                              }
  
@@ -154,7 +249,7 @@ index 9b64c2259..5c7130923 100644
                              llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
  
                              // number of cached tokens shared with the new prompt, before any checkpoint is restored
-@@ -5441,7 +5509,8 @@ private:
+@@ -5442,7 +5598,8 @@ private:
                      if (do_checkpoint) {
                          const bool sys_ckpt = sys_ckpt_min_tokens > 0 && first_user_pos >= sys_ckpt_min_tokens &&
                              n_tokens_start <= first_user_pos && n_tokens_start + n_batch >= first_user_pos;
@@ -165,10 +260,10 @@ index 9b64c2259..5c7130923 100644
                  }
  
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index a6fd3a524..e18352047 100644
+index e7ab613..9b23438 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
-@@ -5611,3 +5611,354 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+@@ -5620,3 +5620,354 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
  
      return { ret->id, update_cache };
  }
@@ -524,7 +619,7 @@ index a6fd3a524..e18352047 100644
 +    }
 +}
 diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
-index 538feac0d..9da9cecc4 100644
+index 538feac..9da9cec 100644
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
 @@ -669,6 +669,48 @@ struct server_prompt_cache {

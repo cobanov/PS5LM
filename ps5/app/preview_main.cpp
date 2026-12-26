@@ -430,6 +430,8 @@ int main(int argc, char ** argv) {
     step(40, press(A::page_next), false);
     shot("11-api");
     g_decision = true;
+    settings.api_key = "k7m2wq9xhp4tn8rvc3byd6fj";
+    dash.set_settings(settings);
     step(40, {}, false);
     shot("12-api-decision");
     g_decision = false;
@@ -452,9 +454,16 @@ int main(int argc, char ** argv) {
     shot("18-settings-context");
     step(20, press(A::back), false);
     step(20, press(A::back), false);
-    for (int i = 0; i < 2; ++i) {
-        step(15, nav(D::down), false);
+    step(15, nav(D::down), false);
+    step(20, press(A::confirm), false);
+    for (int i = 0; i < 3; ++i) {
+        step(20, nav(D::down), false);
     }
+    step(30, press(A::confirm), false);
+    shot("18-settings-api-key");
+    step(20, press(A::back), false);
+    step(20, press(A::back), false);
+    step(15, nav(D::down), false);
     // Sound and storage, on a console where the HEN kept /data closed.
     dash.set_storage(false, 16, false);
     step(30, press(A::confirm), false);

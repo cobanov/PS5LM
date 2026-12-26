@@ -163,6 +163,9 @@ void set_activity_sink(StatsCollector * stats);
 
 std::string local_address();
 
+// The key that requests to the app's own server, on `port`, carry from now on.
+void set_server_key(int port, const std::string & key);
+
 // A tiny HTTP GET over loopback; returns the body, or empty.
 std::string http_get(int port, const char * path, int timeout_s = 1);
 // The same with a JSON body, as a POST; reads the answer to its end.

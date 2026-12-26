@@ -46,6 +46,32 @@ std::string url_encode(const std::string & s) {
     return out;
 }
 
+// A file's path in a repository: its folders stay, "#", "?" and spaces do not.
+std::string url_path(const std::string & s) {
+    std::string out;
+    for (size_t at = 0; at <= s.size();) {
+        const size_t slash = std::min(s.find('/', at), s.size());
+        out += url_encode(s.substr(at, slash - at));
+        if (slash < s.size()) {
+            out += '/';
+        }
+        at = slash + 1;
+    }
+    return out;
+}
+
+// A field of an object from a file or a server, or `none` when it is missing or
+// of another type: json's value() throws on those.
+std::string field(const nlohmann::json & j, const char * key) {
+    const auto it = j.is_object() ? j.find(key) : j.end();
+    return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
+uint64_t field(const nlohmann::json & j, const char * key, uint64_t none) {
+    const auto it = j.is_object() ? j.find(key) : j.end();
+    return it != j.end() && it->is_number_unsigned() ? it->get<uint64_t>() : none;
+}
+
 // A whole response as a string, or empty with `error` set.
 std::string get_text(const std::string & url, const std::string & range, std::string * error, size_t limit = 64u << 20) {
     std::string body;
@@ -324,20 +350,28 @@ MarketView Market::snapshot() {
 }
 
 void Market::run(std::atomic<bool> & flag, std::function<void()> job) {
-    if (shutting_down_ || flag.exchange(true)) {
-        return;  // one at a time; the screen shows it is busy
-    }
     std::lock_guard<std::mutex> tlock(thread_mu_);
     if (shutting_down_) {
-        flag = false;
         return;
     }
+    if (flag) {
+        next_browse_ = std::move(job);  // one at a time: the newest asked for runs next
+        return;
+    }
+    flag = true;
     if (browse_thread_.joinable()) {
         browse_thread_.join();
     }
-    browse_thread_ = std::thread([&flag, job = std::move(job)] {
-        job();
-        flag = false;
+    browse_thread_ = std::thread([this, &flag, job = std::move(job)]() mutable {
+        while (job) {
+            job();
+            std::lock_guard<std::mutex> lock(thread_mu_);
+            job = shutting_down_ ? nullptr : std::move(next_browse_);
+            next_browse_ = nullptr;
+            if (!job) {
+                flag = false;
+            }
+        }
     });
 }
 
@@ -372,8 +406,8 @@ void Market::search(const std::string & query) {
         if (j.is_array()) {
             for (const auto & m : j) {
                 MarketRepo r;
-                r.id = m.value("id", std::string());
-                r.downloads = m.value("downloads", (uint64_t) 0);
+                r.id = field(m, "id");
+                r.downloads = field(m, "downloads", 0);
                 if (!r.id.empty()) {
                     repos.push_back(r);
                 }
@@ -402,12 +436,13 @@ void Market::open_repo(int index) {
     }
     run(browsing_, [this, index, id] {
         std::string error;
-        const std::string body = get_text(std::string(kHub) + "/api/models/" + id + "/tree/main", "", &error);
+        const std::string body = get_text(std::string(kHub) + "/api/models/" + url_path(id) + "/tree/main", "", &error);
         std::vector<MarketFile> files = parse_tree(body);
         std::lock_guard<std::mutex> lock(mutex_);
-        if (view_.open == index && index < (int) view_.repos.size()) {
-            view_.repos[(size_t) index].files = files;
+        if (view_.open != index || index >= (int) view_.repos.size() || view_.repos[(size_t) index].id != id) {
+            return;  // another list or repository by now
         }
+        view_.repos[(size_t) index].files = files;
         view_.status = !error.empty() ? error : files.empty() ? "No GGUF files in this repository" : "";
     });
 }
@@ -459,7 +494,7 @@ void Market::plan_file(int repo, int file) {
                 plans_.pop_back();
             }
             std::string error;
-            const std::string head = get_text(std::string(kHub) + "/" + job.repo + "/resolve/main/" + job.file,
+            const std::string head = get_text(std::string(kHub) + "/" + url_path(job.repo) + "/resolve/main/" + url_path(job.file),
                                               "bytes=0-16777215", &error, 16u << 20);
             const uint64_t total_sz = job.total_bytes ? job.total_bytes : job.bytes;
             const ModelInfo m = read_model_header(job.file, head, total_sz);
@@ -553,7 +588,7 @@ void Market::save_queue() {
                       { "state", state_name(d.state) }, { "note", d.note }, { "resume", d.resume }, { "save_as", d.save_as },
                       { "revision", d.revision } });
     }
-    std::ofstream(data_path("downloads.json")) << j.dump(1) << "\n";
+    write_whole(data_path("downloads.json"), j.dump(1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n");
 }
 
 void Market::load_queue() {
@@ -567,14 +602,14 @@ void Market::load_queue() {
         std::lock_guard<std::mutex> lock(mutex_);
         for (const auto & e : j) {
             Download d;
-            d.repo = e.value("repo", std::string());
-            d.file = e.value("file", std::string());
-            d.sha256 = e.value("sha256", std::string());
-            d.dir = e.value("dir", std::string());
-            d.bytes = e.value("bytes", (uint64_t) 0);
-            d.note = e.value("note", std::string());
-            d.save_as = e.value("save_as", std::string());
-            d.revision = e.value("revision", std::string());
+            d.repo = field(e, "repo");
+            d.file = field(e, "file");
+            d.sha256 = field(e, "sha256");
+            d.dir = field(e, "dir");
+            d.bytes = field(e, "bytes", 0);
+            d.note = field(e, "note");
+            d.save_as = field(e, "save_as");
+            d.revision = field(e, "revision");
             // Queued before Suggested entries were pinned: a file of one of them
             // goes to its revision, so the resumed download gets the pinned file.
             if (d.revision.empty()) {
@@ -586,12 +621,12 @@ void Market::load_queue() {
                     }
                 }
             }
-            const std::string st = e.value("state", std::string());
+            const std::string st = field(e, "state");
             // Running when the app stopped: carry on.
             d.state = st == "paused" ? DownloadState::paused : st == "failed" ? DownloadState::failed
                     : st == "done" ? DownloadState::done : DownloadState::queued;
             // v0.7 queues had no "resume": their partial files were written in order.
-            d.resume = e.value("resume", file_size(part_path(d)));
+            d.resume = field(e, "resume", file_size(part_path(d)));
             d.done = d.state == DownloadState::done ? d.bytes : d.resume;
             if (!d.repo.empty() && !d.file.empty()) {
                 if (d.state == DownloadState::queued) {
@@ -768,7 +803,8 @@ bool Market::fetch(Download & d) {
     constexpr uint64_t kPiece = 32ull << 20;
     const std::string part = part_path(d);
     const std::string to = part.substr(0, part.size() - 5);
-    const std::string url = std::string(kHub) + "/" + d.repo + "/resolve/" + (d.revision.empty() ? "main" : d.revision) + "/" + d.file;
+    const std::string url = std::string(kHub) + "/" + url_path(d.repo) + "/resolve/" +
+                            (d.revision.empty() ? "main" : d.revision) + "/" + url_path(d.file);
     std::error_code ec;
     std::filesystem::create_directories(d.dir, ec);
     const auto publish = [&](bool save) {
@@ -1008,20 +1044,22 @@ bool Market::fetch(Download & d) {
     publish(true);
     sha256_t h;
     sha256_init(&h);
+    uint64_t checked = 0;
+    bool readable = false;
     if (FILE * in = std::fopen(part.c_str(), "rb")) {
         std::vector<unsigned char> buf(8u << 20);
-        uint64_t read = 0;
         auto shown = std::chrono::steady_clock::now();
         for (size_t n; (n = std::fread(buf.data(), 1, buf.size(), in)) > 0;) {
             sha256_update(&h, buf.data(), n);
-            read += n;
+            checked += n;
             const auto now = std::chrono::steady_clock::now();
             if (now - shown >= std::chrono::seconds(1)) {
                 shown = now;
-                d.note = "Checking the SHA-256, " + std::to_string((int) (100.0 * (double) read / (double) d.bytes)) + "%";
+                d.note = "Checking the SHA-256, " + std::to_string((int) (100.0 * (double) checked / (double) d.bytes)) + "%";
                 publish(false);
             }
         }
+        readable = std::ferror(in) == 0;
         std::fclose(in);
     }
     unsigned char digest[32];
@@ -1030,7 +1068,13 @@ bool Market::fetch(Download & d) {
     for (int i = 0; i < 32; ++i) {
         std::snprintf(hex + 2 * i, 3, "%02x", digest[i]);
     }
-    if (!d.sha256.empty() && d.sha256 != hex) {
+    if (!readable || checked < d.bytes) {
+        // Not a wrong file, one that could not be read back: it stays, and
+        // trying again checks it again (or gets what is missing of it).
+        d.resume = d.done = readable ? checked : d.bytes;
+        d.state = DownloadState::failed;
+        d.note = "Failed: the file could not be read to check it; Cross tries again";
+    } else if (!d.sha256.empty() && d.sha256 != hex) {
         unlink(part.c_str());
         d.resume = d.done = 0;
         d.state = DownloadState::failed;

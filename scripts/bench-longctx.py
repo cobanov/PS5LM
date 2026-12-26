@@ -115,11 +115,16 @@ def wait_ready(timeout=120):
         time.sleep(1.0)
     return None
 
+HEADERS = {"Content-Type": "application/json"}
+if os.environ.get("PS5LM_API_KEY"):  # the key in the app's Settings, when one is set
+    HEADERS["Authorization"] = "Bearer " + os.environ["PS5LM_API_KEY"]
+
+
 def post_json(endpoint, payload, timeout=3600):
     req = urllib.request.Request(
         f"{API}{endpoint}",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=HEADERS,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:

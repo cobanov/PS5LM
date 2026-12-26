@@ -11,7 +11,9 @@
 # in (including untracked file contents). While the tree is still in that state
 # matching patches are skipped; if patches were edited, reordered, or removed,
 # the tree resets cleanly before re-applying; a tree edited manually since is
-# checked patch by patch without clobbering user changes.
+# checked patch by patch without clobbering user changes. Such a tree is marked
+# "edited" in the stamp: a reset would delete those edits, so when the patches
+# change this stops and says so instead.
 set -euo pipefail
 tree=${1:?usage: apply-patches.sh TREE PATCH...}
 shift
@@ -39,7 +41,10 @@ for patch in "$@"; do
 done
 desired_trimmed=${desired%$'\n'}
 known=""
-if [ -f "$stamp" ] && [ "$(head -n 1 "$stamp")" = "$(state)" ]; then
+edited=""
+stamped=""
+[ ! -f "$stamp" ] || read -r stamped edited < "$stamp" || true  # an empty stamp is no stamp
+if [ -n "$stamped" ] && [ "$stamped" = "$(state)" ]; then
     known=$(tail -n +2 "$stamp")
     if [ "$known" = "$desired_trimmed" ]; then
         exit 0
@@ -48,12 +53,25 @@ if [ -f "$stamp" ] && [ "$(head -n 1 "$stamp")" = "$(state)" ]; then
     # any edit, reorder, or removal resets the pristine patched tree cleanly.
     if [ -n "$known" ] && [ "${desired_trimmed#"$known"$'\n'}" != "$desired_trimmed" ]; then
         :
+    elif [ -n "$edited" ]; then
+        cat >&2 <<EOF
+apply-patches: $tree was edited by hand and the patches changed since.
+Applying them again would delete those edits, so nothing was changed. Save them first, for example:
+  git -C "$tree" diff > edits.diff    # new files: git -C "$tree" status
+then reset the tree and run this again:
+  git -C "$tree" reset --hard && git -C "$tree" clean -fd
+EOF
+        exit 1
     else
         rm -f "$stamp"
         git -C "$tree" reset -q --hard HEAD
         git -C "$tree" clean -q -fd
         known=""
     fi
+elif [ -n "$(git -C "$tree" status --porcelain)" ]; then
+    edited=edited
+else
+    edited=""
 fi
 applied=""
 for patch in "${patches[@]}"; do
@@ -63,4 +81,4 @@ for patch in "${patches[@]}"; do
     fi
     applied+="$sum"$'\n'
 done
-{ state; printf '%s' "$applied"; } > "$stamp"
+{ printf '%s%s\n' "$(state)" "${edited:+ $edited}"; printf '%s' "$applied"; } > "$stamp"

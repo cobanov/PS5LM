@@ -130,6 +130,7 @@ class Market {
     std::atomic<int>  stop_{ 0 };          // 1 pause, 2 cancel the running download
     std::atomic<bool> shutting_down_{ false };
     std::thread       browse_thread_;
+    std::function<void()> next_browse_;  // asked for while one ran, under thread_mu_
     std::thread       plan_thread_;
     std::thread       worker_thread_;
 };

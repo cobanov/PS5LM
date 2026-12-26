@@ -34,6 +34,25 @@
 #include <unistd.h>
 #include <vector>
 
+#ifdef __GLIBC__
+#include <dlfcn.h>
+#include <sys/statvfs.h>
+
+// What std::filesystem::space() sees, to test a full drive without filling one.
+static std::atomic<uint64_t> g_drive_free{ UINT64_MAX };  // UINT64_MAX: what the drive really has
+
+template <class T> static int fake_statvfs(const char * name, const char * path, T * out) {
+    const auto real = (int (*)(const char *, T *)) dlsym(RTLD_NEXT, name);
+    const int  rc   = real(path, out);
+    if (rc == 0 && g_drive_free != UINT64_MAX) {
+        out->f_bavail = out->f_bfree = g_drive_free / out->f_frsize;
+    }
+    return rc;
+}
+extern "C" int statvfs(const char * path, struct statvfs * out) noexcept { return fake_statvfs("statvfs", path, out); }
+extern "C" int statvfs64(const char * path, struct statvfs64 * out) noexcept { return fake_statvfs("statvfs64", path, out); }
+#endif
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -1136,6 +1155,42 @@ void test_disk_budget_and_sweep(const fs::path & qwen35_path) {
     // Destructor must unlink ALL files (both states and retained active_slots)
     CHECK(count_ckpt_files(tmp.path) == 0);
     std::printf("  PASS\n");
+}
+
+// ---- Test 9b: a drive too full even without this cache keeps the entries there are ----
+void test_full_drive_keeps_entries(const fs::path & qwen35_path) {
+#ifdef __GLIBC__
+    std::printf("[9b] test_full_drive_keeps_entries...\n");
+    MiniModel m(qwen35_path);
+    TempDir tmp("full");
+    server_prompt_cache cache(0, 0, tmp.path.string(), /*limit_disk_mib=*/64);
+    const auto save_chat = [&](int seed) {
+        const llama_tokens toks = make_token_seq(40, seed);
+        llama_memory_seq_rm(llama_get_memory(m.ctx), 0, -1, -1);
+        decode_range(m.ctx, 0, toks, 0, 28);
+        auto ckpt = make_checkpoint(m.ctx, 0, 28);
+        decode_range(m.ctx, 0, toks, 28, 32);
+        server_prompt p;
+        p.tokens = server_tokens(llama_tokens(toks.begin(), toks.begin() + 32), false);
+        p.checkpoints.push_back(ckpt);
+        cache.save(p, m.ctx, nullptr, 0);
+        cache.drain_deferred_removals();
+    };
+    save_chat(8101);
+    save_chat(8102);
+    const size_t before = sum_ckpt_bytes_on_disk(tmp.path);
+    CHECK(before > 0);
+
+    g_drive_free = 1ull << 20;
+    std::error_code ec;
+    CHECK(fs::space(tmp.path, ec).available <= 1ull << 20);
+    save_chat(8103);
+    g_drive_free = UINT64_MAX;
+    CHECK(sum_ckpt_bytes_on_disk(tmp.path) == before);
+    std::printf("  PASS\n");
+#else
+    (void) qwen35_path;
+#endif
 }
 
 // ---- Test 10: Case 2 rewind trims & reuses seg0, then appends seg1 with bit-exact reload ----
@@ -2480,6 +2535,7 @@ int main(int argc, char ** argv) {
     test_corruption_and_truncation_fallback(fdir / "tiny-qwen35.gguf");
     test_safe_fallbacks(fdir / "tiny-gemma2.gguf", fdir / "tiny-llama.gguf", fdir / "tiny-llama-dft-1l.gguf", fdir / "tiny-mamba.gguf", fdir / "tiny-kimi-k31.gguf");
     test_disk_budget_and_sweep(fdir / "tiny-qwen35.gguf");
+    test_full_drive_keeps_entries(fdir / "tiny-qwen35.gguf");
     test_case2_rewind_trims_and_reuses_seg0(fdir / "tiny-qwen35.gguf");
     test_exact_position_recr_tail_dedup(fdir / "tiny-qwen35.gguf");
     test_queued_prefetch_pipeline_and_hash_in_producer(fdir / "tiny-qwen35.gguf");

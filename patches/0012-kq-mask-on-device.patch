@@ -9,6 +9,9 @@ mask from them on the device (repeat, add, clamp, log: exactly 0 or -inf).
 A batch that needs anything else (several sequences in a stream, a sliding
 window, 2-D positions, ALiBi, non-causal attention) keeps the host mask, as
 does a cache in host memory. LLAMA_KQ_MASK_HOST=1 turns it off.
+Gemma 4 keeps the host mask too: its graph drops the tokens without an output
+before the last layers and copies their mask rows on the host, so a mask made
+on the device stopped the app with an assert as soon as the model loaded.
 
 On b12600 the mask is llama.cpp's llm_attn_mask, which also carries the cell
 rows of flash attention over K/V rows. The device mask is one more form of it
@@ -21,10 +24,10 @@ that make a dense mask themselves (attention with relative positions, as
 Inkling 2 uses, and the K-only caches) are as before: host mask.
 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 269b920fb..9d4520c62 100644
+index 1bd3f8d..a0b4631 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -68,6 +68,73 @@ static bool can_reuse_kq_mask(
+@@ -69,6 +69,73 @@ static bool can_reuse_kq_mask(
      return res;
  }
  
@@ -98,7 +101,7 @@ index 269b920fb..9d4520c62 100644
  static bool can_reuse_attn_mask(
          const llm_attn_mask & attn_mask,
          const llama_kv_cache_context * mctx,
-@@ -86,6 +153,19 @@ static bool can_reuse_attn_mask(
+@@ -87,6 +154,19 @@ static bool can_reuse_attn_mask(
      }
  
      if (!use_rows) {
@@ -118,7 +121,7 @@ index 269b920fb..9d4520c62 100644
          return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams);
      }
  
-@@ -114,7 +194,12 @@ static llm_attn_mask build_attn_inp_attn_mask(
+@@ -115,7 +195,12 @@ static llm_attn_mask build_attn_inp_attn_mask(
  
      if (n_kv_rows == 0) {
          attn_mask.rows = nullptr;
@@ -133,10 +136,10 @@ index 269b920fb..9d4520c62 100644
          const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
  
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index b5956ead9..0f0d2c711 100644
+index 116b713..42a194f 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -355,6 +355,13 @@ struct llm_attn_mask {
+@@ -354,6 +354,13 @@ struct llm_attn_mask {
  
      // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
      bool block_uniform = false;
@@ -151,7 +154,7 @@ index b5956ead9..0f0d2c711 100644
  
  class llm_graph_input_attn_no_cache : public llm_graph_input_i {
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index fbe422a27..f001cd2d4 100644
+index fbe422a..03a3e28 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -368,6 +368,7 @@ llama_kv_cache::llama_kv_cache(
@@ -177,7 +180,7 @@ index fbe422a27..f001cd2d4 100644
      // fill the cell rows of each slice
      if (attn_mask.rows && attn_mask.rows->buffer) {
          GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
-@@ -1977,6 +1986,88 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+@@ -1977,6 +1986,93 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
      }
  }
  
@@ -186,6 +189,11 @@ index fbe422a27..f001cd2d4 100644
 +
 +    const char * env = getenv("LLAMA_KQ_MASK_HOST");
 +    if ((env && atoi(env) != 0) || ctxs_bufs.no_alloc || layers.empty()) {
++        return;
++    }
++
++    // Gemma 4 copies the rows of the tokens it keeps out of the mask on the host
++    if (model.arch == LLM_ARCH_GEMMA4) {
 +        return;
 +    }
 +
@@ -266,7 +274,7 @@ index fbe422a27..f001cd2d4 100644
  void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
      const int64_t n_tokens = ubatch->n_tokens;
  
-@@ -3124,6 +3215,14 @@ void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama
+@@ -3124,6 +3220,14 @@ void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama
      kv->set_input_pos_bucket(dst, ubatch);
  }
  
@@ -282,7 +290,7 @@ index fbe422a27..f001cd2d4 100644
      kv->set_input_relative_pos(dst, ubatch, extent);
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 1b40f6fc4..43fc56d52 100644
+index 1b40f6f..43fc56d 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -251,6 +251,11 @@ public:

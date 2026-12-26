@@ -272,6 +272,33 @@ class ConsoleTests(unittest.TestCase):
             probes.update({30052: 'silent', 2121: 'silent'})   # nothing answers: off or in rest mode
             self.assertEqual(devices.ps5_mode('192.168.50.21'), dict(mode='offline'))
 
+    def test_a_console_with_an_api_key_is_still_seen_serving(self):
+        class Server(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                allowed = self.path == '/health' or self.headers['Authorization'] == 'Bearer second'
+                body = json.dumps(dict(model_path='/data/PS5LM/models/a.gguf', total_slots=2)).encode()
+                self.send_response(200 if allowed else 401)
+                self.end_headers()
+                self.wfile.write(body if allowed else b'{}')
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Server)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        probes = lambda address, port, timeout=0.6: 'open' if port == devices.FTP_PORT else 'refused'
+        with (patch.object(devices, 'APP_PORT', server.server_port), patch.object(devices, 'port_probe', probes),
+              patch.dict(devices.console_keys, {'127.0.0.1': 'first'}, clear=True)):
+            # The key on the console was changed, then its settings cannot be read.
+            FakeFTP.files[devices.SETTINGS_FILE] = '{"api_key": "second"}'
+            self.assertEqual(devices.ps5_mode('127.0.0.1'), dict(mode='serving', model='/data/PS5LM/models/a.gguf', slots=2))
+            self.assertEqual(devices.console_keys, {'127.0.0.1': 'second'})
+            devices.console_keys.clear()
+            FakeFTP.files[devices.SETTINGS_FILE] = 'not json'
+            self.assertEqual(devices.ps5_mode('127.0.0.1'), dict(mode='serving', model='', slots=None))
+
     def test_port_probe(self):
         import socket
         with socket.socket() as listener:

@@ -1,0 +1,113 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 89ff7d5..66f643d 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3434,7 +3434,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         {"--cors-origins"}, "ORIGINS",
+         string_format(
+             "comma-separated list of allowed origins for CORS (default: %s)\n"
+-            "if set to special value 'localhost', only allow same-origin requests (e.g. the built-in UI)",
++            "if set to special value 'localhost', only allow same-origin requests (e.g. the built-in UI)\n"
++            "unless set to '*', a server without an API key also refuses public domain names it is not told about here",
+         params.cors_origins.c_str()),
+         [](common_params & params, const std::string & value) {
+             params.cors_origins = value;
+diff --git a/tools/server/server-http.cpp b/tools/server/server-http.cpp
+index e06144b..7290f1e 100644
+--- a/tools/server/server-http.cpp
++++ b/tools/server/server-http.cpp
+@@ -116,16 +116,38 @@ static std::string host_name(const std::string & host) {
+     return ascii_lower(host.substr(0, host.find(':')));
+ }
+ 
+-// DNS rebinding guard: a page whose own name resolves to 127.0.0.1 reaches a loopback
+-// connection with that name in Host, so Host names loopback or the host of an allowed origin
+-static bool request_host_is_allowed(const std::string & cors_origins, const httplib::Request & req) {
+-    if (!addr_is_loopback(req.local_addr)) {
++// true if no page on the internet can be served under this Host name: none at all, an IP
++// address, a name without a dot, or a suffix the public DNS does not give to strangers
++static bool host_name_is_local(std::string name) {
++    if (!name.empty() && name.back() == '.') {
++        name.pop_back();
++    }
++    if (name.find('.') == std::string::npos || name.find(':') != std::string::npos ||
++            name.find_first_not_of("0123456789.") == std::string::npos) {
+         return true;
+     }
++    for (const char * suffix : { ".localhost", ".local", ".localdomain", ".lan", ".home", ".internal", ".home.arpa",
++                                 ".fritz.box", ".ts.net" }) {
++        if (string_ends_with(name, suffix)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// DNS rebinding guard: a page whose own name resolves to 127.0.0.1 reaches a loopback
++// connection with that name in Host, so Host names loopback or the host of an allowed origin.
++// The same works with an address on the LAN, where a server without an API key accepts only
++// local names (with a key, such a page gets no further than any other client without it)
++static bool request_host_is_allowed(const std::string & cors_origins, bool has_api_key, const httplib::Request & req) {
+     const std::string host = req.get_header_value("Host");
+     const std::string name = host_name(host);
+-    // the unspecified addresses only reach this machine, e.g. curl http://0.0.0.0:8080
+-    if (name == "localhost" || name == "0.0.0.0" || name == "::" || addr_is_loopback(name)) {
++    if (!addr_is_loopback(req.local_addr)) {
++        if (has_api_key || host_name_is_local(name)) {
++            return true;
++        }
++    } else if (name == "localhost" || name == "0.0.0.0" || name == "::" || addr_is_loopback(name)) {
++        // the unspecified addresses only reach this machine, e.g. curl http://0.0.0.0:8080
+         return true;
+     }
+     if (cors_origins == "localhost") {
+@@ -143,12 +165,13 @@ static bool request_host_is_allowed(const std::string & cors_origins, const http
+ 
+ // CSRF guard when CORS is not "*"
+ // no ACAO header only hides the response, browsers still send simple requests (text/plain POST, no-cors GET), so reject them here
+-static bool request_origin_is_allowed(const std::string & cors_origins, const httplib::Request & req, bool is_frontend_path) {
++static bool request_origin_is_allowed(const std::string & cors_origins, bool has_api_key, const httplib::Request & req,
++                                      bool is_frontend_path) {
+     if (cors_origins == "*") {
+         return true;
+     }
+ 
+-    if (!request_host_is_allowed(cors_origins, req)) {
++    if (!request_host_is_allowed(cors_origins, has_api_key, req)) {
+         return false;
+     }
+ 
+@@ -433,7 +456,8 @@ bool server_http_context::init_listener(const common_params & params) {
+     const bool managed_by_router = std::getenv(SERVER_ENV_ROUTER_PORT) != nullptr;
+ 
+     // register server middlewares
+-    srv->set_pre_routing_handler([&params, managed_by_router, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
++    // params is a copy: loading the model writes to the caller's while requests already come in
++    srv->set_pre_routing_handler([params = params, managed_by_router, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
+         if (managed_by_router && (req.has_header("Origin") || req.has_header("Sec-Fetch-Site") || req.has_header("Sec-Fetch-Mode"))) {
+             SRV_WRN("rejected browser request on router child: %s %s\n", req.method.c_str(), req.path.c_str());
+             res.status = 403;
+@@ -454,6 +478,14 @@ bool server_http_context::init_listener(const common_params & params) {
+             res.set_header("Access-Control-Allow-Origin", req.get_header_value("Origin"));
+         } else if (params.cors_origins == "localhost") {
+             // special case: same-origin only, no CORS header needed
++        } else if (params.cors_origins.find(',') != std::string::npos) {
++            // a browser takes one origin, not the list
++            for (const auto & allowed : string_split<std::string>(params.cors_origins, ',')) {
++                if (string_strip(allowed) == req.get_header_value("Origin")) {
++                    res.set_header("Access-Control-Allow-Origin", string_strip(allowed));
++                }
++            }
++            res.set_header("Vary", "Origin");
+         } else {
+             res.set_header("Access-Control-Allow-Origin", params.cors_origins);
+         }
+@@ -465,7 +497,7 @@ bool server_http_context::init_listener(const common_params & params) {
+             res.set_content("", "text/html"); // blank response, no data
+             return httplib::Server::HandlerResponse::Handled; // skip further processing
+         }
+-        if (!request_origin_is_allowed(params.cors_origins, req, frontend_paths.count(req.path) > 0)) {
++        if (!request_origin_is_allowed(params.cors_origins, !params.api_keys.empty(), req, frontend_paths.count(req.path) > 0)) {
+             SRV_WRN("(CORS) rejected cross-origin request: %s %s, host = '%s', origin = '%s', sec-fetch-site = '%s'\n",
+                     req.method.c_str(), req.path.c_str(), req.get_header_value("Host").c_str(),
+                     req.get_header_value("Origin").c_str(), req.get_header_value("Sec-Fetch-Site").c_str());

@@ -1,0 +1,19 @@
+diff --git a/common/chat.cpp b/common/chat.cpp
+index 60f0fe7..b976140 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -37,7 +37,13 @@ using json = common_json;
+ 
+ static std::string format_time(const std::chrono::system_clock::time_point & now, const std::string & format) {
+     auto               time       = std::chrono::system_clock::to_time_t(now);
+-    auto               local_time = *std::localtime(&time);
++    // localtime() returns one buffer shared by every thread, and requests are templated at once
++    std::tm            local_time = {};
++#ifdef _WIN32
++    localtime_s(&local_time, &time);
++#else
++    localtime_r(&time, &local_time);
++#endif
+     std::ostringstream ss;
+     ss << std::put_time(&local_time, format.c_str());
+     auto res = ss.str();
