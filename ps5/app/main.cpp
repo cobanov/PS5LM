@@ -677,6 +677,7 @@ void * run_server(void *) {
 
 struct Models {
     double                 budget_gib = 0;   // GPU memory free before any model
+    uint64_t               prealloc_x = 0;   // the last plan's flash-attention scratch (GGML_VK_PREALLOC_X)
     std::vector<ModelRow>  rows;
     std::string            running;          // path of the model llama-server has
     pthread_t              server{};
@@ -798,6 +799,7 @@ struct Models {
         model_part.ctx         = p.ctx;
         model_part.kv_type     = p.kv_type;
         model_part.kv_gib      = p.kv_gib;
+        prealloc_x             = p.fits ? p.scratch_bytes : 0;
         if (p.fits && p.stream_rows) {
             // Respect any explicit overrides in env.txt (overwrite = 0).
             setenv("LLAMA_STREAM_ROWS", "1", 0);
@@ -1278,6 +1280,14 @@ int main(int, char **) {
             // server reads LLAMA_INTROSPECT when its thread starts, below. The
             // setting wins over env.txt, so the row always says what the server does.
             setenv("LLAMA_INTROSPECT", models.settings.introspect ? "1" : "0", 1);
+            // Flash attention's f16 copy of the cache (a quantized one, or an
+            // f16 one from -ub 256) at the planned context, made whole the
+            // first time it is needed instead of growing during a chat
+            // (patches/0046). env.txt, read earlier, keeps its own value.
+            if (models.prealloc_x != 0) {
+                setenv("GGML_VK_PREALLOC_X", std::to_string(models.prealloc_x).c_str(), 0);
+                ps5lm::log_line("attention scratch %s bytes, whole at the first prompt\n", getenv("GGML_VK_PREALLOC_X"));
+            }
             models.start(path, args, stats, model_part);
         } else {
             stats.set_state(ServerState::no_model);

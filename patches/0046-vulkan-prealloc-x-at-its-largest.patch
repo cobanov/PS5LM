@@ -1,0 +1,25 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index dd46f1a..7291f12 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -9681,6 +9681,20 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+         const uint64_t v_sz = (uint64_t)ggml_nelements(v) * kv_scratch_ts;
+         if (ctx->prealloc_size_x < k_sz + v_sz) {
+             ctx->prealloc_size_x = k_sz + v_sz;
++            // PS5LM: these copies follow the context, so prealloc_x is replaced
++            // by a larger buffer as a chat grows, and each old one is freed only
++            // once the work using it is done. On a console with a fixed pool that
++            // ran it out mid-chat. GGML_VK_PREALLOC_X (bytes, the app's plan for
++            // the full context) makes it at its largest the first time it grows
++            // here, in the context that runs the model's attention: not in one a
++            // model load makes for its uploads, nor in an image encoder's. A
++            // prerecord that aborts on the growth restores the size, and the
++            // recording that follows grows it the same way.
++            static const uint64_t prealloc_x_max = [] {
++                const char * v = getenv("GGML_VK_PREALLOC_X");
++                return v ? (uint64_t) std::strtoull(v, nullptr, 10) : (uint64_t) 0;
++            }();
++            ctx->prealloc_size_x = std::max<uint64_t>(ctx->prealloc_size_x, prealloc_x_max);
+             ggml_vk_preallocate_buffers(ctx, subctx);
+             if (ctx->prerec_aborted) { return; }
+         }
