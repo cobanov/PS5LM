@@ -1376,7 +1376,10 @@ Plan plan_model(const ModelInfo & m, double budget_gib, uint32_t ctx_cap, const 
             try_fit(kv_force, p.ubatch, base_reserve, budget_gib - min_cache - 0.5, p);
             if (p.fits) {
                 const double free_gib = budget_gib - p.total_gib - 0.5;
-                p.moe_cache_mib = static_cast<uint32_t>(free_gib * 4) * 256;
+                // Round down after reserving transient space. Smaller steps can
+                // keep up to 192 MiB more experts resident at the same context.
+                constexpr uint32_t cache_step_mib = 64;
+                p.moe_cache_mib = static_cast<uint32_t>(free_gib * 1024 / cache_step_mib) * cache_step_mib;
                 p.moe_stream = true;
                 p.stream_rows = rows;
                 p.weights_gib += p.moe_cache_mib / 1024.0;

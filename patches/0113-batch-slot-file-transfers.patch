@@ -1,0 +1,31 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4776,19 +4776,13 @@
+ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
+     llama_file file(filepath, "wb");
+
+-    file.write_u32(LLAMA_STATE_SEQ_MAGIC);
+-    file.write_u32(LLAMA_STATE_SEQ_VERSION);
+-
+-    // save the prompt
+-    file.write_u32((uint32_t) n_token_count);
+-    file.write_raw(tokens, sizeof(llama_token) * n_token_count);
+-
+-    // save the context state using stream saving
+-    llama_io_write_file io(&file);
+-    state_seq_write_data(io, seq_id, 0);
+-
+-    const size_t res = file.tell();
+-    GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
+-
++    // Keep the stream format and its batched GPU transfers. Only cached
++    // host mappings are read directly, after backend synchronization.
++    const size_t res = state_seq_save_stream(seq_id, tokens, n_token_count,
++            [](const void * data, size_t size, void * ud) {
++                static_cast<llama_file *>(ud)->write_raw(data, size);
++                return true;
++            }, &file);
++    GGML_ASSERT(res == file.tell());
+     return res;
+ }

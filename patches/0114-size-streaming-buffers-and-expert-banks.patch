@@ -1,0 +1,51 @@
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -2115,6 +2115,7 @@
+         std::vector<direct_slice> slices;
+         size_t total_direct_bytes = 0;
+         size_t slice_align = 4096;
++        size_t largest_slice = 0;
+
+         for (const auto & dt : direct_tensors) {
+             slice_align = std::max(slice_align, files.at(dt.weight->idx)->read_alignment());
+@@ -2124,6 +2125,7 @@
+                 const size_t va_mis = (size_t) ((uintptr_t) (dt.host_ptr + off) & 4095u);
+                 const size_t max_ch = (va_mis != 0u && kSliceBytes > va_mis) ? (kSliceBytes - va_mis) : kSliceBytes;
+                 const size_t ch     = std::min(max_ch, dt.n_size - off);
++                largest_slice = std::max(largest_slice, ch);
+                 slices.push_back({ dt.weight->idx, (uint64_t) dt.weight->offs + off, ch, dt.host_ptr + off });
+                 off += ch;
+             }
+@@ -2135,7 +2137,8 @@
+
+         const size_t max_workers = std::min<size_t>(4u, std::max<size_t>(1u, std::thread::hardware_concurrency()));
+         const size_t n_workers   = std::min(max_workers, slices.size());
+-        const size_t bounce_cap  = kSliceBytes + 2u * slice_align;
++        // Allow both ends of a direct read to round out to the file alignment.
++        const size_t bounce_cap  = largest_slice + 2u * slice_align;
+
+         std::atomic<size_t>   next_slice{0};
+         std::atomic<size_t>   done_bytes{0};
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -733,8 +733,16 @@
+             const int32_t n_expert  = g.ref[0]->ne[2];
+             const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+             const int32_t max_slots = g.layers.size()*n_expert;
+-            while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
+-                g.n_slots++;
++            // Aligned bank sizes are monotone. Find the last slot that fits
++            // without walking every expert in a large streamed model.
++            int32_t hi = max_slots;
++            while (g.n_slots < hi) {
++                const int32_t mid = hi - (hi - g.n_slots) / 2;
++                if (alloc_size(g, mid) <= budget) {
++                    g.n_slots = mid;
++                } else {
++                    hi = mid - 1;
++                }
+             }
+             if (g.n_slots < n_expert_used) {
+                 if (get_stream_src(g.ref[0], nullptr)) {

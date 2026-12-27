@@ -119,6 +119,19 @@ int main(int argc, char ** argv) {
         assert(std::find(qp.args.begin(), qp.args.end(), "--moe-stream") != qp.args.end());
         assert(has_args(qp, "-ctkd", "q8_0") && has_args(qp, "-ctvd", "q8_0"));
 
+        // A 64 MiB increase in the budget goes to streamed experts. Do not
+        // change KV, microbatch, context or the 512 MiB transient reserve.
+        for (int step = 0; step < 8; ++step) {
+            const double available = budget + step / 16.0;
+            const auto grown = ps5lm::plan_model(q4_full, available, 65536);
+            assert(grown.fits && grown.moe_stream && grown.ctx == qp.ctx);
+            assert(grown.kv_type == qp.kv_type && grown.ubatch == qp.ubatch);
+            assert(grown.reserve_gib == qp.reserve_gib);
+            assert(grown.moe_cache_mib == qp.moe_cache_mib + 64u * step);
+            assert(grown.total_gib + 0.5 <= available);
+            assert(grown.total_gib + 0.5 + 64.0 / 1024 > available);
+        }
+
         ps5lm::ModelInfo q4_vis = q4_full;
         q4_vis.mmproj = "/data/PS5LM/models/qwen4-35b/mmproj-F16.gguf";
         q4_vis.mmproj_bytes = 899283200ull;
