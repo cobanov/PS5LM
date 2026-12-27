@@ -12,15 +12,54 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
          const auto spec_state = sys_spec_state(slot.id);
          sys_cache->save(prefix, ctx_tgt, ctx_dft, slot.id, /*anchor=*/true, spec_state.empty() ? nullptr : &spec_state);
      }
-@@ -3713,7 +3717,10 @@
-         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
-         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
- 
--        common_speculative_flush(spec.get(), slot.id);
+@@ -3652,6 +3656,11 @@
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false, bool sys_boundary = false) {
+         const int id_task = slot.task->id;
++
 +        if (!common_speculative_flush(spec.get(), slot.id)) {
 +            SLT_WRN(slot, "%s", "skipping snapshot after failed draft catch-up\n");
 +            return;
 +        }
- 
+
+         // evict checkpoints within min-step of a previous checkpoint, unless they were
+         // created by the current task
+@@ -3712,8 +3721,6 @@
+         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
+         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
+         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+-
+-        common_speculative_flush(spec.get(), slot.id);
+
          cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
          cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+@@ -3888,11 +3895,13 @@
+         n_written = 0;
+         std::vector<uint8_t> data_dft;
+         std::vector<uint8_t> data_spec;
+-        common_speculative_flush(spec.get(), slot.id);
+
+         if (ctx_dft != nullptr) {
+             data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
+-            llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
++            if (data_dft.empty() || llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(),
++                        slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != data_dft.size()) {
++                return false;
++            }
+         }
+         common_speculative_get_state(spec.get(), slot.id, data_spec);
+         if (data_dft.empty() && data_spec.empty()) {
+@@ -4229,6 +4238,13 @@
+
+                     std::string filename = task.slot_action.filename;
+                     std::string filepath = task.slot_action.filepath;
++
++                    // Catch up before opening the slot file so a failed draft
++                    // decode cannot overwrite the previous good snapshot.
++                    if (!common_speculative_flush(spec.get(), slot->id)) {
++                        send_error(task, "Unable to save slot: draft catch-up failed", ERROR_TYPE_SERVER);
++                        break;
++                    }
+
+                     std::vector<char> packed;
+                     try {

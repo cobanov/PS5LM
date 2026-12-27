@@ -1,0 +1,18 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5420,7 +5420,13 @@
+                                     n_past_max = 0;
+                                 }
+                                 if (const auto * e = sys_cache->find(slot.task->tokens, (size_t) std::max<int32_t>(0, n_past_max))) {
+-                                    if ((int32_t) e->tokens.size() > n_past) {
++                                    // A partial checkpoint can restore the recurrent state while
++                                    // leaving an older compact index without the raw rows for this
++                                    // rewind. Prefer a complete prefix to dropping the whole prompt
++                                    // in try_seq_rm(). Keep any longer, usable live slot.
++                                    if ((int32_t) e->tokens.size() > n_past ||
++                                            !llama_state_seq_park_can_trim(ctx_tgt, slot.id, pos_next) ||
++                                            (ctx_dft && !llama_state_seq_park_can_trim(ctx_dft, slot.id, pos_next))) {
+                                         bool sys_ok = false;
+                                         try {
+                                             sys_ok = sys_cache->load(*e, ctx_tgt, ctx_dft, slot.id);
