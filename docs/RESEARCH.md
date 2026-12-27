@@ -13,11 +13,13 @@ What is known about the platform and the prior work, as of October 2026, with so
 
 [Relapse](https://github.com/ntfargo/Relapse-Exploit) (ntfargo, 29 September 2026) covers firmware 7.00 to 13.60 on the PS5 and the PS5 Pro. It starts in the browser (a JavaScriptCore info leak and a structured clone object-pool mismatch that corrupts a typed array) and reaches kernel read/write through a use-after-free race in `aio_multi_wait`. It does not survive a reboot. Firmware 14.00 (16 September 2026) closes it.
 
-On top of it: kstuff (fake-signed executables), a HEN (etaHEN or OnionHEN) and [elfldr](https://github.com/ps5-payload-dev/elfldr), which runs ELF payloads sent to port 9021. Tools from [ps5-payload-dev](https://github.com/ps5-payload-dev): ftpsrv (2121), klogsrv (3232), shsrv (2323), gdbsrv, websrv (8080).
+[ElNino](https://github.com/BreadJS/elnino) (BreadJS, Ascend, GK1899, December 2026) covers 14.00 to 14.42 from the same browser. It also does not survive a reboot.
+
+On top of either: kstuff or kstuff-ng (fake-signed executables and FPKG patches), a HEN (etaHEN or OnionHEN on 13.60 and below; nexHEN on 14.x) and [elfldr](https://github.com/ps5-payload-dev/elfldr), which runs ELF payloads sent to port 9021. Tools from [ps5-payload-dev](https://github.com/ps5-payload-dev): ftpsrv (2121), klogsrv (3232), shsrv (2323), gdbsrv, websrv (8080).
 
 ## The SDK
 
-[ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk) v0.43 (29 August 2026). Clang's `x86_64-sie-ps5` target with any host LLVM from 15 to 21; macOS works with Homebrew's LLVM. Ships libc++, a CMake toolchain and Meson cross files. Payloads take arguments through elfldr as `file:/path/to/elf?args=...`.
+[ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk) v0.50 (19 November 2026, kernel offsets for 14.00 to 14.22; 14.23 to 14.42 need the main branch). Clang's `x86_64-sie-ps5` target with any host LLVM from 15 to 21; macOS works with Homebrew's LLVM. Ships libc++, a CMake toolchain and Meson cross files. Payloads take arguments through elfldr as `file:/path/to/elf?args=...`.
 
 ## Prior work this project builds on
 

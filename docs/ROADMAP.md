@@ -23,7 +23,7 @@ Decoding is bound by memory bandwidth: tokens per second ≈ effective bandwidth
 
 ## Phase 0: toolchain and console facts
 
-- [x] ps5-payload-dev SDK v0.43, pinned by checksum (`scripts/setup-sdk.sh`)
+- [x] ps5-payload-dev SDK v0.50, pinned by checksum (`scripts/setup-sdk.sh`)
 - [x] macOS host toolchain: Homebrew `llvm@21` and `lld` (`scripts/env.sh`)
 - [x] `probes/memprobe` builds
 - [x] `scripts/host-relapse.sh` serves the exploit page from macOS or Linux; `scripts/console-setup.sh` sends ftpsrv, klogsrv and shsrv after it
