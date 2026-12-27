@@ -5,8 +5,8 @@
 #   Debian: apt install clang-18 lld-18 socat cmake ninja-build
 set -euo pipefail
 
-SDK_VERSION=v0.43
-SDK_SHA256=a9cc9929f21b2b2c5d5b309f3bab4997067c45281c0622cf4838b1aecba66fcb
+SDK_VERSION=v0.50
+SDK_SHA256=2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 deps="$root/.deps"

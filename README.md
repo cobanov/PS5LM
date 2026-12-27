@@ -114,6 +114,11 @@ these payloads loaded:
 | [elfldr](https://github.com/ps5-payload-dev/elfldr) (port 9021) | temperature, power and real free space, through ps5-exporter; full-speed downloads, through the app's own ftpsrv | recommended |
 | [ftpsrv](https://github.com/ps5-payload-dev/ftpsrv) (port 2121) | installing the app, copying models from a PC; downloads write through it when it runs | recommended |
 
+On firmware **14.00 to 14.22** use the 14.x payloads instead: [ElNino](https://github.com/BreadJS/elnino),
+[kstuff-ng](https://github.com/EchoStretch/kstuff-ng) `kstuff-14xx.elf`, [nexHEN](https://github.com/ItsJokerZz/nexHEN)
+v1.50 or newer in place of etaHEN (etaHEN does not support 14.x yet), and ShadowMountPlus 1.17beta13a or newer.
+The bundled ftpsrv and ps5-exporter are built for this range; [docs/FW14.md](docs/FW14.md) has the steps and checks.
+
 1. Download `ps5lm-app-vX.Y.Z.zip` from the [latest release](https://github.com/cobanov/PS5LM/releases/latest) and unzip it.
 2. Copy the `PPSA99575` folder to `/data/homebrew` over FTP. ShadowMountPlus adds **PS5LM** to the
    home screen. If launch stops after the copy, check that the transfer kept the

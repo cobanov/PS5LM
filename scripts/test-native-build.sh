@@ -213,6 +213,9 @@ for patch in "$root"/patches/mesa/*.patch; do
     git -C "$mesa" apply --reverse --check "$patch"
 done
 export PS5_MESA_FORK="$mesa" PS5_MESA_REVISION="$mesa_patched"
+# build-app.sh builds the bundled ftpsrv and exporter with the upstream payload
+# SDK (14.xx-capable), not the title SDK fork.
+timeout 300 bash "$root/scripts/setup-sdk.sh"
 export PS5_VULKAN_ROOT="$vk" PS5_PAYLOAD_SDK="$vk/.deps/native/ps5-payload-sdk"
 # Upstream build-radv invokes Ninja without a job limit; bound both host and target stages.
 ninja_real="$(command -v ninja)"

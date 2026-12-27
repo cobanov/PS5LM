@@ -29,6 +29,8 @@ works too.
   (`ps5/app/ftp_writer.cpp`): the user's on 2121, else the app's own copy on 2123, which
   `build-app.sh` builds from `third_party/ftpsrv` with `patches/ftpsrv` and bundles as
   `payloads/ps5lm-ftpsrv.elf` ([CONSOLE.md](CONSOLE.md#the-titles-writes-slow-down-after-about-2-gb-41)).
+  The bundled ftpsrv and ps5-exporter are built with the upstream payload SDK from
+  `scripts/setup-sdk.sh` (not PS5_Vulkan's older SDK fork), so they start on firmware 14.00 to 14.22.
 
 ## Build
 
@@ -57,6 +59,7 @@ git clone https://github.com/mihawk-99/PS5_Vulkan
 (cd PS5_Vulkan && bash tools/setup-native-dependencies.sh &&
   PS5_MESA_REVISION=$(git -C ../PS5_Mesa rev-parse HEAD) bash tools/build-radv.sh release && make app)
 cd ../..
+scripts/setup-sdk.sh        # upstream payload SDK, used for the bundled ftpsrv and ps5-exporter
 scripts/build-app.sh        # build/app-ps5/title/PPSA99575
 scripts/release-app.sh      # build/release/ps5lm-app-vX.Y.Z.zip and its .sha256
 ```

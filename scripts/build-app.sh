@@ -6,7 +6,8 @@
 #
 # Needs PS5_Vulkan next to its forks (.deps/src: PS5_Vulkan, PS5_Mesa,
 # PS5_PayloadSDK), set up with its tools/setup-native-dependencies.sh,
-# tools/build-radv.sh release and `make app` (for the host tool and libc.prx).
+# tools/build-radv.sh release and `make app` (for the host tool and libc.prx),
+# and the payload SDK from scripts/setup-sdk.sh for the bundled payloads.
 #
 #   scripts/build-app.sh            configure, build and package
 #   PS5LM_PREBUILT_UI=OFF ...       omit the optional downloaded browser UI
@@ -17,6 +18,7 @@ export LC_ALL=C
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 vk=${PS5_VULKAN_ROOT:-$root/.deps/src/PS5_Vulkan}
 sdk="$vk/.deps/native/ps5-payload-sdk"
+payload_sdk="${PS5LM_PAYLOAD_SDK:-$root/.deps/ps5-payload-sdk}"
 radv="$vk/.deps/native/radv-release"
 archive="$radv/lib/libvulkan_radeon.ps5.a"
 tool="$vk/build/host/ps5-native-tool"
@@ -29,8 +31,8 @@ glsdk=${PS5_OPENGL_SDK:-$(bash "$root/third_party/ps5-homebrew-ui/tools/fetch-op
 sce_sys="$root/ps5/app/sce_sys"
 param="$sce_sys/param.json"
 
-for f in "$archive" "$tool" "$vk/runtime/libc.prx" "$sdk/bin/prospero-lld" "$glsdk/lib/libPS5OpenGL.a"; do
-    [ -e "$f" ] || { echo "build-app: missing $f" >&2; exit 2; }
+for f in "$archive" "$tool" "$vk/runtime/libc.prx" "$sdk/bin/prospero-lld" "$payload_sdk/bin/prospero-lld" "$glsdk/lib/libPS5OpenGL.a"; do
+    [ -e "$f" ] || { echo "build-app: missing $f (payload SDK: run scripts/setup-sdk.sh)" >&2; exit 2; }
 done
 # patches/mesa is applied by hand, not here. Without 0010 a blocked write of the
 # driver's statistics line stops generation, so refuse an archive built without it.
@@ -74,10 +76,11 @@ fi
 # ftpsrv (drakmor's 1.16-ng-stable), PS5LM's copy: a payload the app sends to
 # elfldr when no ftpsrv answers (connect_ftp_writer in ps5/app/ftp_writer.hpp).
 # Payloads write to /data at full speed, the title does not after 2.2 GB.
-# patches/ftpsrv puts it on 127.0.0.1:2123 only, as ps5lm-ftpsrv.
+# patches/ftpsrv puts it on 127.0.0.1:2123 only, as ps5lm-ftpsrv. Built with
+# the upstream payload SDK: the app's SDK fork starts only up to 13.60.
 "$root/scripts/apply-patches.sh" "$ftpsrv" "$root"/patches/ftpsrv/*.patch
 mkdir -p "$out/ftpsrv"
-make -C "$ftpsrv" -f Makefile.ps5 PS5_PAYLOAD_SDK="$sdk" ELF="$out/ftpsrv/ps5lm-ftpsrv.elf" > "$out/ftpsrv.build.log" 2>&1 ||
+make -C "$ftpsrv" -f Makefile.ps5 PS5_PAYLOAD_SDK="$payload_sdk" ELF="$out/ftpsrv/ps5lm-ftpsrv.elf" > "$out/ftpsrv.build.log" 2>&1 ||
     { tail -30 "$out/ftpsrv.build.log" >&2; exit 1; }
 
 # CI may omit the optional browser UI download; the console dashboard is unaffected.
@@ -355,18 +358,27 @@ mkdir -p "$app/assets/audio/sfx/glass"
 cp "$root/ps5/app/assets/audio/sfx/"* "$app/assets/audio/sfx/glass/"
 # ps5-exporter (Marice, GPL-3.0): a title may not read the temperature, fan or
 # SoC power sensors, a payload may. The app sends it to elfldr when it is not
-# running. Pinned by version and hash, downloaded once into .deps.
-exporter="$root/.deps/ps5-exporter-0.2.0.elf"
-exporter_sha=0d19f7a293eeb30178ba562a3712abfdc50f6b6ebbe180ceaad92dc557948ba8
-if [ ! -f "$exporter" ]; then
-    curl -sSfL -o "$exporter.part" https://github.com/Marice/ps5-exporter/releases/download/v0.2.0/ps5-exporter.elf
-    mv "$exporter.part" "$exporter"
+# running. Built from the pinned source with the payload SDK: the prebuilt
+# v0.3.2 release starts only up to 13.60 (its __kernel_init has no 14.xx case).
+exporter_ver=0.3.2
+exporter_src="$root/.deps/ps5-exporter-$exporter_ver.tar.gz"
+exporter_sha=d7640367c781927b579c0a6cb0eda90ae23bc8c4e65736370503c8e0c566ea4f
+if [ ! -f "$exporter_src" ]; then
+    curl -sSfL -o "$exporter_src.part" "https://github.com/Marice/ps5-exporter/archive/refs/tags/v$exporter_ver.tar.gz"
+    mv "$exporter_src.part" "$exporter_src"
 fi
-echo "$exporter_sha  $exporter" | sha256sum -c --quiet || { echo "build-app: ps5-exporter hash mismatch" >&2; exit 1; }
+echo "$exporter_sha  $exporter_src" | sha256sum -c --quiet || { echo "build-app: ps5-exporter source hash mismatch" >&2; exit 1; }
+exporter_dir="$out/exporter-src"
+rm -rf -- "$exporter_dir"
+mkdir -p "$exporter_dir"
+tar -xzf "$exporter_src" -C "$exporter_dir" --strip-components=1
+make -C "$exporter_dir" PS5_PAYLOAD_SDK="$payload_sdk" > "$out/exporter.build.log" 2>&1 ||
+    { tail -30 "$out/exporter.build.log" >&2; exit 1; }
 mkdir -p "$app/payloads"
-cp "$exporter" "$app/payloads/ps5-exporter.elf"
-printf '%s\n' "ps5-exporter v0.2.0 by Marice, GPL-3.0-or-later: https://github.com/Marice/ps5-exporter" \
-    "Source: https://github.com/Marice/ps5-exporter/tree/v0.2.0" > "$app/payloads/ps5-exporter-NOTICE.txt"
+cp "$exporter_dir/ps5-exporter.elf" "$app/payloads/ps5-exporter.elf"
+printf '%s\n' "ps5-exporter v$exporter_ver by Marice, GPL-3.0-or-later: https://github.com/Marice/ps5-exporter" \
+    "Source: https://github.com/Marice/ps5-exporter/tree/v$exporter_ver, built from source with the payload SDK for firmware 14.xx." \
+    > "$app/payloads/ps5-exporter-NOTICE.txt"
 # ftpsrv (GPL-3.0-or-later), built above, with its licence and where its source is.
 cp "$out/ftpsrv/ps5lm-ftpsrv.elf" "$app/payloads/ps5lm-ftpsrv.elf"
 cp "$ftpsrv/LICENSE" "$app/payloads/ps5lm-ftpsrv-LICENSE.txt"
