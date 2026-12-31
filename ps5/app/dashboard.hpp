@@ -13,6 +13,7 @@
 #include "market.hpp"
 #include "settings.hpp"
 #include "stats.hpp"
+#include "update.hpp"
 #include "usb_input.hpp"
 
 #include "core/input.hpp"
@@ -56,9 +57,14 @@ class Dashboard {
         busy_text_ = std::move(text);
     }
     bool busy() const { return !busy_title_.empty(); }
+    bool confirming_update() const { return update_prompt_.visible(); }
     void open_library();  // the models on this console, cursor on the loaded one
     void show_downloads();
     void set_settings(const Settings & s) { settings_ = s; }
+    void set_update(const UpdateView & view, bool startup = false) {
+        update_ = view;
+        offer_update_ = startup && view.state == UpdateState::available;
+    }
     const Settings & settings() const { return settings_; }
     void set_logs(std::vector<std::string> app, std::vector<std::string> llama);
     bool wants_logs() const;  // the logs are on screen: keep them fresh
@@ -92,7 +98,7 @@ class Dashboard {
     struct Request {
         enum Kind { none, load, unload, settings, clear_scratch, market_search, market_open, market_plan, market_download,
                     market_download_unload, download_pause, download_resume, download_remove, suggested_download, ask,
-                    debug_report, storage_app, restart } kind = none;
+                    debug_report, storage_app, restart, check_update, install_update } kind = none;
         std::string path;   // a model, a market query, the folder a download goes to (empty: the setting), or what to ask
         int repo = -1, file = -1;  // a market file, a download's index (repo), or a suggestion's (repo)
     };
@@ -188,6 +194,9 @@ class Dashboard {
 
     // Settings.
     Settings settings_;
+    UpdateView update_;
+    UpdatePrompt update_prompt_;
+    bool offer_update_ = false;
     int   setting_category_ = 0;
     int   setting_row_ = 0;
     bool  in_rows_ = false;         // the focus is on the rows, not the categories

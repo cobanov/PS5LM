@@ -127,8 +127,19 @@ these payloads loaded:
 Anyone on your network can use the model. To ask for a key, turn on **Settings > Chat > API key**: it makes one
 and shows it.
 
-To update, copy the new folder over the old one. If the FTP client resets permissions, restore mode 755 on the two files in step 2. Settings, models and downloads stay in
-`/data/PS5LM`.
+To update, open **Settings > Updates**. Select **Check for updates** once to check GitHub for a newer
+stable release. If one is available, select the same row again to review it. **Check automatically at
+startup** is off by default. Turn it on to see the same question at launch when there's a new release.
+Only **Yes, update** downloads and installs the ZIP. **No** or 60 seconds without an answer skips it.
+
+The updater needs write access to `/data/homebrew/PPSA99575` and `/data/PS5LM`. Keep PS5LM open
+until it finishes, then close it and reopen it from Home. Settings, models and downloads stay in place.
+The old app folder stays in `/data/PS5LM/updates/v<old-version>/previous`. If power fails during the
+swap and the app folder is missing, move `previous` back to `/data/homebrew/PPSA99575` while PS5LM
+is closed. Once the new version works, you can delete the backup.
+
+You can also update manually by copying the new folder over the old one. If the FTP client resets
+permissions, restore mode 755 on the two files in step 2.
 
 If PS5LM cannot write to `/data/PS5LM` ("Cannot write to /data/PS5LM/models"), the HEN has not
 opened the console's storage to it:

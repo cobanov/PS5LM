@@ -64,6 +64,7 @@
 #include "suggested.hpp"
 #include "usb_input.hpp"
 #include "version.hpp"
+#include "update.hpp"
 
 #include "heap_info.hpp"
 #include <ps5platform/kernel.h>
@@ -1186,6 +1187,9 @@ int main(int, char **) {
     set_activity_sink(&stats);  // llama-server's request hooks (patches/0007) report here
     Models models;
     models.settings = load_settings(g_files.settings.c_str());
+    // LoadExec starts another process for a model switch. Only ask at a fresh
+    // interactive launch, never in a worker, headless, or on every model change.
+    bool startup_check = ui_ok && models.settings.check_updates && access(g_files.choice.c_str(), F_OK) != 0;
     if (models.settings.disk_cache == "off") {
         clear_prompt_cache_dir();
     }
@@ -1332,6 +1336,11 @@ int main(int, char **) {
     int  saved_seen = 0;  // downloads finished, as last seen
     dash.set_settings(models.settings);
     dash.set_storage(!app_storage(), app_storage_size() / 1073741824.0, app_storage() && storage_choice().empty());
+    AppUpdater updater(PS5LM_VERSION);
+    if (startup_check) {
+        updater.check();
+        dash.set_update(updater.view());
+    }
     bool      scratch_warned = false;
     // Downloads left queued or running carry on, on their own page.
     unlink(data_path("download.txt").c_str());  // the queue file replaced this one (v0.7.0)
@@ -1382,7 +1391,7 @@ int main(int, char **) {
         if (g_server_rc >= 0 && live.state != ServerState::failed && live.state != ServerState::no_model) {
             stats.set_state(ServerState::failed);
             const bool projector = std::find(g_server_args.begin(), g_server_args.end(), "--mmproj") != g_server_args.end();
-            if (live.state == ServerState::loading && projector && restart_at == 0) {
+            if (live.state == ServerState::loading && projector && restart_at == 0 && updater.view().state != UpdateState::installing) {
                 std::ofstream(g_files.choice) << models.running << "\n";
                 std::ofstream(g_files.text_only) << models.running << "\n";
                 notify("PS5LM: the image projector did not load; loading the model text only");
@@ -1436,6 +1445,15 @@ int main(int, char **) {
             models.publish(stats);
         }
         dash.set_live(live);
+        const bool installing = updater.view().state == UpdateState::installing;
+        if (updater.poll()) {
+            dash.set_update(updater.view(), startup_check && models.settings.check_updates);
+            startup_check = false;
+            if (installing) {
+                dash.set_busy("");
+                notify(("PS5LM: " + updater.view().note).c_str());
+            }
+        }
         feedback.clear();
         // A button pressed from the PC (scripts/ps5lm-app.sh press r1), for
         // testing the screens without a controller in hand.
@@ -1461,7 +1479,8 @@ int main(int, char **) {
                 { "r2", hui::Action::jump_next, hui::Direction::none },
             };
             for (const auto & k : keys) {
-                if (key == k.name) {
+                // Update consent must come from the user at the dashboard.
+                if (key == k.name && !dash.confirming_update()) {
                     in.connected = true;
                     in.pressed |= hui::action_bit(k.action);
                     in.nav = k.nav;
@@ -1503,7 +1522,7 @@ int main(int, char **) {
         }
         if (n % 10 == 0) {
             MarketView mv = market.snapshot();
-            keep_awake(!models.running.empty() ||
+            keep_awake(installing || !models.running.empty() ||
                        std::any_of(mv.downloads.begin(), mv.downloads.end(), [](const Download & d) {
                            return d.state == DownloadState::queued || d.state == DownloadState::running ||
                                   d.state == DownloadState::retrying;
@@ -1521,7 +1540,7 @@ int main(int, char **) {
         }
 
         // A settings rescan in the background: say so until it lands.
-        if (models.poll_rescan(stats) && models.scan_shown) {
+        if (models.poll_rescan(stats) && models.scan_shown && !installing) {
             char text[96];
             std::snprintf(text, sizeof(text), "Planning every model again for %uk tokens and the %s cache",
                           models.settings.ctx_cap / 1024, models.settings.kv_type.c_str());
@@ -1555,7 +1574,12 @@ int main(int, char **) {
                 }
                 dash.set_settings(models.settings);
             }
-            save_settings(g_files.settings.c_str(), models.settings);
+            if (!save_settings(g_files.settings.c_str(), models.settings) && was.check_updates != models.settings.check_updates) {
+                models.settings.check_updates = was.check_updates;
+                dash.set_settings(models.settings);
+                notify("PS5LM: could not save the update setting");
+            }
+            if (!models.settings.check_updates) startup_check = false;
             if (models.settings.disk_cache == "off" && models.running.empty()) {
                 clear_prompt_cache_dir();
             }
@@ -1580,6 +1604,23 @@ int main(int, char **) {
             }
         }
         switch (req.kind) {
+            case Dashboard::Request::check_update:
+                startup_check = false;
+                updater.check();
+                dash.set_update(updater.view());
+                break;
+            case Dashboard::Request::install_update:
+                if (restart_at == 0) {
+                    updater.install(req.path);
+                    dash.set_update(updater.view());
+                    if (updater.view().state == UpdateState::installing) {
+                        rescanning = false;
+                        dash.set_busy(updater.view().note, "Keep PS5LM open until the update finishes");
+                    } else {
+                        notify(("PS5LM: " + updater.view().note).c_str());
+                    }
+                }
+                break;
             case Dashboard::Request::ask: ask_self(kPort, req.path, !live.decision.empty()); break;
             case Dashboard::Request::market_search: market.search(req.path); break;
             case Dashboard::Request::market_open: market.open_repo(req.repo); break;
@@ -1668,7 +1709,7 @@ int main(int, char **) {
             dash.set_report_status(g_report_busy, g_report_status);
         }
         // The same requests from the PC (scripts/ps5lm-app.sh load|unload).
-        if (n % 60 == 30 && req.kind == Dashboard::Request::none) {
+        if (n % 60 == 30 && req.kind == Dashboard::Request::none && !installing) {
             if (std::string p = take_request_file(data_path("load")); !p.empty()) {
                 req = { Dashboard::Request::load, p };
             } else if (!take_request_file(data_path("unload")).empty()) {
@@ -1729,7 +1770,7 @@ int main(int, char **) {
             restart_at = n + 3;  // three frames with the busy screen on the TV first
         }
 
-        const bool skip_draw = busy_every > 0 && live.state == ServerState::generating && restart_at == 0 &&
+        const bool skip_draw = busy_every > 0 && live.state == ServerState::generating && restart_at == 0 && !dash.confirming_update() &&
                                n % 60 != 45 && now - last_touch > 2000000 && now - last_draw < busy_every;
         if (ui_ok && !skip_draw) {
             last_draw = now;
@@ -1742,7 +1783,7 @@ int main(int, char **) {
         } else {
             sceKernelUsleep(16667);  // the same pace without a screen or a new frame
         }
-        if (n % 60 == 0) {
+        if (n % 60 == 0 && updater.view().state != UpdateState::installing) {
             quit_if_asked();
         }
     }

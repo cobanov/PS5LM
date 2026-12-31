@@ -61,6 +61,11 @@ scripts/build-app.sh        # build/app-ps5/title/PPSA99575
 scripts/release-app.sh      # build/release/ps5lm-app-vX.Y.Z.zip and its .sha256
 ```
 
+The updater reads ZIPs with [miniz 3.1.2](https://github.com/richgel999/miniz/releases/tag/3.1.2).
+`scripts/prepare-miniz.sh` uses `curl`, `sha256sum` and `unzip` for both the app build and the
+native updater tests. For an offline build, put the release's `miniz-3.1.2.zip` at
+`.deps/miniz-3.1.2/miniz.zip` first. The script checks the pinned SHA-256 even for a cached ZIP.
+
 BlackBearReloaded's repositories, ps5-homebrew-ui and ps5-opengl, are no longer on GitHub. The
 submodule comes from a mirror at the same commit. `build-app.sh` gets the ps5-opengl SDK through
 ps5-homebrew-ui's `tools/fetch-opengl-sdk.sh`, whose download now fails, and so does the mirror

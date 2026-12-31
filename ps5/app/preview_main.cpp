@@ -472,6 +472,7 @@ int main(int argc, char ** argv) {
     shot("18-settings-app-storage");
     step(20, press(A::back), false);
     dash.set_storage(true, 16, false);
+    step(15, nav(D::down), false);  // Developer
     step(15, nav(D::down), false);
     step(30, press(A::confirm), false);
     shot("19-settings-report");
@@ -481,6 +482,38 @@ int main(int argc, char ** argv) {
     dash.set_report_status(false, "Saved to /data/PS5LM/debug-report.txt and /mnt/usb0/PS5LM-debug-report.txt, 214 KB");
     step(20, {}, false);
     shot("19-settings-report-saved");
+    step(20, press(A::back), false);
+    step(15, nav(D::down), false);
+    step(30, press(A::confirm), false);
+    shot("19-settings-updates");
+    dash.take_request();
+    step(1, press(A::confirm), false);
+    ok &= dash.take_request().kind == ps5lm::Dashboard::Request::check_update;
+    dash.set_update({ ps5lm::UpdateState::available, "0.14.0", "Select again to review the update" });
+    step(1, press(A::confirm), false);
+    shot("19-settings-update-dialog");
+    step(1, press(A::back), false);
+    ok &= dash.take_request().kind == ps5lm::Dashboard::Request::none;
+    step(1, press(A::confirm), false);
+    step(1, press(A::confirm), false);
+    const auto confirmed = dash.take_request();
+    ok &= confirmed.kind == ps5lm::Dashboard::Request::install_update && confirmed.path == "0.14.0";
+    // An automatic offer with checks disabled must leave the dashboard alone.
+    const ps5lm::UpdateView offer{ ps5lm::UpdateState::available, "0.14.0", "" };
+    dash.set_update(offer, true);
+    step(1, {}, false);
+    step(1, press(A::confirm), false);
+    ok &= dash.take_request().kind == ps5lm::Dashboard::Request::none;
+    step(1, press(A::back), false);
+    settings.check_updates = true;
+    dash.set_settings(settings);
+    dash.set_update(offer, true);
+    step(1, press(A::confirm), false);  // unrelated input on the opening frame
+    ok &= dash.take_request().kind == ps5lm::Dashboard::Request::none;
+    step(1, press(A::confirm), false);
+    ok &= dash.take_request().kind == ps5lm::Dashboard::Request::install_update;
+    settings.check_updates = false;
+    dash.set_settings(settings);
     step(20, press(A::back), false);
     step(15, nav(D::down), false);
     step(30, press(A::confirm), false);

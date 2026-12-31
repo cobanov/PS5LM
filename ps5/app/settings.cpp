@@ -87,6 +87,7 @@ Settings load_settings(const char * path) {
         return s;
     }
     read_bool(j, "auto_load", s.auto_load);
+    read_bool(j, "check_updates", s.check_updates);
     read_string(j, "default_model", s.default_model);
     read_u32(j, "ctx_cap", s.ctx_cap);
     read_string(j, "kv_type", s.kv_type);
@@ -127,6 +128,7 @@ Settings load_settings(const char * path) {
 bool save_settings(const char * path, const Settings & s) {
     const nlohmann::json j = {
         { "auto_load", s.auto_load }, { "default_model", s.default_model }, { "ctx_cap", s.ctx_cap },
+        { "check_updates", s.check_updates },
         { "kv_type", s.kv_type },     { "disk_cache", s.disk_cache }, { "disk_cache_mib", s.disk_cache_mib },
         { "sounds", s.sounds },       { "tools", s.tools },
         { "api_key", s.api_key },     { "introspect", s.introspect },

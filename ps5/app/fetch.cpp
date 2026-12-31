@@ -108,7 +108,7 @@ int https_template() {
 }
 
 FetchResult https_get(const std::string & url_in, const std::string & range,
-                      const std::function<bool(const char *, size_t)> & sink, int tmpl, size_t buffer) {
+                      const std::function<bool(const char *, size_t)> & sink, int tmpl, size_t buffer, UrlCheck allowed) {
     FetchResult r;
     const auto t0 = std::chrono::steady_clock::now();
     if (!init(&r.error)) {
@@ -124,13 +124,21 @@ FetchResult https_get(const std::string & url_in, const std::string & range,
     std::string url = url_in;
     int req = -1;
     for (int hop = 0; hop < 6; ++hop) {
+        if (allowed && !allowed(url)) {
+            r.error = "unexpected download URL";
+            return r;
+        }
         req = sceHttp2CreateRequestWithURL(tmpl, "GET", url.c_str(), 0);
         if (req < 0) {
             std::snprintf(text, sizeof(text), "sceHttp2CreateRequestWithURL 0x%x", req);
             r.error = text;
             return r;
         }
-        sceHttp2SetAutoRedirect(req, 0);
+        if (sceHttp2SetAutoRedirect(req, 0) < 0 && allowed) {
+            r.error = "cannot restrict redirects";
+            sceHttp2DeleteRequest(req);
+            return r;
+        }
         // A connection that goes quiet fails after 30 s instead of hanging;
         // the downloader then asks again for the rest.
         sceHttp2SetConnectTimeOut(req, 30u * 1000 * 1000);

@@ -81,7 +81,7 @@ constexpr int          kMarketChipCount = 7;
 // ---- Settings -------------------------------------------------------------------
 
 enum class Setting : int { auto_load, default_model, ctx_cap, kv_type, disk_cache, disk_cache_mib, sounds, tools, introspect, scratch_limit, clear_scratch, download_dir, api_key,
-                           storage, debug_report, report_kernel_log };
+                           storage, debug_report, report_kernel_log, check_update, check_updates };
 
 struct SettingRow {
     Setting      id;
@@ -125,10 +125,24 @@ constexpr SettingCategory kCategories[] = {
       { { Setting::debug_report, "Create a debug report", "One file to attach to a GitHub issue, with no keys or tokens in it" },
         { Setting::report_kernel_log, "Include the kernel log", "Its last 1 MiB, read from klogsrv; off unless you switch it on" } },
       2 },
+    { "Updates",
+      { { Setting::check_update, "Check for updates", "Look for a newer PS5LM release on GitHub" },
+        { Setting::check_updates, "Check automatically at startup", "Ask before downloading. No answer in 60 seconds skips the update." } },
+      2 },
     { "Diagnostics", {}, 0 },
 };
-constexpr int kCategoryCount = 7;
-constexpr int kDiagnostics = 6;
+constexpr int kCategoryCount = std::size(kCategories);
+constexpr int kDiagnostics = kCategoryCount - 1;
+
+const Rect kUpdateSheet{ 460, 360, 1000, 360 };
+const ui::Hint kUpdateHints[] = { { ui::Button::circle, "No" }, { ui::Button::cross, "Yes, update" } };
+ui::HintLayout update_layout() {
+    ui::HintLayout layout;
+    layout.size = 32;
+    layout.text_size = 22;
+    layout.cy = kUpdateSheet.y + kUpdateSheet.h - 56;
+    return layout;
+}
 
 constexpr uint32_t     kCtxSteps[] = { 4096, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 196608, 262144 };
 constexpr const char * kKvSteps[] = { "auto", "f16", "q8_0", "q8_0/q4_0", "q4_0" };
@@ -520,12 +534,13 @@ std::string setting_text(const Settings & s, Setting id, const std::vector<Model
 
 bool is_toggle(Setting id) {
     return id == Setting::auto_load || id == Setting::sounds || id == Setting::tools || id == Setting::introspect
-        || id == Setting::report_kernel_log;
+        || id == Setting::report_kernel_log || id == Setting::check_updates;
 }
 
 bool & toggle_ref(Settings & s, Setting id) {
     switch (id) {
         case Setting::auto_load:         return s.auto_load;
+        case Setting::check_updates:     return s.check_updates;
         case Setting::sounds:            return s.sounds;
         case Setting::introspect:        return s.introspect;
         case Setting::report_kernel_log: return s.report_kernel_log;
@@ -538,7 +553,7 @@ bool toggle_value(const Settings & s, Setting id) {
 }
 
 // A row that does something when pressed, with no value of its own.
-bool is_action(Setting id) { return id == Setting::clear_scratch || id == Setting::debug_report; }
+bool is_action(Setting id) { return id == Setting::clear_scratch || id == Setting::debug_report || id == Setting::check_update; }
 
 // Used and whole size of the app's storage, from its drive, as the row shows it.
 std::string app_storage_text(const std::vector<Drive> & drives, double size_gib) {
@@ -783,11 +798,30 @@ void Dashboard::update(const hui::InputFrame & raw, float dt, ui::Feedback & fee
     }
     unfinished_ = std::move(unfinished);
 
+    // Wait for any other question to close. Consume the opening frame so an
+    // unrelated press cannot approve an offer that has yet to be drawn.
+    if (offer_update_ && !settings_.check_updates) offer_update_ = false;
+    if (offer_update_ && !busy() && !dialog && !prompt_.visible()) {
+        offer_update_ = false;
+        update_prompt_.open(UpdatePrompt::Clock::now());
+        feedback.play(Cue::modal_open);
+        return;
+    }
     if (!busy()) {
         if (prompt_.is_open() && !text.empty()) {
             update_prompt_text(text, feedback);
         }
         handle_pointer(pointer, &input, feedback);
+    }
+
+    if (update_prompt_.visible()) {
+        if (update_prompt_.answer(input.is_pressed(Action::confirm), input.is_pressed(Action::back), UpdatePrompt::Clock::now())) {
+            request_ = { Request::install_update, update_.version };
+            feedback.play(Cue::select);
+        } else if (!update_prompt_.visible()) {
+            feedback.play(Cue::modal_close);
+        }
+        return;
     }
 
     // L1/R1 walk the dock, unless a question is open. A message being typed
@@ -1187,6 +1221,17 @@ void Dashboard::update_settings(const hui::InputFrame & input, ui::Feedback & fe
             storage_howto_ = false;
             feedback.play(Cue::modal_open);
         }
+    } else if (id == Setting::check_update) {
+        if (update_.state == UpdateState::available) {
+            offer_update_ = false;
+            update_prompt_.open(UpdatePrompt::Clock::now());
+            feedback.play(Cue::modal_open);
+        } else if (update_.state == UpdateState::checking || update_.state == UpdateState::installed) {
+            feedback.play(Cue::error);
+        } else {
+            request_ = { Request::check_update, "" };
+            feedback.play(Cue::select);
+        }
     } else if (id == Setting::debug_report) {
         if (report_busy_) {
             feedback.play(Cue::error);  // one is being written
@@ -1339,7 +1384,7 @@ void Dashboard::draw_dock(gfx::DrawList & l) const {
 }
 
 std::vector<Dashboard::ActionHint> Dashboard::current_hints() const {
-    if (market_confirm_ || market_space_ || report_dialog_ || storage_dialog_ || prompt_.visible()) {
+    if (market_confirm_ || market_space_ || report_dialog_ || storage_dialog_ || prompt_.visible() || update_prompt_.visible()) {
         return {};  // the dialog has its own
     }
     std::vector<ActionHint> h;
@@ -1420,6 +1465,11 @@ std::vector<Dashboard::ActionHint> Dashboard::current_hints() const {
         if (id == Setting::clear_scratch) {
             h = { { { ui::Button::circle, "Back" }, Action::back },
                   { { ui::Button::cross, "Clear" }, Action::confirm } };
+        } else if (id == Setting::check_update) {
+            h = { { { ui::Button::circle, "Back" }, Action::back } };
+            if (update_.state != UpdateState::checking && update_.state != UpdateState::installed) {
+                h.push_back({ { ui::Button::cross, update_.state == UpdateState::available ? "Update" : "Check" }, Action::confirm });
+            }
         } else if (id == Setting::debug_report) {
             h = { { { ui::Button::circle, "Back" }, Action::back },
                   { { ui::Button::cross, report_busy_ ? "Writing it" : "Create" }, Action::confirm } };
@@ -2138,6 +2188,13 @@ void Dashboard::draw_settings(gfx::DrawList & l) const {
     for (int i = 0; i < c.count; ++i) {
         const SettingRow & r = c.rows[i];
         const float y = kListY + kRowPitch * (float) i;
+        if (r.id == Setting::check_update) {
+            const bool found = update_.state == UpdateState::available;
+            put(l, f.regular, found ? "Update to PS5LM " + update_.version : std::string(r.label), kListX + 28, y + 36, 26, kInk);
+            put(l, f.regular, update_.note.empty() ? std::string(r.help) : update_.note, kListX + 28, y + 66, 20,
+                update_.state == UpdateState::failed ? kRed : found ? kGreen : kInk2);
+            continue;
+        }
         put(l, f.regular, r.label, kListX + 28, y + 36, 26, kInk);
         // The debug report's row says where the last one went, in place of its help.
         const bool status = r.id == Setting::debug_report && !report_status_.empty();
@@ -2240,6 +2297,19 @@ void sheet(gfx::DrawList & l, const Rect & r) {
 }  // namespace
 
 void Dashboard::draw_dialogs(gfx::DrawList & l) const {
+    if (update_prompt_.visible()) {
+        const Rect & r = kUpdateSheet;
+        sheet(l, r);
+        put(l, fonts_.semibold, "Update PS5LM to " + update_.version + "?", r.x + 56, r.y + 82, 36, kInk);
+        put(l, fonts_.regular, "You have " PS5LM_VERSION ". Your models, downloads and settings will stay in place.",
+            r.x + 56, r.y + 138, 22, kInk2);
+        put(l, fonts_.regular, "After installation, close PS5LM and reopen it from Home.", r.x + 56, r.y + 176, 22, kInk2);
+        const int left = update_prompt_.remaining(UpdatePrompt::Clock::now());
+        put(l, fonts_.regular, format("Skipping in %.0f s", left), r.x + 56, r.y + r.h - 48, 22, kInk2);
+        l.rounded_rect({ r.x + 56, r.y + 234, (r.w - 112) * left / 60.0f, 4 }, 2, kBlue);
+        draw_action_hints(l, kUpdateHints, 2, r.x + r.w - 56, update_layout());
+        return;
+    }
     if (storage_dialog_) {
         draw_storage_dialog(l);
         return;
@@ -2463,6 +2533,14 @@ void Dashboard::handle_pointer(const PointerInput & pointer, hui::InputFrame * i
         input->pressed |= hui::action_bit(a);
     };
 
+    if (update_prompt_.visible()) {
+        if (pointer.left_pressed) {
+            const int hit = hit_action_hints(px, py, kUpdateHints, 2, kUpdateSheet.x + kUpdateSheet.w - 56, update_layout());
+            if (hit == 1) press(Action::confirm);
+            else if (hit == 0 || !in_rect(px, py, kUpdateSheet)) press(Action::back);
+        }
+        return;
+    }
     if (storage_dialog_) {
         if (!pointer.left_pressed) {
             return;

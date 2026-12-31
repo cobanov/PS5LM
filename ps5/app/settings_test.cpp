@@ -16,6 +16,7 @@ int main() {
     const std::string path = std::string(dir) + "/settings.json";
 
     const ps5lm::Settings defaults;
+    assert(!defaults.check_updates);
 
     // 1. Missing file returns defaults cleanly.
     assert(ps5lm::load_settings(path.c_str()) == defaults);
@@ -23,6 +24,7 @@ int main() {
     // 2. Roundtrip including asymmetric q8_0/q4_0 KV setting.
     ps5lm::Settings custom;
     custom.auto_load         = true;
+    custom.check_updates     = true;
     custom.default_model     = "/data/PS5LM/models/Qwen3.5-9B.gguf";
     custom.ctx_cap           = 24576;
     custom.kv_type           = "q8_0/q4_0";
@@ -58,6 +60,7 @@ int main() {
         std::ofstream out(path);
         out << R"({
             "auto_load": "yes",
+            "check_updates": "true",
             "default_model": 42,
             "ctx_cap": -1,
             "kv_type": null,
