@@ -51,7 +51,7 @@ bool connect_ftp_writer(FtpWriter &, std::string &, bool) { return false; }
 bool ftp_disk_full(const std::string &) { return false; }
 
 FetchResult https_get(const std::string & url, const std::string & /*range*/,
-                      const std::function<bool(const char *, size_t)> & sink, int /*tmpl*/, size_t /*buffer*/) {
+                      const std::function<bool(const char *, size_t)> & sink, int /*tmpl*/, size_t /*buffer*/, UrlCheck) {
     g_http_calls.fetch_add(1);
     FetchResult r;
     std::string body;

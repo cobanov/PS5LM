@@ -13,6 +13,7 @@ namespace ps5lm {
 
 struct Settings {
     bool        auto_load = false;  // load default_model at launch
+    bool        check_updates = false;  // ask about new releases on startup; never install silently
     std::string default_model;      // a path from the library, or empty
     uint32_t    ctx_cap   = 65536;  // the planner's longest context
     std::string kv_type   = "auto"; // "auto", "f16", "q8_0", "q8_0/q4_0" or "q4_0"

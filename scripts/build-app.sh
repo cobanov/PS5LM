@@ -151,6 +151,9 @@ cxx -std=c++20 -fexceptions -fcxx-exceptions -c "$root/ps5/app/storage.cpp" -o "
 cxx -std=c++20 -fexceptions -fcxx-exceptions -c "$root/ps5/app/log_sink.cpp" -o "$obj/log_sink.o"
 cxx -std=c++20 -fexceptions -fcxx-exceptions -c "$root/ps5/app/probes.cpp" -o "$obj/probes.o"
 cxx -std=c++20 -fexceptions -fcxx-exceptions -c "$root/ps5/app/fetch.cpp" -o "$obj/fetch.o"
+source "$root/scripts/prepare-miniz.sh"
+"$root/ps5/app/ps5cc" -O2 "${miniz_flags[@]}" -c "$miniz/miniz.c" -o "$obj/miniz.o"
+cxx -std=c++20 -fexceptions -fcxx-exceptions -I "$llama/vendor" "${miniz_flags[@]}" -c "$root/ps5/app/update.cpp" -o "$obj/update.o"
 cxx -std=c++20 -fexceptions -fcxx-exceptions -I "$llama/vendor" -c "$root/ps5/app/market.cpp" -o "$obj/market.o"
 cxx -std=c++20 -fexceptions -fcxx-exceptions -c "$root/ps5/app/ftp_writer.cpp" -o "$obj/ftp_writer.o"
 cxx -std=c++20 -fexceptions -fcxx-exceptions -c "$root/ps5/app/rpc_cache_writer.cpp" -o "$obj/rpc_cache_writer.o"
@@ -298,6 +301,7 @@ mapfile -t libs < <(find "$out/llama" -name '*.a' | sort)
     --version-script "$vk/tooling/native/app-symbols.map" --exclude-libs=ALL "${heap_link[@]}" \
     -e _start -o "$out/llvm-pie.elf" \
     "$obj/app_crt.o" "$obj/app_cpp_runtime.o" "$obj/main.o" "$obj/display.o" "$obj/model_plan.o" "$obj/fleet_worker.o" "$obj/settings.o" "$obj/report.o" "$obj/storage.o" "$obj/log_sink.o" "$obj/probes.o" "$obj/fetch.o" "$obj/market.o" "$obj/ftp_writer.o" "$obj/rpc_cache_writer.o" "$obj/rpc_park_writer.o" "$obj/prompt_cache_writer.o" "$obj/heap_info.o" "$obj/activity.o" "$obj/sha256.o" "$obj/dashboard.o" "$obj/stats.o" "$obj/usb_input.o" \
+    "$obj/update.o" "$obj/miniz.o" \
     --start-group "${libs[@]}" "$obj/libps5lm_kit.a" "$obj/libps5app_compat.a" "${heap_lib[@]}" "$out/gl/libps5lm_gl.a" --end-group \
     "$out/stubs/libSceAgc.so" "$out/stubs/libSceAgcDriver.so" "$out/stubs/libSceAmpr.so" "$out/stubs/libSceMouse.so" \
     "${radv_link_inputs[@]}" \
@@ -345,6 +349,7 @@ cp "$vk/runtime/libc.prx" "$app/sce_module/libc.prx"
 chmod 755 "$app/eboot.bin" "$app/sce_module/libc.prx"
 # The dashboard's fonts and interface sounds, with their licences.
 mkdir -p "$app/assets/fonts" "$app/assets/audio"
+cp "$miniz/LICENSE" "$app/assets/miniz-LICENSE.txt"
 # Manrope for the screen (scripts/bake-fonts.sh), the kit's DejaVu Sans Mono for logs and code.
 cp "$root/ps5/app/assets/fonts/"manrope-* "$app/assets/fonts/"
 cp "$root/third_party/ps5-homebrew-ui/assets/fonts/"{dejavu-sans-mono.huifont,DejaVu-LICENSE.txt} "$app/assets/fonts/"

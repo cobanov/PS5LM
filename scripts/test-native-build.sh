@@ -94,6 +94,12 @@ clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$llama/vendor" \
     ps5/app/settings_test.cpp ps5/app/settings.cpp -o "$output/tools/settings_test"
 run_with_timeout 60 "$output/tools/settings_test"
 clang -O2 -I"$llama/vendor/hash" -c "$llama/vendor/hash/sha256/sha256.c" -o "$output/tools/sha256.o"
+source "$root/scripts/prepare-miniz.sh"
+clang -O2 "${miniz_flags[@]}" -c "$miniz/miniz.c" -o "$output/tools/miniz.o"
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$llama/vendor" "${miniz_flags[@]}" \
+    ps5/app/update_test.cpp ps5/app/update.cpp "$output/tools/sha256.o" "$output/tools/miniz.o" \
+    -pthread -Wl,--wrap=rename -o "$output/tools/update_test"
+run_with_timeout 90 python3 tests/app_update_test.py "$output/tools/update_test"
 clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Ips5/app -I"$llama/vendor" -I"$llama/vendor/hash" \
     ps5/app/market_test.cpp ps5/app/market.cpp ps5/app/model_plan.cpp ps5/app/settings.cpp \
     ps5/app/storage.cpp "$output/tools/sha256.o" \

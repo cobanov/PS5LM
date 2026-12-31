@@ -7,6 +7,11 @@ v0.1.x are the upstream payload releases by cobanov.
 
 ## [Unreleased]
 
+### Added
+- **Settings > Updates** checks for a new release on demand or, if enabled, at startup. Select the
+  result to review it. Only **Yes, update** starts the download. **No** or 60 seconds of inactivity
+  skips the update. Writable `/data/homebrew/PPSA99575` installs keep the previous app as a backup.
+
 ## [0.13.0] - 2026-12-24
 
 ### Added
